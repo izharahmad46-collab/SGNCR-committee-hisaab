@@ -23,7 +23,9 @@ import {
 } from 'lucide-react';
 import {
   isAdminRole,
+  type AppSettings,
   type AuthUser,
+  type CommitteeProfile,
   type DashboardSummary,
   type FundSummary,
   type Language,
@@ -47,6 +49,8 @@ interface DashboardViewProps {
   summary: DashboardSummary | null;
   funds: FundSummary[];
   recentTransactions: TransactionRecord[];
+  settings?: AppSettings | null;
+  committee?: CommitteeProfile | null;
   onNavigate: (tab: string, subContext?: string) => void;
 }
 
@@ -57,9 +61,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   summary,
   funds,
   recentTransactions,
+  settings,
+  committee,
   onNavigate,
 }) => {
   const isAdmin = isAdminRole(user.role);
+  const displayCommitteeName = committee?.committeeName || settings?.committeeName || COMMITTEE_TITLE;
+  const displayCommitteeAddress = committee?.address || settings?.committeeAddress || COMMITTEE_ADDRESS;
 
   if (!summary) {
     return (
@@ -171,12 +179,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               : t(lang, 'readOnlyBadge')}
             <span aria-hidden="true"> · </span>
             <span>{user.fullName}</span>
+            {committee?.committeeId && (
+              <>
+                <span aria-hidden="true"> · </span>
+                <span className="font-data text-amber-200 font-semibold">{committee.committeeId}</span>
+              </>
+            )}
           </p>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight mt-1 text-white">
-            {COMMITTEE_TITLE}
+            {displayCommitteeName}
           </h1>
           <p className="text-xs sm:text-sm text-emerald-100/85 mt-1">
-            {COMMITTEE_ADDRESS}
+            {committee?.village ? `${committee.village} — ` : ''}
+            {displayCommitteeAddress}
           </p>
         </div>
 

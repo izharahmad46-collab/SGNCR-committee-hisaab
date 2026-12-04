@@ -125,6 +125,42 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     expected: 'DENY',
     rationale: 'Reopening a locked month requires Primary Admin and a valid reopenReason.',
   },
+  {
+    id: 13,
+    name: 'Deny cross-committee read by another committee owner',
+    actor: 'member',
+    operation: 'get',
+    path: '/committees/CMT-OTHER-123456',
+    expected: 'DENY',
+    rationale: 'Only the verified Owner whose UID matches committee.ownerUid can read that committee.',
+  },
+  {
+    id: 14,
+    name: 'Deny unauthorized second owner lock creation or mutation',
+    actor: 'member',
+    operation: 'create',
+    path: '/committees/CMT-OTHER-123456/owner_lock/secondary',
+    expected: 'DENY',
+    rationale: 'Only lockId == "primary" is permitted once at atomic committee creation; updates/deletes are forbidden.',
+  },
+  {
+    id: 15,
+    name: 'Deny cross-committee settings tampering by changing committeeId',
+    actor: 'member',
+    operation: 'update',
+    path: '/committees/CMT-OTHER-123456/settings/default',
+    expected: 'DENY',
+    rationale: 'isCommitteeOwner(committeeId) strictly matches request.auth.uid against owner_lock/primary.',
+  },
+  {
+    id: 16,
+    name: 'Deny mutating ownerUid or committeeId on committee profile update',
+    actor: 'member',
+    operation: 'update',
+    path: '/committees/CMT-MINE-123456',
+    expected: 'DENY',
+    rationale: 'ownerUid and committeeId are immutable after creation; affectedKeys excludes ownership fields.',
+  },
 ];
 
 export const AUTHORIZED_TESTS: SecurityTestCase[] = [
@@ -155,4 +191,14 @@ export const AUTHORIZED_TESTS: SecurityTestCase[] = [
     expected: 'ALLOW',
     rationale: 'Admins may append schema-validated audit records.',
   },
+  {
+    id: 104,
+    name: 'Allow verified user to atomically register a new committee with primary owner_lock',
+    actor: 'member',
+    operation: 'create',
+    path: '/committees/CMT-NEW-123456',
+    expected: 'ALLOW',
+    rationale: 'Atomic batch creating /committees/{id} + /committees/{id}/owner_lock/primary with ownerUid == auth.uid.',
+  },
 ];
+

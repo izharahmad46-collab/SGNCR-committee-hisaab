@@ -29,8 +29,18 @@ import {
   Send,
   Phone,
   UserPlus,
+  Building2,
+  MapPin,
+  Copy,
+  Check,
+  UserCheck,
+  UserMinus,
+  ArrowUpRight,
+  ArrowDownLeft,
+  Wallet,
 } from 'lucide-react';
 import { apiRequest, downloadAppSourceZip } from '../lib/api';
+import { UserProfileView } from './UserProfileView';
 import {
   signInWithGoogle,
   invokePasswordResetCloudFunction,
@@ -41,6 +51,8 @@ import {
   syncBankUpiToFirestore,
   appendAuditLogToFirestore,
   assignFirestoreAdminRole,
+  registerCommitteeInFirestore,
+  updateCommitteeProfileInFirestore,
 } from '../lib/firestoreSync';
 import type {
   AdminPermissions,
@@ -48,6 +60,7 @@ import type {
   AppSettings,
   AuthUser,
   BankAccountRecord,
+  CommitteeProfile,
   FundSummary,
   Language,
   NumeralSystem,
@@ -63,10 +76,12 @@ interface OwnerControlPanelViewProps {
   lang: Language;
   numerals: NumeralSystem;
   settings: AppSettings | null;
+  committee: CommitteeProfile | null;
   bankAccounts: BankAccountRecord[];
   funds: FundSummary[];
   onRefresh: () => Promise<void> | void;
   onUserUpdated: (updated: AuthUser) => void;
+  onCommitteeUpdated: (updated: CommitteeProfile) => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
   onConnectFirebase: () => Promise<FirebaseUser>;
   onSyncFirestore: () => Promise<{ syncedCollections: number; syncedDocuments: number }>;
@@ -161,12 +176,15 @@ async function uploadImageFile(file: File, category: 'logo' | 'qr'): Promise<str
 export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
   user,
   firebaseUser,
+  lang,
   numerals,
   settings,
+  committee,
   bankAccounts,
   funds,
   onRefresh,
   onUserUpdated,
+  onCommitteeUpdated,
   onNotify,
   onConnectFirebase,
   onSyncFirestore,
@@ -176,6 +194,28 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
   const [overview, setOverview] = useState<OwnerOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+
+  // Phase 1 Multi-Committee Identity & Profile Editor State
+  const [editingCommitteeProfile, setEditingCommitteeProfile] = useState(false);
+  const [savingCommitteeProfile, setSavingCommitteeProfile] = useState(false);
+  const [copiedCommitteeId, setCopiedCommitteeId] = useState(false);
+  const [profileForm, setProfileForm] = useState({
+    committeeName: committee?.committeeName || settings?.committeeName || '',
+    village: committee?.village || '',
+    address: committee?.address || settings?.committeeAddress || '',
+    logoUrl: committee?.logoUrl || settings?.appLogoUrl || '',
+    logoDataUrl: '',
+  });
+
+  useEffect(() => {
+    setProfileForm((prev) => ({
+      ...prev,
+      committeeName: committee?.committeeName || settings?.committeeName || prev.committeeName,
+      village: committee?.village || prev.village,
+      address: committee?.address || settings?.committeeAddress || prev.address,
+      logoUrl: committee?.logoUrl || settings?.appLogoUrl || prev.logoUrl,
+    }));
+  }, [committee?.committeeName, committee?.village, committee?.address, committee?.logoUrl, settings?.committeeName, settings?.committeeAddress, settings?.appLogoUrl]);
 
   // Account filter & Create form
   const [acctSearch, setAcctSearch] = useState('');
@@ -233,6 +273,9 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
   const [resettingAcctId, setResettingAcctId] = useState<string | null>(null);
   const [resetSentAcctId, setResetSentAcctId] = useState<string | null>(null);
 
+  // Individual Profile & Activity Inspector Modal (Owner views any user)
+  const [profileModalUserId, setProfileModalUserId] = useState<string | null>(null);
+
   // Committee Settings & Branding Form
   const [committeeForm, setCommitteeForm] = useState({
     committeeName: settings?.committeeName || '',
@@ -247,6 +290,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     reminderFrequency: settings?.reminderFrequency || 'monthly',
     defaultMonthlyContribution: settings?.defaultMonthlyContribution || 500,
     hideMemberPhonesForMembers: Boolean(settings?.hideMemberPhonesForMembers),
+    allowMemberPhotoChange: settings?.allowMemberPhotoChange !== false,
   });
 
   // Protected App Main Name Special Verification
@@ -338,6 +382,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
       reminderFrequency: settings.reminderFrequency || 'monthly',
       defaultMonthlyContribution: settings.defaultMonthlyContribution || 500,
       hideMemberPhonesForMembers: Boolean(settings.hideMemberPhonesForMembers),
+      allowMemberPhotoChange: settings.allowMemberPhotoChange !== false,
     });
     setBrandNewName(settings.appMainName || APP_MAIN_NAME);
   }, [settings]);
@@ -442,6 +487,40 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
       await Promise.all([fetchOverview(), onRefresh()]);
     } catch (err: any) {
       onNotify(err?.message || 'Could not update account status.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handlePromoteToAdmin(acct: OwnerManagedAccount) {
+    if (acct.role !== 'member') return;
+    setBusy(true);
+    try {
+      await apiRequest('/api/admin/roles/promote', {
+        method: 'POST',
+        body: { userId: acct.id, targetRole: 'committee_admin', reason: `Owner promoted ${acct.fullName} to Committee Admin` },
+      });
+      onNotify(`${acct.fullName} promoted to Committee Admin.`, 'success');
+      await Promise.all([fetchOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify(err?.message || 'Could not promote user to Admin.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDemoteToMember(acct: OwnerManagedAccount) {
+    if (acct.role === 'owner' || acct.role === 'member') return;
+    setBusy(true);
+    try {
+      await apiRequest('/api/admin/roles/revoke', {
+        method: 'POST',
+        body: { userId: acct.id, reason: `Owner demoted ${acct.fullName} back to Member` },
+      });
+      onNotify(`${acct.fullName} demoted to regular Member.`, 'success');
+      await Promise.all([fetchOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify(err?.message || 'Could not demote Admin to Member.', 'error');
     } finally {
       setBusy(false);
     }
@@ -664,16 +743,110 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     }
   }
 
+  async function handleSaveCommitteeProfile(e: React.FormEvent) {
+    e.preventDefault();
+    if (profileForm.committeeName.trim().length < 3) {
+      onNotify('Committee Name must be at least 3 characters.', 'error');
+      return;
+    }
+    if (profileForm.village.trim().length < 2) {
+      onNotify('Village / Town name must be at least 2 characters.', 'error');
+      return;
+    }
+    if (profileForm.address.trim().length < 4) {
+      onNotify('Complete Committee Address is required.', 'error');
+      return;
+    }
+
+    setSavingCommitteeProfile(true);
+    try {
+      const res = await apiRequest<{ ok: boolean; committee: CommitteeProfile }>('/api/committees/current', {
+        method: 'PUT',
+        body: {
+          committeeName: profileForm.committeeName.trim(),
+          village: profileForm.village.trim(),
+          address: profileForm.address.trim(),
+          logoDataUrl: profileForm.logoDataUrl || undefined,
+          logoUrl: !profileForm.logoDataUrl ? profileForm.logoUrl || undefined : undefined,
+        },
+      });
+      if (res.committee) {
+        onCommitteeUpdated(res.committee);
+        setProfileForm((p) => ({
+          ...p,
+          logoUrl: res.committee.logoUrl || p.logoUrl,
+          logoDataUrl: '',
+        }));
+        if (firebaseUser && firebaseUser.emailVerified && !res.committee.isLegacy) {
+          void updateCommitteeProfileInFirestore(res.committee, firebaseUser).catch(() => {
+            // Firestore doc may not be provisioned yet; user can click Sync to Firebase Cloud
+          });
+        }
+      }
+      setEditingCommitteeProfile(false);
+      onNotify('Committee Name, Village, Address & Logo updated securely.', 'success');
+      await Promise.all([fetchOverview(), onRefresh()]);
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to update committee profile.', 'error');
+    } finally {
+      setSavingCommitteeProfile(false);
+    }
+  }
+
+  function handleCommitteeLogoSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+      onNotify('Logo must be PNG, JPG, or WebP.', 'error');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      onNotify('Logo file must be under 3 MB.', 'error');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setProfileForm((prev) => ({ ...prev, logoDataUrl: String(reader.result || '') }));
+    };
+    reader.readAsDataURL(file);
+  }
+
   async function handleCloudSync() {
     setBusy(true);
     try {
-      if (!firebaseUser) {
-        await onConnectFirebase();
+      const activeFbUser = firebaseUser?.emailVerified ? firebaseUser : await onConnectFirebase();
+      if (!activeFbUser || !activeFbUser.emailVerified) {
+        throw new Error('Verified Google sign-in is required for Firebase Cloud sync.');
       }
-      const res = await onSyncFirestore();
-      onNotify(`Synced ${res.syncedDocuments} documents across ${res.syncedCollections} collections to Firebase Cloud.`, 'success');
+
+      if (committee && !committee.isLegacy) {
+        const idToken = await activeFbUser.getIdToken(true);
+        const linkRes = await apiRequest<{ ok: boolean; committee: CommitteeProfile }>(
+          '/api/committees/current/link-firebase',
+          {
+            method: 'POST',
+            body: { idToken },
+          }
+        );
+        const targetCommittee = linkRes.committee || committee;
+        onCommitteeUpdated(targetCommittee);
+        await registerCommitteeInFirestore(targetCommittee, activeFbUser);
+        onNotify(
+          `Synced isolated committee ${targetCommittee.committeeId} & Single-Owner Lock to Firebase Cloud Firestore.`,
+          'success'
+        );
+      } else {
+        const res = await onSyncFirestore();
+        onNotify(
+          `Synced ${res.syncedDocuments} documents across ${res.syncedCollections} collections to Firebase Cloud.`,
+          'success'
+        );
+      }
     } catch (err: any) {
-      onNotify(err?.message || 'Firebase sync failed.', 'error');
+      const msg = err?.message || 'Firebase sync failed.';
+      if (!msg.toLowerCase().includes('popup-closed-by-user')) {
+        onNotify(msg, 'error');
+      }
     } finally {
       setBusy(false);
     }
@@ -810,12 +983,17 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
   }
 
   const filteredAccounts = (overview?.accounts || []).filter((a) => {
-    const matchRole = acctRoleFilter === 'all' || a.role === acctRoleFilter;
+    const matchRole =
+      acctRoleFilter === 'all' ||
+      (acctRoleFilter === 'all_admins'
+        ? a.role === 'admin_main' || a.role === 'admin_secondary' || a.role === 'committee_admin'
+        : a.role === acctRoleFilter);
     const q = acctSearch.trim().toLowerCase();
     const matchQ =
       !q ||
       a.username.toLowerCase().includes(q) ||
       a.fullName.toLowerCase().includes(q) ||
+      (a.phone || '').toLowerCase().includes(q) ||
       (a.firebaseEmail || '').toLowerCase().includes(q);
     return matchRole && matchQ;
   });
@@ -1056,11 +1234,24 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
             <span>Single Protected Owner / Super Admin Control System</span>
           </div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight">
-            {settings?.appMainName || APP_MAIN_NAME} — Owner Control Panel
+            {committee?.committeeName || settings?.committeeName || settings?.appMainName || APP_MAIN_NAME} — Owner Control Panel
           </h1>
           <p className="text-xs sm:text-sm text-emerald-100/90">
-            Owner: <strong>{user.fullName}</strong> ({user.username}) · Verified Email:{' '}
-            <span className="font-data">{overview?.protectedBranding.primaryOwnerEmail || user.firebaseEmail}</span>
+            Owner: <strong>{user.fullName}</strong> ({user.username})
+            {committee?.committeeId && (
+              <>
+                {' '}· Committee ID:{' '}
+                <span className="font-data font-bold text-amber-200">{committee.committeeId}</span>
+              </>
+            )}
+            {(committee?.ownerEmail || overview?.protectedBranding.primaryOwnerEmail || user.firebaseEmail) && (
+              <>
+                {' '}· Linked Email:{' '}
+                <span className="font-data">
+                  {committee?.ownerEmail || overview?.protectedBranding.primaryOwnerEmail || user.firebaseEmail}
+                </span>
+              </>
+            )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -1129,6 +1320,466 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
       {/* TAB 1: OVERVIEW */}
       {subTab === 'overview' && (
         <div className="space-y-5">
+          {/* Phase 1: Isolated Committee Identity & Profile Card */}
+          <div className="rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-5 shadow-xs space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="flex items-center gap-4 min-w-0">
+                <div className="w-16 h-16 rounded-full bg-white border border-slate-200 dark:border-slate-700 p-1 flex items-center justify-center shrink-0 overflow-hidden">
+                  <img
+                    src={profileForm.logoDataUrl || committee?.logoUrl || settings?.appLogoUrl || COMMITTEE_LOGO_URL}
+                    alt={committee?.committeeName || settings?.committeeName || 'Committee Logo'}
+                    className="w-full h-full object-contain rounded-full"
+                  />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold font-data px-2.5 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-[#0B4F32] dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                      <Building2 className="w-3.5 h-3.5" />
+                      <span>{committee?.committeeId || user.committeeId || 'CMT-SGN-0001'}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cid = committee?.committeeId || user.committeeId || 'CMT-SGN-0001';
+                        if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(cid);
+                        setCopiedCommitteeId(true);
+                        setTimeout(() => setCopiedCommitteeId(false), 1800);
+                      }}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-[#0B4F32] dark:text-slate-400 dark:hover:text-emerald-300 inline-flex items-center gap-1"
+                    >
+                      {copiedCommitteeId ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedCommitteeId ? 'Copied' : 'Copy ID'}</span>
+                    </button>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-md bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+                      <Lock className="w-3 h-3" />
+                      <span>1 Owner Only · Isolated Workspace</span>
+                    </span>
+                  </div>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100 truncate">
+                    {committee?.committeeName || settings?.committeeName || APP_MAIN_NAME}
+                  </h2>
+                  <div className="text-xs text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="inline-flex items-center gap-1">
+                      <MapPin className="w-3.5 h-3.5 text-[#0B4F32] dark:text-emerald-400" />
+                      <span>{committee?.village || 'Ragdih, Chalkusha'}</span>
+                    </span>
+                    <span className="truncate">{committee?.address || settings?.committeeAddress}</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setEditingCommitteeProfile((v) => !v)}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold inline-flex items-center gap-1.5"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  <span>{editingCommitteeProfile ? 'Close Editor' : 'Edit Committee Profile & Logo'}</span>
+                </button>
+              </div>
+            </div>
+
+            {editingCommitteeProfile && (
+              <form
+                onSubmit={handleSaveCommitteeProfile}
+                className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3.5"
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Committee Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={profileForm.committeeName}
+                      onChange={(e) => setProfileForm((p) => ({ ...p, committeeName: e.target.value }))}
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Village / Town *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={profileForm.village}
+                      onChange={(e) => setProfileForm((p) => ({ ...p, village: e.target.value }))}
+                      className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Complete Address *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profileForm.address}
+                    onChange={(e) => setProfileForm((p) => ({ ...p, address: e.target.value }))}
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2.5">
+                    <label className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Change Committee Logo</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        onChange={handleCommitteeLogoSelect}
+                        className="hidden"
+                      />
+                    </label>
+                    {profileForm.logoDataUrl && (
+                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                        New logo ready to save
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCommitteeProfile(false);
+                        setProfileForm((p) => ({ ...p, logoDataUrl: '' }));
+                      }}
+                      className="min-h-[40px] px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingCommitteeProfile}
+                      className="min-h-[40px] px-4 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] disabled:opacity-60 text-white text-xs font-bold"
+                    >
+                      {savingCommitteeProfile ? 'Saving...' : 'Save Committee Profile'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
+
+          {/* Financial Overview Visual Summary Widget (Across Authorized Committees) */}
+          {(() => {
+            const fo = overview?.financialOverview;
+            const fallbackOpening = funds.reduce((s, f) => s + Number(f.openingBalance || 0), 0);
+            const fallbackIncome = funds.reduce((s, f) => s + Number(f.totalIncome || 0), 0);
+            const fallbackExpense = funds.reduce((s, f) => s + Number(f.totalExpense || 0), 0);
+            const totalIncome = fo ? fo.totalIncome : fallbackIncome;
+            const totalExpense = fo ? fo.totalExpense : fallbackExpense;
+            const totalOpening = fo ? fo.totalOpeningBalance : fallbackOpening;
+            const netBalance = fo ? fo.netBalance : totalFundsBalance;
+            const committeesCount = fo ? fo.committeesCount : 1;
+            const totalTxns = fo ? fo.totalTransactionCount : 0;
+            const committeeRows = fo?.committees || [];
+            const totalFlow = totalIncome + totalExpense;
+            const incomePct = totalFlow > 0 ? Math.round((totalIncome / totalFlow) * 100) : 0;
+            const expensePct = totalFlow > 0 ? 100 - incomePct : 0;
+            const netRetentionPct =
+              totalIncome > 0 ? Math.round(((totalIncome - totalExpense) / totalIncome) * 100) : 0;
+            const maxCommitteeAbsBalance = Math.max(
+              1,
+              ...committeeRows.map((c) => Math.max(Math.abs(c.netBalance), c.totalIncome, c.totalExpense))
+            );
+            const balanceStateLabel =
+              netBalance > 0 ? 'Positive Surplus' : netBalance < 0 ? 'Net Deficit' : 'Balanced';
+
+            return (
+              <section
+                aria-label="Financial Overview"
+                className="rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-5"
+              >
+                {/* Section Header */}
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                      Financial Overview
+                    </h2>
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span>
+                        {fo?.scope === 'all_committees'
+                          ? `Across all ${committeesCount} registered ${committeesCount === 1 ? 'committee' : 'committees'}`
+                          : `Across ${committeesCount} owned ${committeesCount === 1 ? 'committee' : 'committees'}`}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-data tabular-nums">
+                        Opening Balance {formatINR(totalOpening, numerals)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-data tabular-nums">
+                        {totalTxns} approved {totalTxns === 1 ? 'entry' : 'entries'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('accounts', 'new_entry')}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Entry</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('accounts', 'ledger')}
+                      className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Wallet className="w-3.5 h-3.5" />
+                      <span>Open Ledger</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Loading Skeleton */}
+                {loading && !overview ? (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-4 border-t border-slate-200 dark:border-slate-800 animate-pulse">
+                    {[0, 1, 2].map((idx) => (
+                      <div key={idx} className="space-y-2.5">
+                        <div className="h-3.5 w-24 rounded bg-slate-200 dark:bg-slate-800" />
+                        <div className="h-8 w-40 rounded bg-slate-200 dark:bg-slate-800" />
+                        <div className="h-3 w-32 rounded bg-slate-100 dark:bg-slate-800/70" />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    {/* 3-Column Primary Financial Summary Strip (Flat hairline separation, tabular figures) */}
+                    <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-slate-800 border-t border-b border-slate-200 dark:border-slate-800">
+                      {/* Total Income */}
+                      <div className="py-4 md:pr-6 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          <span>Total Income</span>
+                          <ArrowUpRight className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                        </div>
+                        <div className="text-2xl sm:text-3xl font-bold font-data tabular-nums tracking-tight text-emerald-700 dark:text-emerald-400">
+                          +{formatINR(totalIncome, numerals)}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-data tabular-nums">
+                          {totalFlow > 0 ? `${incomePct}% of total cash flow` : 'No approved income recorded yet'}
+                        </div>
+                      </div>
+
+                      {/* Total Expenses */}
+                      <div className="py-4 md:px-6 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          <span>Total Expenses</span>
+                          <ArrowDownLeft className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+                        </div>
+                        <div className="text-2xl sm:text-3xl font-bold font-data tabular-nums tracking-tight text-rose-700 dark:text-rose-400">
+                          -{formatINR(totalExpense, numerals)}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-data tabular-nums">
+                          {totalIncome > 0
+                            ? `${fo?.expenseToIncomeRatio ?? Math.round((totalExpense / totalIncome) * 100)}% of income spent`
+                            : 'No approved expenses recorded yet'}
+                        </div>
+                      </div>
+
+                      {/* Current Net Balance */}
+                      <div className="py-4 md:pl-6 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-slate-500 dark:text-slate-400">
+                          <span>Current Net Balance</span>
+                          <span
+                            className={`text-xs font-semibold ${
+                              netBalance >= 0
+                                ? 'text-[#0B4F32] dark:text-emerald-400'
+                                : 'text-rose-700 dark:text-rose-400'
+                            }`}
+                          >
+                            {balanceStateLabel}
+                          </span>
+                        </div>
+                        <div
+                          className={`text-2xl sm:text-3xl font-bold font-data tabular-nums tracking-tight ${
+                            netBalance >= 0
+                              ? 'text-[#0B4F32] dark:text-emerald-400'
+                              : 'text-rose-700 dark:text-rose-400'
+                          }`}
+                        >
+                          {formatINR(netBalance, numerals)}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-data tabular-nums">
+                          {totalIncome > 0
+                            ? `Net retention ${netRetentionPct >= 0 ? '+' : ''}${netRetentionPct}% · Includes opening balance`
+                            : 'Opening balance plus net approved flows'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Visual Proportion Bar: Income Inflow vs Expense Outflow */}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-semibold text-slate-700 dark:text-slate-200">
+                          Income vs. Expense Flow Balance
+                        </span>
+                        <div className="flex items-center gap-4 text-xs text-slate-600 dark:text-slate-300 font-data tabular-nums">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-xs bg-[#0B4F32] dark:bg-emerald-500" />
+                            <span>Income {incomePct}%</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-xs bg-rose-500 dark:bg-rose-400" />
+                            <span>Expenses {expensePct}%</span>
+                          </span>
+                        </div>
+                      </div>
+                      <div
+                        className="h-3 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden"
+                        role="img"
+                        aria-label={`Income ${incomePct} percent, Expenses ${expensePct} percent`}
+                      >
+                        <svg
+                          className="w-full h-full block"
+                          viewBox="0 0 100 12"
+                          preserveAspectRatio="none"
+                          aria-hidden="true"
+                        >
+                          {totalFlow > 0 ? (
+                            <>
+                              <rect
+                                x="0"
+                                y="0"
+                                width={incomePct}
+                                height="12"
+                                className="fill-[#0B4F32] dark:fill-emerald-500"
+                              />
+                              <rect
+                                x={incomePct}
+                                y="0"
+                                width={expensePct}
+                                height="12"
+                                className="fill-rose-500 dark:fill-rose-400"
+                              />
+                            </>
+                          ) : (
+                            <rect
+                              x="0"
+                              y="0"
+                              width="100"
+                              height="12"
+                              className="fill-slate-200 dark:fill-slate-800"
+                            />
+                          )}
+                        </svg>
+                      </div>
+                      {totalFlow === 0 && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Record approved income or expense transactions to visualize cash-flow proportions across committees.
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Per-Committee Visual Financial Breakdown */}
+                    {committeeRows.length > 0 && (
+                      <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                            Committee Financial Breakdown
+                          </h3>
+                          <span className="text-xs text-slate-500 dark:text-slate-400 font-data tabular-nums">
+                            {committeeRows.length} {committeeRows.length === 1 ? 'committee' : 'committees'}
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left border-collapse">
+                            <thead>
+                              <tr className="border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                                <th className="py-2 pr-4">Committee</th>
+                                <th className="py-2 px-3 text-right">Income</th>
+                                <th className="py-2 px-3 text-right">Expenses</th>
+                                <th className="py-2 pl-3 text-right">Net Balance</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs sm:text-sm">
+                              {committeeRows.map((c) => {
+                                const relWidth = Math.max(
+                                  4,
+                                  Math.min(100, Math.round((Math.abs(c.netBalance) / maxCommitteeAbsBalance) * 100))
+                                );
+                                return (
+                                  <tr
+                                    key={c.committeeId}
+                                    className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40 transition-colors"
+                                  >
+                                    <td className="py-3 pr-4 min-w-[200px]">
+                                      <div className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-sm">
+                                        {c.committeeName}
+                                      </div>
+                                      <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 mt-0.5">
+                                        <span className="font-data">{c.committeeId}</span>
+                                        {c.village && (
+                                          <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="truncate max-w-[180px]">{c.village}</span>
+                                          </>
+                                        )}
+                                        {c.isCurrent && (
+                                          <>
+                                            <span aria-hidden="true">·</span>
+                                            <span className="font-semibold text-[#0B4F32] dark:text-emerald-400">
+                                              Active Workspace
+                                            </span>
+                                          </>
+                                        )}
+                                      </div>
+                                      <div className="mt-1.5 h-1.5 w-full max-w-[220px] rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                                        <svg
+                                          className="w-full h-full block"
+                                          viewBox="0 0 100 6"
+                                          preserveAspectRatio="none"
+                                          aria-hidden="true"
+                                        >
+                                          <rect
+                                            x="0"
+                                            y="0"
+                                            width={relWidth}
+                                            height="6"
+                                            rx="3"
+                                            className={
+                                              c.netBalance >= 0
+                                                ? 'fill-[#0B4F32] dark:fill-emerald-500'
+                                                : 'fill-rose-500 dark:fill-rose-400'
+                                            }
+                                          />
+                                        </svg>
+                                      </div>
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-data tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                      +{formatINR(c.totalIncome, numerals)}
+                                    </td>
+                                    <td className="py-3 px-3 text-right font-data tabular-nums font-semibold text-rose-700 dark:text-rose-400 whitespace-nowrap">
+                                      -{formatINR(c.totalExpense, numerals)}
+                                    </td>
+                                    <td
+                                      className={`py-3 pl-3 text-right font-data tabular-nums font-bold whitespace-nowrap ${
+                                        c.netBalance >= 0
+                                          ? 'text-slate-900 dark:text-slate-100'
+                                          : 'text-rose-700 dark:text-rose-400'
+                                      }`}
+                                    >
+                                      {formatINR(c.netBalance, numerals)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            );
+          })()}
+
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-4">
               <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Protected Owner</div>
@@ -1263,12 +1914,13 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                 onChange={(e) => setAcctRoleFilter(e.target.value)}
                 className="min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
               >
-                <option value="all">All Roles</option>
+                <option value="all">All Users</option>
+                <option value="all_admins">All Admins</option>
+                <option value="member">All Members</option>
                 <option value="owner">Owner</option>
                 <option value="admin_main">Primary Admin</option>
                 <option value="admin_secondary">Secondary Admin</option>
                 <option value="committee_admin">Committee Admin</option>
-                <option value="member">Member</option>
               </select>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1531,6 +2183,15 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                               <button
                                 type="button"
+                                onClick={() => setProfileModalUserId(acct.id)}
+                                className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1"
+                                title="View Complete Profile & Activity History"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Profile</span>
+                              </button>
+                              <button
+                                type="button"
                                 disabled={busy || sendingResetEmail}
                                 onClick={() => handleUserResetButtonClick(acct)}
                                 className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-60"
@@ -1560,6 +2221,39 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                             </div>
                           ) : (
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setProfileModalUserId(acct.id)}
+                                className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1"
+                                title="View Full Profile, Financials & Activity History"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Profile</span>
+                              </button>
+                              {acct.role === 'member' && acct.accountStatus === 'active' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handlePromoteToAdmin(acct)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-semibold inline-flex items-center gap-1"
+                                  title="Promote Member to Committee Admin"
+                                >
+                                  <UserCheck className="w-3.5 h-3.5" />
+                                  <span>Make Admin</span>
+                                </button>
+                              )}
+                              {acct.role !== 'member' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleDemoteToMember(acct)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-xs font-semibold inline-flex items-center gap-1"
+                                  title="Demote Admin back to regular Member"
+                                >
+                                  <UserMinus className="w-3.5 h-3.5" />
+                                  <span>Make Member</span>
+                                </button>
+                              )}
                               {acct.accountStatus !== 'active' && (
                                 <button
                                   type="button"
@@ -1656,6 +2350,31 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
               </table>
             </div>
           </div>
+
+          {/* Individual User Profile, Financial Ledger & Activity History Modal */}
+          {profileModalUserId && (
+            <div
+              className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+              onClick={() => setProfileModalUserId(null)}
+            >
+              <div
+                className="w-full max-w-5xl max-h-[92vh] overflow-y-auto rounded-2xl bg-[#F6F8F7] dark:bg-[#0B120F] border border-slate-200 dark:border-slate-800 p-4 sm:p-5 shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <UserProfileView
+                  user={user}
+                  targetUserId={profileModalUserId}
+                  lang={lang}
+                  numeralSystem={numerals}
+                  onProfileUpdated={async () => {
+                    await Promise.all([fetchOverview(), onRefresh()]);
+                  }}
+                  onClose={() => setProfileModalUserId(null)}
+                  embedded
+                />
+              </div>
+            </div>
+          )}
 
           {/* Send Firebase Password Reset Email Modal */}
           {resetEmailAcct && (
@@ -2166,6 +2885,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                   { key: 'dualApprovalEnabled', label: 'Enable Dual-Admin Expense Approval' },
                   { key: 'autoBackupEnabled', label: 'Enable Automatic Database Backups' },
                   { key: 'hideMemberPhonesForMembers', label: 'Mask Member Phones for Read-Only Users' },
+                  { key: 'allowMemberPhotoChange', label: 'Allow Members to Change Own Profile Photo' },
                 ] as const
               ).map((item) => (
                 <label

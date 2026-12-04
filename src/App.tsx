@@ -19,9 +19,13 @@ import {
   AlertCircle,
   Shield,
   MessageSquare,
+  HeartHandshake,
+  PhoneCall,
+  UserCircle2,
 } from 'lucide-react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { apiRequest, getAuthToken, setAuthToken, subscribeToLiveUpdates } from './lib/api';
+import { callingClient, type CallingClientState } from './lib/callingClient';
 import { auth, signInWithGoogle, signOutFirebase } from './firebase';
 import {
   ensureFirebaseUserProfile,
@@ -29,6 +33,7 @@ import {
   syncCommitteeLedgerToFirestore,
 } from './lib/firestoreSync';
 import { LoginScreen } from './components/LoginScreen';
+import { PublicPreviewView } from './components/PublicPreviewView';
 import { DashboardView } from './components/DashboardView';
 import { MembersView } from './components/MembersView';
 import { AccountingView } from './components/AccountingView';
@@ -40,6 +45,10 @@ import { ReportsAuditSettingsView } from './components/ReportsAuditSettingsView'
 import { AdminControlPanelView } from './components/AdminControlPanelView';
 import { OwnerControlPanelView } from './components/OwnerControlPanelView';
 import { GoogleChatView } from './components/GoogleChatView';
+import { MarriageFundView } from './components/MarriageFundView';
+import { CallingHubView } from './components/CallingHubView';
+import { UserProfileView } from './components/UserProfileView';
+import { WebRTCCallOverlay } from './components/WebRTCCallOverlay';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 import {
   isAdminRole,
@@ -50,6 +59,7 @@ import {
   type AuthUser,
   type BankAccountRecord,
   type CommitteeMemberRecord,
+  type CommitteeProfile,
   type DashboardSummary,
   type FundSummary,
   type Language,
@@ -67,6 +77,7 @@ import { APP_MAIN_NAME, COMMITTEE_LOGO_URL, COMMITTEE_TITLE, t } from './i18n/tr
 
 type NavKey =
   | 'dashboard'
+  | 'profile'
   | 'owner_panel'
   | 'admin_panel'
   | 'members'
@@ -75,6 +86,8 @@ type NavKey =
   | 'bank'
   | 'approvals'
   | 'committee'
+  | 'marriage_fund'
+  | 'calling'
   | 'reminders'
   | 'google_chat'
   | 'reports'
@@ -82,8 +95,11 @@ type NavKey =
 
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [committee, setCommittee] = useState<CommitteeProfile | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
+  const [unauthScreen, setUnauthScreen] = useState<'login' | 'preview'>('login');
+  const [loginInitialMode, setLoginInitialMode] = useState<'login' | 'join' | 'register'>('login');
   const [publicBrand, setPublicBrand] = useState<{
     isDemoDataActive: boolean;
     appMainName?: string;
@@ -91,6 +107,7 @@ export default function App() {
     committeeAddress?: string;
     appLogoUrl?: string;
     ownerCredentialsClaimed?: boolean;
+    registeredCommitteesCount?: number;
   }>({ isDemoDataActive: true });
 
   // UI preferences
@@ -126,6 +143,8 @@ export default function App() {
   const [reminders, setReminders] = useState<ReminderLogRecord[]>([]);
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+  const [pendingSignupsCount, setPendingSignupsCount] = useState<number>(0);
+  const [callingState, setCallingState] = useState<CallingClientState>(() => callingClient.getSnapshot());
 
   // Sync theme, lang, and RTL direction on <html>
   useEffect(() => {
@@ -166,6 +185,7 @@ export default function App() {
         remRes,
         notRes,
         audRes,
+        curCommitteeRes,
       ] = await Promise.all([
         apiRequest<{ summary: DashboardSummary; funds: FundSummary[]; settings: AppSettings }>('/api/dashboard'),
         apiRequest<{ members: MemberSummary[] }>('/api/members'),
@@ -178,6 +198,7 @@ export default function App() {
         apiRequest<{ reminders: ReminderLogRecord[] }>('/api/reminders'),
         apiRequest<{ notifications: NotificationRecord[] }>('/api/notifications'),
         apiRequest<{ logs: AuditLogRecord[] }>('/api/audit-logs'),
+        apiRequest<{ committee: CommitteeProfile }>('/api/committees/current').catch(() => null),
       ]);
 
       setSummary(dashRes.summary);
@@ -195,13 +216,33 @@ export default function App() {
       setReminders(remRes.reminders);
       setNotifications(notRes.notifications);
       setAuditLogs(audRes.logs);
+      if (curCommitteeRes?.committee) {
+        setCommittee(curCommitteeRes.committee);
+      }
+      apiRequest<{ pendingCount: number }>('/api/member-signups')
+        .then((sr) => setPendingSignupsCount(Number(sr.pendingCount || 0)))
+        .catch(() => setPendingSignupsCount(0));
     } catch (err: any) {
       if (err?.status === 401) {
         setAuthToken(null);
         setUser(null);
+        setCommittee(null);
       }
     }
   }, []);
+
+  // Connect persistent committee-scoped WebSocket calling client when authenticated
+  useEffect(() => {
+    const unsub = callingClient.subscribe(setCallingState);
+    if (user) {
+      callingClient.connect();
+    } else {
+      callingClient.disconnect();
+    }
+    return () => {
+      unsub();
+    };
+  }, [user]);
 
   // Initial session check
   useEffect(() => {
@@ -215,6 +256,7 @@ export default function App() {
           committeeAddress?: string;
           appLogoUrl?: string;
           ownerCredentialsClaimed?: boolean;
+          registeredCommitteesCount?: number;
         }>('/api/public/info', { skipAuth: true });
         if (active) setPublicBrand(pub);
       } catch {
@@ -226,8 +268,11 @@ export default function App() {
         return;
       }
       try {
-        const res = await apiRequest<{ user: AuthUser }>('/api/auth/me');
-        if (active) setUser(res.user);
+        const res = await apiRequest<{ user: AuthUser; committee?: CommitteeProfile }>('/api/auth/me');
+        if (active) {
+          setUser(res.user);
+          if (res.committee) setCommittee(res.committee);
+        }
       } catch {
         setAuthToken(null);
       } finally {
@@ -326,10 +371,17 @@ export default function App() {
     } catch {
       // ignore
     }
+    callingClient.disconnect();
     setAuthToken(null);
     setUser(null);
+    setCommittee(null);
+    setSummary(null);
+    setSettings(null);
+    setPendingSignupsCount(0);
     setActiveTab('dashboard');
     setMobileMoreOpen(false);
+    setUnauthScreen('login');
+    setLoginInitialMode('login');
   }
 
   function handleNavigate(tab: string, ctx?: string) {
@@ -347,12 +399,16 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  // Keep browser tab title synced with protected Main App Name
+  // Keep browser tab title synced with protected Main App Name (zero real committee name in Public Preview)
   useEffect(() => {
+    if (!user && unauthScreen === 'preview') {
+      document.title = `${APP_MAIN_NAME} · Public Preview (DEMO)`;
+      return;
+    }
     const mainName = settings?.appMainName || publicBrand.appMainName || APP_MAIN_NAME;
     const committee = settings?.committeeName || publicBrand.committeeName || COMMITTEE_TITLE;
     document.title = `${mainName} · ${committee}`;
-  }, [settings?.appMainName, settings?.committeeName, publicBrand.appMainName, publicBrand.committeeName]);
+  }, [user, unauthScreen, settings?.appMainName, settings?.committeeName, publicBrand.appMainName, publicBrand.committeeName]);
 
   if (authChecking) {
     return (
@@ -373,6 +429,27 @@ export default function App() {
   }
 
   if (!user) {
+    if (unauthScreen === 'preview') {
+      return (
+        <PublicPreviewView
+          lang={lang}
+          setLang={setLang}
+          dark={dark}
+          setDark={setDark}
+          onOpenLogin={() => {
+            setLoginInitialMode('login');
+            setUnauthScreen('login');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onOpenRegister={() => {
+            setLoginInitialMode('register');
+            setUnauthScreen('login');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      );
+    }
+
     return (
       <LoginScreen
         lang={lang}
@@ -385,8 +462,17 @@ export default function App() {
         committeeAddress={publicBrand.committeeAddress}
         appLogoUrl={publicBrand.appLogoUrl}
         ownerCredentialsClaimed={publicBrand.ownerCredentialsClaimed}
-        onLoginSuccess={(u) => {
+        registeredCommitteesCount={publicBrand.registeredCommitteesCount}
+        initialAuthMode={loginInitialMode}
+        onExplorePreview={() => {
+          setUnauthScreen('preview');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        onLoginSuccess={(u, c) => {
           setUser(u);
+          if (c) setCommittee(c);
+          setUnauthScreen('login');
+          setLoginInitialMode('login');
           setActiveTab(isOwnerRole(u.role) ? 'owner_panel' : 'dashboard');
         }}
       />
@@ -396,8 +482,8 @@ export default function App() {
   const isOwner = isOwnerRole(user.role);
   const isAdmin = isAdminRole(user.role);
   const effectiveAppMainName = settings?.appMainName || publicBrand.appMainName || APP_MAIN_NAME;
-  const effectiveLogoUrl = settings?.appLogoUrl || COMMITTEE_LOGO_URL;
-  const effectiveCommitteeTitle = settings?.committeeName || COMMITTEE_TITLE;
+  const effectiveLogoUrl = committee?.logoUrl || settings?.appLogoUrl || COMMITTEE_LOGO_URL;
+  const effectiveCommitteeTitle = committee?.committeeName || settings?.committeeName || COMMITTEE_TITLE;
 
   const userRoleBadge = isOwner
     ? t(lang, 'ownerBadge')
@@ -420,6 +506,7 @@ export default function App() {
         ]
       : []),
     { key: 'dashboard', label: t(lang, 'navDashboard'), icon: LayoutDashboard },
+    { key: 'profile', label: t(lang, 'navMyProfile'), icon: UserCircle2 },
     ...(isAdmin
       ? [
           {
@@ -433,8 +520,15 @@ export default function App() {
           },
         ]
       : []),
-    { key: 'members', label: t(lang, 'navMembers'), icon: Users },
+    {
+      key: 'members',
+      label: t(lang, 'navMembers'),
+      icon: Users,
+      badge: isAdmin && pendingSignupsCount > 0 ? pendingSignupsCount : undefined,
+    },
     { key: 'accounts', label: t(lang, 'navAccounts'), icon: Wallet },
+    { key: 'marriage_fund', label: t(lang, 'navMarriageFund'), icon: HeartHandshake },
+    { key: 'calling', label: t(lang, 'navCalling'), icon: PhoneCall },
     { key: 'salaries', label: t(lang, 'navSalaries'), icon: Banknote },
     {
       key: 'bank',
@@ -476,6 +570,11 @@ export default function App() {
             <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate" title={effectiveCommitteeTitle}>
               {effectiveCommitteeTitle}
             </div>
+            {(committee?.committeeId || user.committeeId) && (
+              <div className="text-[10px] font-data font-bold text-amber-700 dark:text-amber-300 truncate">
+                {committee?.committeeId || user.committeeId}
+              </div>
+            )}
           </div>
         </div>
 
@@ -516,12 +615,30 @@ export default function App() {
         {/* User Role & Quick Controls Footer */}
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
           <PWAInstallButton lang={lang} variant="sidebar" />
-          <div className="px-2">
-            <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">{user.fullName}</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              {userRoleBadge}
+          <button
+            type="button"
+            onClick={() => handleNavigate('profile')}
+            className="w-full px-2 py-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors flex items-center gap-2.5 text-left"
+            title={t(lang, 'navMyProfile')}
+          >
+            {user.profilePhotoUrl ? (
+              <img
+                src={user.profilePhotoUrl}
+                alt={user.fullName}
+                className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-full bg-[#0B4F32]/10 dark:bg-emerald-900/40 text-[#0B4F32] dark:text-emerald-300 flex items-center justify-center text-xs font-bold shrink-0">
+                {(user.fullName || user.username || 'U').slice(0, 2).toUpperCase()}
+              </div>
+            )}
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">{user.fullName}</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                {userRoleBadge}
+              </div>
             </div>
-          </div>
+          </button>
           <div className="flex items-center justify-between gap-1.5">
             <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900">
               {(['en', 'hi', 'ur'] as Language[]).map((l) => (
@@ -575,17 +692,33 @@ export default function App() {
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
             <PWAInstallButton lang={lang} variant="header" />
-            <span className="hidden sm:inline text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              {isOwner
-                ? `Owner / Super Admin · ${user.username}`
-                : isAdmin
-                ? user.role === 'admin_main'
-                  ? `Primary Admin · ${user.username}`
-                  : user.role === 'committee_admin'
-                  ? `Committee Admin · ${user.username}`
-                  : `Secondary Admin · ${user.username}`
-                : `Read-Only · ${user.username}`}
-            </span>
+            <button
+              type="button"
+              onClick={() => handleNavigate('profile')}
+              className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap"
+              title={t(lang, 'navMyProfile')}
+            >
+              {user.profilePhotoUrl ? (
+                <img
+                  src={user.profilePhotoUrl}
+                  alt={user.fullName}
+                  className="w-5 h-5 rounded-full object-cover"
+                />
+              ) : (
+                <UserCircle2 className="w-4 h-4 text-[#0B4F32] dark:text-emerald-400" />
+              )}
+              <span>
+                {isOwner
+                  ? `Owner · ${user.username}`
+                  : isAdmin
+                  ? user.role === 'admin_main'
+                    ? `Primary Admin · ${user.username}`
+                    : user.role === 'committee_admin'
+                    ? `Committee Admin · ${user.username}`
+                    : `Secondary Admin · ${user.username}`
+                  : `Member · ${user.username}`}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => handleNavigate('reminders')}
@@ -646,10 +779,12 @@ export default function App() {
               lang={lang}
               numerals={numerals}
               settings={settings}
+              committee={committee}
               bankAccounts={bankAccounts}
               funds={funds}
               onRefresh={loadAllData}
               onUserUpdated={(updated) => setUser(updated)}
+              onCommitteeUpdated={(updated) => setCommittee(updated)}
               onNotify={showToast}
               onConnectFirebase={handleConnectFirebase}
               onSyncFirestore={handleSyncToFirestore}
@@ -665,7 +800,27 @@ export default function App() {
               summary={summary}
               funds={funds}
               recentTransactions={transactions}
+              settings={settings}
+              committee={committee}
               onNavigate={handleNavigate}
+            />
+          )}
+
+          {activeTab === 'profile' && (
+            <UserProfileView
+              user={user}
+              lang={lang}
+              numeralSystem={numerals}
+              onProfileUpdated={async () => {
+                await loadAllData();
+                try {
+                  const me = await apiRequest<{ user: AuthUser; committee?: CommitteeProfile }>('/api/auth/me');
+                  if (me?.user) setUser(me.user);
+                  if (me?.committee) setCommittee(me.committee);
+                } catch {
+                  // ignore
+                }
+              }}
             />
           )}
 
@@ -792,6 +947,29 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'marriage_fund' && (
+            <MarriageFundView
+              user={user}
+              committeeName={effectiveCommitteeTitle}
+              committeeId={committee?.committeeId || user.committeeId || 'CMT-SGN-0001'}
+              lang={lang}
+              numerals={numerals}
+              members={members}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeTab === 'calling' && (
+            <CallingHubView
+              user={user}
+              committeeId={committee?.committeeId || user.committeeId || 'CMT-SGN-0001'}
+              committeeName={effectiveCommitteeTitle}
+              onlineUserIds={callingState.onlineUserIds}
+              wsConnected={callingState.wsConnected}
+              onNotify={showToast}
+            />
+          )}
+
           {(activeTab === 'reports' || activeTab === 'settings') && (
             <ReportsAuditSettingsView
               user={user}
@@ -813,6 +991,9 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Global Incoming / Active Committee WebRTC Call Overlay */}
+      <WebRTCCallOverlay call={callingState.call} committeeName={effectiveCommitteeTitle} />
 
       {/* Mobile Fixed Bottom Navigation Bar (Thumb-zone ergonomic 5 tabs) */}
       <nav className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#111B16]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe">
@@ -846,7 +1027,7 @@ export default function App() {
             onClick={() => setMobileMoreOpen(true)}
             className={`flex flex-col items-center justify-center gap-0.5 min-h-[48px] ${
               mobileMoreOpen ||
-              ['owner_panel', 'admin_panel', 'salaries', 'bank', 'approvals', 'committee', 'reminders', 'google_chat', 'settings'].includes(activeTab)
+              ['profile', 'owner_panel', 'admin_panel', 'marriage_fund', 'calling', 'salaries', 'bank', 'approvals', 'committee', 'reminders', 'google_chat', 'settings'].includes(activeTab)
                 ? 'text-[#0B4F32] dark:text-emerald-400 font-bold'
                 : 'text-slate-500 dark:text-slate-400'
             }`}

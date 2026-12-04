@@ -11,11 +11,18 @@ import {
   Check,
   X,
   RefreshCw,
+  Shield,
+  UserCheck,
+  Lock,
+  PhoneCall,
+  Video,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { callingClient } from '../lib/callingClient';
 import { downloadMemberReceiptPDF } from '../lib/exports';
 import {
   isAdminRole,
+  isOwnerRole,
   type AuthUser,
   type BankAccountRecord,
   type FundSummary,
@@ -24,6 +31,8 @@ import {
   type NumeralSystem,
 } from '../types';
 import { formatINR, formatMonthKey, t, toDisplayDigits } from '../i18n/translations';
+import { PendingSignupsPanel } from './PendingSignupsPanel';
+import { UserProfileView } from './UserProfileView';
 
 interface MembersViewProps {
   user: AuthUser;
@@ -48,17 +57,23 @@ export const MembersView: React.FC<MembersViewProps> = ({
   onRefresh,
   onNotify,
 }) => {
+  const isOwner = isOwnerRole(user.role);
   const isAdmin = isAdminRole(user.role);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'partial' | 'paid' | 'inactive'>(
     initialFilter === 'pending' ? 'pending' : 'all'
   );
-  const [expandedId, setExpandedId] = useState<string | null>(members[0]?.id || null);
+  const [expandedId, setExpandedId] = useState<string | null>(
+    isAdmin ? members[0]?.id || null : user.memberId || null
+  );
 
   // Modals
   const [showAddModal, setShowAddModal] = useState(false);
   const [editMember, setEditMember] = useState<MemberSummary | null>(null);
   const [collectMember, setCollectMember] = useState<MemberSummary | null>(null);
+  const [profileTargetUserId, setProfileTargetUserId] = useState<string | null>(null);
+  const [promoteTarget, setPromoteTarget] = useState<MemberSummary | null>(null);
+  const [promoteReason, setPromoteReason] = useState('');
 
   // Add/Edit form state
   const [formName, setFormName] = useState('');
@@ -66,6 +81,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
   const [formVillage, setFormVillage] = useState('');
   const [formMonthly, setFormMonthly] = useState('500');
   const [formJoinDate, setFormJoinDate] = useState(new Date().toISOString().slice(0, 10));
+  const [formTempPassword, setFormTempPassword] = useState('');
   const [formStatus, setFormStatus] = useState<'active' | 'inactive'>('active');
   const [submitting, setSubmitting] = useState(false);
 
@@ -122,10 +138,12 @@ export const MembersView: React.FC<MembersViewProps> = ({
     setFormVillage('Ragdih');
     setFormMonthly('500');
     setFormJoinDate(new Date().toISOString().slice(0, 10));
+    setFormTempPassword('');
     setShowAddModal(true);
   }
 
   function openEditModal(m: MemberSummary) {
+    if (!isOwner) return;
     setEditMember(m);
     setFormName(m.fullName);
     setFormPhone(m.phone);
@@ -179,7 +197,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
     e.preventDefault();
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ memberCode: string; defaultPassword: string }>('/api/members', {
+      const res = await apiRequest<{ memberCode: string; temporaryPassword?: string; defaultPassword: string }>('/api/members', {
         method: 'POST',
         body: {
           fullName: formName,
@@ -187,13 +205,44 @@ export const MembersView: React.FC<MembersViewProps> = ({
           village: formVillage,
           monthlyAmount: Number(formMonthly),
           joiningDate: formJoinDate,
+          password: formTempPassword.trim() || undefined,
         },
       });
       setShowAddModal(false);
       onRefresh();
-      onNotify(`Member ${res.memberCode} added. Login password: ${res.defaultPassword}`, 'success');
+      onNotify(
+        `Member ${res.memberCode} created! Login ID: ${res.memberCode} · Temp Password: ${res.temporaryPassword || res.defaultPassword}`,
+        'success'
+      );
     } catch (err: any) {
       onNotify(err.message || 'Failed to add member', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handlePromoteMemberToAdmin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!promoteTarget) return;
+    setSubmitting(true);
+    try {
+      await apiRequest('/api/admin/roles/promote', {
+        method: 'POST',
+        body: {
+          userId: promoteTarget.userId || undefined,
+          memberId: promoteTarget.id,
+          reason: promoteReason.trim() || `Promoted ${promoteTarget.fullName} (${promoteTarget.memberCode}) from Member to Admin`,
+        },
+      });
+      onNotify(
+        `${promoteTarget.fullName} (${promoteTarget.memberCode}) promoted to Admin. Logged in Audit Trail & Owner notified.`,
+        'success'
+      );
+      setPromoteTarget(null);
+      setPromoteReason('');
+      onRefresh();
+    } catch (err: any) {
+      onNotify(err?.message || 'Could not promote member to Admin.', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -285,8 +334,18 @@ export const MembersView: React.FC<MembersViewProps> = ({
     });
   }
 
+  const canReviewSignups =
+    isOwnerRole(user.role) || (isAdmin && Boolean(user.permissions?.canManageMembers));
+
   return (
     <div className="space-y-6">
+      {canReviewSignups && (
+        <PendingSignupsPanel
+          onApproved={onRefresh}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="p-4 rounded-xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800">
@@ -390,8 +449,14 @@ export const MembersView: React.FC<MembersViewProps> = ({
                       <span className="text-base font-bold text-slate-900 dark:text-slate-100">
                         {m.fullName}
                       </span>
+                      {m.userRole && m.userRole !== 'member' && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-bold uppercase tracking-wide">
+                          {m.userRole === 'owner' ? 'Owner' : 'Admin'}
+                        </span>
+                      )}
                       <span className="text-xs text-slate-500 dark:text-slate-400">
-                        · {m.village} · {m.phone}
+                        · {m.village}
+                        {!m.isPrivateRedacted && m.phone ? ` · ${m.phone}` : ''}
                       </span>
                       {m.status === 'inactive' && (
                         <span className="text-xs font-semibold text-rose-600 dark:text-rose-400">
@@ -399,75 +464,164 @@ export const MembersView: React.FC<MembersViewProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="text-xs text-slate-600 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
-                      <span>
-                        Monthly: <strong className="font-data text-slate-900 dark:text-slate-200">{formatINR(m.monthlyAmount, numerals)}</strong>
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {t(lang, 'paidMonths')}: <strong className="font-data text-emerald-700 dark:text-emerald-400">{formatINR(m.totalPaid, numerals)}</strong>
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      {m.outstandingAmount > 0 ? (
-                        <span className="text-rose-700 dark:text-rose-400 font-semibold">
-                          {t(lang, 'outstanding')}: <span className="font-data">{formatINR(m.outstandingAmount, numerals)}</span> ({toDisplayDigits(m.pendingMonthsCount, numerals)} {t(lang, 'monthsPending')} · {t(lang, 'pendingSince')}: {m.pendingSince ? formatMonthKey(m.pendingSince, lang, numerals) : '-'})
+                    {m.isPrivateRedacted ? (
+                      <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5">
+                        <Lock className="w-3 h-3 shrink-0" />
+                        <span>Committee Directory Member · Joined {m.joiningDate} · Personal financial details are private</span>
+                      </div>
+                    ) : (
+                      <div className="text-xs text-slate-600 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span>
+                          Monthly: <strong className="font-data text-slate-900 dark:text-slate-200">{formatINR(m.monthlyAmount, numerals)}</strong>
                         </span>
-                      ) : (
-                        <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                          {m.status === 'active' ? t(lang, 'upToDate') : 'Inactive Account'}
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {t(lang, 'paidMonths')}: <strong className="font-data text-emerald-700 dark:text-emerald-400">{formatINR(m.totalPaid, numerals)}</strong>
                         </span>
-                      )}
-                    </div>
+                        <span aria-hidden="true">·</span>
+                        {m.outstandingAmount > 0 ? (
+                          <span className="text-rose-700 dark:text-rose-400 font-semibold">
+                            {t(lang, 'outstanding')}: <span className="font-data">{formatINR(m.outstandingAmount, numerals)}</span> ({toDisplayDigits(m.pendingMonthsCount, numerals)} {t(lang, 'monthsPending')} · {t(lang, 'pendingSince')}: {m.pendingSince ? formatMonthKey(m.pendingSince, lang, numerals) : '-'})
+                          </span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                            {m.status === 'active' ? t(lang, 'upToDate') : 'Inactive Account'}
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <span className="text-slate-400 shrink-0">
                     {isExpanded ? <ChevronUp className="w-5 h-5" /> : <ChevronDown className="w-5 h-5" />}
                   </span>
                 </button>
 
-                {isAdmin && (
-                  <div className="flex items-center gap-2 shrink-0">
-                    {m.status === 'active' && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {/* Direct Audio & Video Call Icons for active same-committee members */}
+                  {m.status === 'active' && m.userId && m.userId !== user.id && (
+                    <>
                       <button
                         type="button"
-                        onClick={() => openCollectModal(m)}
-                        className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                        onClick={() =>
+                          void callingClient.startOutgoingCall({
+                            targetUserId: m.userId!,
+                            targetName: m.fullName,
+                            targetUsername: m.memberCode,
+                            targetRole: m.userRole || 'member',
+                            targetPhoneCallable: m.isPrivateRedacted ? '' : m.phone || '',
+                            callType: 'in_app_audio',
+                          })
+                        }
+                        aria-label={`Audio Call ${m.fullName}`}
+                        title={`In-App Audio Call ${m.fullName}`}
+                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
                       >
-                        <IndianRupee className="w-3.5 h-3.5" />
-                        <span>{t(lang, 'recordContribution')}</span>
+                        <PhoneCall className="w-4 h-4" />
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void callingClient.startOutgoingCall({
+                            targetUserId: m.userId!,
+                            targetName: m.fullName,
+                            targetUsername: m.memberCode,
+                            targetRole: m.userRole || 'member',
+                            targetPhoneCallable: m.isPrivateRedacted ? '' : m.phone || '',
+                            callType: 'in_app_video',
+                          })
+                        }
+                        aria-label={`Video Call ${m.fullName}`}
+                        title={`In-App Video Call ${m.fullName}`}
+                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <Video className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
+
+                  {/* View Individual Profile: Owner sees all; Admin sees regular members; Member sees ONLY self */}
+                  {(isOwner || (isAdmin && (!m.userRole || m.userRole === 'member')) || (!isAdmin && m.id === user.memberId)) && (
                     <button
                       type="button"
-                      onClick={() => openEditModal(m)}
-                      aria-label={`Edit ${m.fullName}`}
-                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      onClick={() => setProfileTargetUserId(m.userId || m.id)}
+                      className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                     >
-                      <Edit3 className="w-4 h-4" />
+                      <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Profile</span>
                     </button>
-                    {m.status === 'active' && (
+                  )}
+
+                  {/* Admin & Owner: Promote Member -> Admin ONLY (never demote/delete/suspend) */}
+                  {isAdmin && m.status === 'active' && (!m.userRole || m.userRole === 'member') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPromoteTarget(m);
+                        setPromoteReason('');
+                      }}
+                      title="Promote Member to Committee Admin (Owner will be notified)"
+                      className="min-h-[40px] px-3 py-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Shield className="w-3.5 h-3.5" />
+                      <span>Promote to Admin</span>
+                    </button>
+                  )}
+
+                  {isAdmin && m.status === 'active' && (
+                    <button
+                      type="button"
+                      onClick={() => openCollectModal(m)}
+                      className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    >
+                      <IndianRupee className="w-3.5 h-3.5" />
+                      <span>{t(lang, 'recordContribution')}</span>
+                    </button>
+                  )}
+
+                  {/* Strictly Owner-Only: Edit Member details/amount & Remove/Deactivate Member */}
+                  {isOwner && (
+                    <>
                       <button
                         type="button"
-                        onClick={() => handleDeactivateMember(m)}
-                        aria-label={`Deactivate ${m.fullName}`}
-                        title="Deactivate member (preserves history)"
-                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                        onClick={() => openEditModal(m)}
+                        aria-label={`Edit ${m.fullName}`}
+                        title="Owner Only: Edit Member"
+                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                       >
-                        <UserX className="w-4 h-4" />
+                        <Edit3 className="w-4 h-4" />
                       </button>
-                    )}
-                  </div>
-                )}
+                      {m.status === 'active' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeactivateMember(m)}
+                          aria-label={`Deactivate ${m.fullName}`}
+                          title="Owner Only: Remove / Deactivate member (preserves history)"
+                          className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                        >
+                          <UserX className="w-4 h-4" />
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
 
               {/* Expanded Monthly Contribution Matrix */}
               {isExpanded && (
                 <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800/80">
-                  <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2.5">
-                    Monthly Payment Ledger (Joined {m.joiningDate})
-                  </div>
-                  {m.monthHistory.length === 0 ? (
-                    <p className="text-xs text-slate-500 dark:text-slate-400">No active billing months.</p>
+                  {m.isPrivateRedacted ? (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5" />
+                      Individual payment history and private contact details of other members are protected for privacy. Open your own profile to view your personal financial history.
+                    </p>
                   ) : (
+                    <>
+                      <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2.5">
+                        Monthly Payment Ledger (Joined {m.joiningDate})
+                      </div>
+                      {m.monthHistory.length === 0 ? (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">No active billing months.</p>
+                      ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                       {m.monthHistory.map((mh) => (
                         <div
@@ -526,7 +680,9 @@ export const MembersView: React.FC<MembersViewProps> = ({
                           )}
                         </div>
                       ))}
-                    </div>
+                      </div>
+                      )}
+                    </>
                   )}
                 </div>
               )}
@@ -607,8 +763,21 @@ export const MembersView: React.FC<MembersViewProps> = ({
                   />
                 </div>
               </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Temporary Password (optional — defaults to Member@123)
+                </label>
+                <input
+                  type="text"
+                  minLength={6}
+                  placeholder="Member@123"
+                  value={formTempPassword}
+                  onChange={(e) => setFormTempPassword(e.target.value)}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                />
+              </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                A Read-Only Member Login account (Member ID + default password <span className="font-data">Member@123</span>) will be generated automatically.
+                Member can log in using their assigned Member ID or Mobile Number + temporary password, and can update their own password inside My Profile.
               </p>
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -631,8 +800,77 @@ export const MembersView: React.FC<MembersViewProps> = ({
         </div>
       )}
 
-      {/* Edit Member Modal */}
-      {editMember && isAdmin && (
+      {/* Promote Member to Admin Confirmation Modal (Owner & Admin) */}
+      {promoteTarget && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Shield className="w-5 h-5 text-emerald-600" />
+                Promote Member to Admin
+              </h3>
+              <button type="button" onClick={() => setPromoteTarget(null)} className="p-1 text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 mb-4">
+              Promote <strong>{promoteTarget.fullName}</strong> ({promoteTarget.memberCode}) from <strong>Member</strong> to <strong>Committee Admin</strong>. This action is recorded in the immutable Audit Log and immediately notifies the Committee Owner.
+            </p>
+            <form onSubmit={handlePromoteMemberToAdmin} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Reason for Promotion (Audit Log)
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  value={promoteReason}
+                  onChange={(e) => setPromoteReason(e.target.value)}
+                  placeholder="e.g., Appointed to help with monthly chanda collection"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPromoteTarget(null)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold"
+                >
+                  {submitting ? 'Promoting...' : 'Confirm Promote to Admin'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Individual Profile Drawer / Modal */}
+      {profileTargetUserId && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
+          <div className="w-full max-w-5xl max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 sm:p-6">
+            <UserProfileView
+              user={user}
+              targetUserId={profileTargetUserId}
+              lang={lang}
+              numeralSystem={numerals}
+              onProfileUpdated={onRefresh}
+              onClose={() => setProfileTargetUserId(null)}
+              embedded
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Edit Member Modal (Strictly Owner-Only) */}
+      {editMember && isOwner && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
             <div className="flex items-center justify-between mb-4">

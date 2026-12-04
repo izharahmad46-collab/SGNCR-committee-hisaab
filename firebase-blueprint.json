@@ -444,6 +444,7 @@
         "reminderFrequency": { "type": "string", "enum": ["monthly", "biweekly", "weekly"] },
         "defaultMonthlyContribution": { "type": "number", "minimum": 10, "maximum": 100000 },
         "hideMemberPhonesForMembers": { "type": "boolean" },
+        "allowMemberPhotoChange": { "type": "boolean" },
         "isDemoDataActive": { "type": "boolean" },
         "lastSyncedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -458,6 +459,258 @@
         "defaultMonthlyContribution",
         "hideMemberPhonesForMembers",
         "isDemoDataActive",
+        "updatedAt"
+      ]
+    },
+    "CommitteeRecord": {
+      "title": "CommitteeRecord",
+      "description": "Isolated village/masjid committee tenant profile owned by a single verified Owner.",
+      "type": "object",
+      "properties": {
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "committeeName": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "village": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "address": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUniqueId": { "type": "string", "minLength": 4, "maxLength": 48 },
+        "ownerName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "ownerMobileMasked": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["active"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "committeeId",
+        "committeeName",
+        "village",
+        "address",
+        "ownerUid",
+        "ownerUniqueId",
+        "ownerName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CommitteeOwnerLock": {
+      "title": "CommitteeOwnerLock",
+      "description": "Immutable single-owner cryptographic lock (/committees/{committeeId}/owner_lock/primary) preventing unauthorized second Owner creation.",
+      "type": "object",
+      "properties": {
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerUniqueId": { "type": "string", "minLength": 4, "maxLength": 48 },
+        "ownerEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["committeeId", "ownerUid", "ownerUniqueId", "createdAt"]
+    },
+    "CommitteeTenantSettings": {
+      "title": "CommitteeTenantSettings",
+      "description": "Per-committee tenant configuration isolated strictly to its verified Owner.",
+      "type": "object",
+      "properties": {
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48 },
+        "committeeName": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "village": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "address": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "defaultLanguage": { "type": "string", "enum": ["en", "hi", "ur"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["committeeId", "committeeName", "village", "address", "updatedAt"]
+    },
+    "CommitteeAuditLog": {
+      "title": "CommitteeAuditLog",
+      "description": "Tenant-isolated append-only audit log for a specific committee.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "committeeId",
+        "ownerUid",
+        "timestamp",
+        "actorId",
+        "actorName",
+        "action",
+        "entityType",
+        "entityId",
+        "createdAt"
+      ]
+    },
+    "CommitteeAdminRecord": {
+      "title": "CommitteeAdminRecord",
+      "description": "Committee-scoped Admin account managed strictly by that committee's sole Owner (never second owner).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["admin_main", "admin_secondary", "committee_admin"] },
+        "status": { "type": "string", "enum": ["active", "suspended", "pending"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "fullName", "username", "role", "status", "createdAt", "updatedAt"]
+    },
+    "MemberSignupRequestRecord": {
+      "title": "MemberSignupRequestRecord",
+      "description": "Committee-scoped Member self-signup request awaiting Owner or Admin approval.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "village": { "type": "string", "maxLength": 160 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "assignedMemberCode": { "type": "string", "maxLength": 32 },
+        "reviewedByName": { "type": "string", "maxLength": 120 },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "fullName", "status", "createdAt", "updatedAt"]
+    },
+    "CommitteeMemberTenantRecord": {
+      "title": "CommitteeMemberTenantRecord",
+      "description": "Approved member summary isolated strictly inside a committee tenant.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "village": { "type": "string", "maxLength": 160 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "monthlyAmount": { "type": "number", "minimum": 0, "maximum": 1000000 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "memberCode", "fullName", "monthlyAmount", "status", "createdAt", "updatedAt"]
+    },
+    "MarriageFundEntryRecord": {
+      "title": "MarriageFundEntryRecord",
+      "description": "Dedicated Marriage Fund (Shadi Fund) collection or payout ledger entry isolated per committee.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "receiptNo": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "entryType": { "type": "string", "enum": ["collection", "payout"] },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "amount": { "type": "number", "minimum": 1, "maximum": 100000000 },
+        "paymentMethod": { "type": "string", "enum": ["Cash", "UPI", "Bank"] },
+        "partyName": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "guardianName": { "type": "string", "maxLength": 160 },
+        "marriageDate": { "type": "string", "maxLength": 16 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["approved", "pending_approval", "rejected"] },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "receiptNo", "entryType", "date", "amount", "paymentMethod", "partyName", "status", "createdByName", "createdAt", "updatedAt"]
+    },
+    "CommitteeCallLogRecord": {
+      "title": "CommitteeCallLogRecord",
+      "description": "Append-only committee call history metadata for In-App WebRTC Audio/Video and Phone/WhatsApp calls with participant-level privacy.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "callType": { "type": "string", "enum": ["in_app_audio", "in_app_video", "direct_phone", "phone", "whatsapp"] },
+        "callerUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "callerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "calleeUserId": { "type": "string", "maxLength": 128 },
+        "calleeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "calleePhoneMasked": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["initiated", "ringing", "answered", "connected", "missed", "declined", "ended", "failed"] },
+        "durationSeconds": { "type": "integer", "minimum": 0, "maximum": 86400 },
+        "startedAt": { "type": "string", "maxLength": 40 },
+        "endedAt": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "callType", "callerUserId", "callerName", "calleeName", "status", "durationSeconds", "createdAt"]
+    },
+    "CommitteeCallSignal": {
+      "title": "CommitteeCallSignal",
+      "description": "Ephemeral same-committee WebRTC Audio/Video signaling state automatically deleted when a call ends, declines, or misses.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "callType": { "type": "string", "enum": ["in_app_audio", "in_app_video"] },
+        "callerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "callerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "callerPhotoUrl": { "type": "string", "maxLength": 500 },
+        "calleeUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "calleeName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "committeeName": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["ringing", "answered", "connected", "declined", "missed", "ended"] },
+        "offerSdp": { "type": "string", "maxLength": 16000 },
+        "answerSdp": { "type": "string", "maxLength": 16000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "callType", "callerUid", "callerName", "calleeUid", "calleeName", "status", "createdAt", "updatedAt"]
+    },
+    "CommitteeUserProfile": {
+      "title": "CommitteeUserProfile",
+      "description": "Phase 2 private Individual Profile for Committee Owners, Admins, and Members with strict RBAC & privacy isolation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["owner", "admin_main", "admin_secondary", "committee_admin", "member"] },
+        "phone": { "type": "string", "maxLength": 24 },
+        "profilePhotoUrl": { "type": "string", "maxLength": 500 },
+        "village": { "type": "string", "maxLength": 160 },
+        "joiningDate": { "type": "string", "maxLength": 16 },
+        "accountStatus": { "type": "string", "enum": ["active", "inactive", "suspended"] },
+        "totalDeposit": { "type": "number", "minimum": 0 },
+        "totalPayment": { "type": "number", "minimum": 0 },
+        "currentBalance": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "committeeId",
+        "ownerUid",
+        "username",
+        "fullName",
+        "role",
+        "accountStatus",
+        "totalDeposit",
+        "totalPayment",
+        "currentBalance",
+        "createdAt",
         "updatedAt"
       ]
     }
@@ -526,6 +779,50 @@
     "/protected_branding/{brandId}": {
       "schema": { "$ref": "#/entities/ProtectedBranding" },
       "description": "Owner-only locked main application name ('SGN Committee Hisaab')."
+    },
+    "/committees/{committeeId}": {
+      "schema": { "$ref": "#/entities/CommitteeRecord" },
+      "description": "Multi-committee isolated tenant registry — each committee has strictly one immutable Owner."
+    },
+    "/committees/{committeeId}/owner_lock/{lockId}": {
+      "schema": { "$ref": "#/entities/CommitteeOwnerLock" },
+      "description": "Immutable single-owner lock document (lockId == 'primary') preventing second Owner creation."
+    },
+    "/committees/{committeeId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantSettings" },
+      "description": "Tenant-isolated committee settings accessible strictly by that committee's Owner."
+    },
+    "/committees/{committeeId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CommitteeAuditLog" },
+      "description": "Tenant-isolated append-only audit trail for a specific committee."
+    },
+    "/committees/{committeeId}/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/CommitteeAdminRecord" },
+      "description": "Tenant-isolated committee admin accounts managed solely by the committee Owner."
+    },
+    "/committees/{committeeId}/signup_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/MemberSignupRequestRecord" },
+      "description": "Tenant-isolated Member self-signup requests awaiting Owner/Admin approval."
+    },
+    "/committees/{committeeId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/CommitteeMemberTenantRecord" },
+      "description": "Tenant-isolated approved committee member profiles."
+    },
+    "/committees/{committeeId}/marriage_fund/{entryId}": {
+      "schema": { "$ref": "#/entities/MarriageFundEntryRecord" },
+      "description": "Tenant-isolated Marriage Fund (Shadi Fund) collection and payout ledger."
+    },
+    "/committees/{committeeId}/call_logs/{callId}": {
+      "schema": { "$ref": "#/entities/CommitteeCallLogRecord" },
+      "description": "Tenant-isolated append-only committee calling history (participants read own history; Owner oversees committee)."
+    },
+    "/committees/{committeeId}/call_signaling/{callId}": {
+      "schema": { "$ref": "#/entities/CommitteeCallSignal" },
+      "description": "Ephemeral same-committee WebRTC signaling documents automatically deleted upon call completion."
+    },
+    "/committees/{committeeId}/user_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/CommitteeUserProfile" },
+      "description": "Phase 2 private Individual User Profiles with strict Member privacy isolation and Owner-controlled role & status governance."
     }
   }
 }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Users,
@@ -12,13 +12,19 @@ import {
   Cloud,
   Crown,
   CheckCircle2,
+  Building2,
+  UserPlus,
+  Compass,
+  ArrowRight,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import { signInWithGoogle, triggerFirebasePasswordResetEmail } from '../firebase';
 import { ensureFirebaseUserProfile } from '../lib/firestoreSync';
-import type { AuthUser, Language } from '../types';
+import type { AuthUser, CommitteeProfile, Language } from '../types';
 import { APP_MAIN_NAME, COMMITTEE_TITLE, COMMITTEE_ADDRESS, COMMITTEE_LOGO_URL, t } from '../i18n/translations';
 import { PWAInstallButton } from './PWAInstallButton';
+import { OwnerRegistrationWizard } from './OwnerRegistrationWizard';
+import { MemberSignupWizard } from './MemberSignupWizard';
 
 interface LoginScreenProps {
   lang: Language;
@@ -31,7 +37,10 @@ interface LoginScreenProps {
   committeeAddress?: string;
   appLogoUrl?: string;
   ownerCredentialsClaimed?: boolean;
-  onLoginSuccess: (user: AuthUser) => void;
+  registeredCommitteesCount?: number;
+  initialAuthMode?: 'login' | 'join' | 'register';
+  onExplorePreview?: () => void;
+  onLoginSuccess: (user: AuthUser, committee?: CommitteeProfile) => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -45,9 +54,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   committeeAddress,
   appLogoUrl,
   ownerCredentialsClaimed,
+  registeredCommitteesCount,
+  initialAuthMode = 'login',
+  onExplorePreview,
   onLoginSuccess,
 }) => {
+  const [authMode, setAuthMode] = useState<'login' | 'join' | 'register'>(initialAuthMode);
+
+  useEffect(() => {
+    setAuthMode(initialAuthMode);
+  }, [initialAuthMode]);
   const [loginType, setLoginType] = useState<'owner' | 'admin' | 'member'>('admin');
+  const [committeeIdInput, setCommitteeIdInput] = useState('');
   const [username, setUsername] = useState('ADMIN-01');
   const [password, setPassword] = useState('Admin@123');
   const [otpCode, setOtpCode] = useState('');
@@ -86,12 +104,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const res = await apiRequest<{
         token?: string;
         user?: AuthUser;
+        committee?: CommitteeProfile;
         requiresTwoFactor?: boolean;
         message?: string;
       }>('/api/auth/login', {
         method: 'POST',
         skipAuth: true,
-        body: { username, password, loginType, otpCode: requiresTwoFactor ? otpCode : undefined },
+        body: {
+          username,
+          password,
+          loginType,
+          committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
+          otpCode: requiresTwoFactor ? otpCode : undefined,
+        },
       });
 
       if (res.requiresTwoFactor) {
@@ -102,7 +127,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       if (res.token && res.user) {
         setAuthToken(res.token);
-        onLoginSuccess(res.user);
+        onLoginSuccess(res.user, res.committee);
       }
     } catch (err: any) {
       setError(err?.message || 'Sign in failed.');
@@ -130,14 +155,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const fbUser = await signInWithGoogle();
       await ensureFirebaseUserProfile(fbUser);
       const idToken = await fbUser.getIdToken();
-      const res = await apiRequest<{ token?: string; user?: AuthUser }>('/api/auth/firebase-login', {
-        method: 'POST',
-        skipAuth: true,
-        body: { idToken },
-      });
+      const res = await apiRequest<{ token?: string; user?: AuthUser; committee?: CommitteeProfile }>(
+        '/api/auth/firebase-login',
+        {
+          method: 'POST',
+          skipAuth: true,
+          body: {
+            idToken,
+            committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
+          },
+        }
+      );
       if (res.token && res.user) {
         setAuthToken(res.token);
-        onLoginSuccess(res.user);
+        onLoginSuccess(res.user, res.committee);
       }
     } catch (err: any) {
       const msg = err?.message || 'Google sign-in failed.';
@@ -232,6 +263,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          {onExplorePreview && (
+            <button
+              type="button"
+              onClick={onExplorePreview}
+              className="min-h-[44px] px-3.5 sm:px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs sm:text-sm inline-flex items-center gap-1.5 shadow-xs transition-colors whitespace-nowrap"
+            >
+              <Compass className="w-4 h-4 shrink-0" />
+              <span>
+                {lang === 'hi'
+                  ? 'बिना Login देखें'
+                  : lang === 'ur'
+                  ? 'بغیر Login دیکھیں'
+                  : 'Explore App (No Login)'}
+              </span>
+            </button>
+          )}
           <PWAInstallButton lang={lang} variant="login" />
           <button
             type="button"
@@ -293,22 +340,131 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
               <div className="mt-6 pt-6 border-t border-white/15 space-y-2.5 text-sm text-emerald-50/90">
                 <p className="font-medium text-amber-200">{t(lang, 'tagline')}</p>
+                <p>Multi-Committee Platform · Isolated Village &amp; Masjid Workspaces</p>
                 <p>1 Physical Bank Account · 10 Separate Virtual Fund Ledgers</p>
-                <p>Single Protected Owner Control · Role-Based Admin Permissions</p>
+                <p>Single Protected Owner Per Committee · Role-Based Admin Permissions</p>
                 <p>Dual-Admin Approval Above ₹5,000 · Immutable Audit Trail</p>
-                <p>Auto Reminders on 5th of Every Month · Read-Only Member Transparency</p>
+                {registeredCommitteesCount !== undefined && registeredCommitteesCount > 0 && (
+                  <p className="text-xs text-amber-200/95 font-semibold pt-1">
+                    Active Isolated Committees Registered: {registeredCommitteesCount}
+                  </p>
+                )}
               </div>
             </div>
 
+            {onExplorePreview && (
+              <div className="relative z-10 mt-6 rounded-xl bg-white/10 border border-white/20 p-4 space-y-2.5">
+                <div className="text-xs font-bold uppercase tracking-wider text-amber-200">
+                  {lang === 'hi'
+                    ? 'नए विजिटर हैं? पहले ऐप आजमाकर देखें'
+                    : lang === 'ur'
+                    ? 'نئے وزٹر ہیں؟ پہلے ایپ آزما کر دیکھیں'
+                    : 'New Visitor? Preview Before Signing In'}
+                </div>
+                <p className="text-xs text-emerald-50/90 leading-relaxed">
+                  {lang === 'hi'
+                    ? 'बिना अकाउंट या लॉगिन किए सभी 25 फीचर, डेमो डैशबोर्ड, रसीद, रिपोर्ट और कॉलिंग प्रीव्यू देखें।'
+                    : lang === 'ur'
+                    ? 'بغیر اکاؤنٹ یا لاگ ان کے تمام 25 فیچرز، ڈیمو ڈیش بورڈ، رسیدیں اور کالنگ پریویو دیکھیں۔'
+                    : 'Inspect all 25 features, interactive demo funds, sample receipts, reports & calling preview with zero login required.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={onExplorePreview}
+                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs sm:text-sm inline-flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Compass className="w-4 h-4 shrink-0" />
+                  <span>
+                    {lang === 'hi'
+                      ? 'Explore App / बिना Login देखें'
+                      : lang === 'ur'
+                      ? 'Explore App / بغیر Login دیکھیں'
+                      : 'Explore App / बिना Login देखें'}
+                  </span>
+                  <ArrowRight className="w-4 h-4 shrink-0" />
+                </button>
+              </div>
+            )}
+
             {isDemoDataActive && (
-              <div className="relative z-10 mt-8 pt-4 border-t border-white/15 text-xs text-amber-200 leading-relaxed">
+              <div className="relative z-10 mt-6 pt-4 border-t border-white/15 text-xs text-amber-200 leading-relaxed">
                 <strong className="font-semibold">DEMO MODE ACTIVE:</strong> Sample committee balances and records are loaded for demonstration. Owner / Primary Admin can switch to Clean Live Books inside Settings.
               </div>
             )}
           </div>
 
-          {/* Right Sign-In Form Panel */}
+          {/* Right Sign-In / Create New Committee Panel */}
           <div className="lg:col-span-6 p-6 sm:p-10 flex flex-col justify-center">
+            {/* Top Mode Switcher: Committee Login | Join Committee | Create New Committee */}
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/60 mb-5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setError('');
+                  setInfoMsg('');
+                }}
+                className={`min-h-[42px] px-2 py-2 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors ${
+                  authMode === 'login'
+                    ? 'bg-[#0B4F32] text-white shadow-xs'
+                    : 'text-[#0B4F32] dark:text-emerald-300 hover:bg-white/70 dark:hover:bg-slate-900/60'
+                }`}
+              >
+                <Lock className="w-3.5 h-3.5 shrink-0" />
+                <span>Login</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('join');
+                  setError('');
+                  setInfoMsg('');
+                }}
+                className={`min-h-[42px] px-2 py-2 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors ${
+                  authMode === 'join'
+                    ? 'bg-[#0B4F32] text-white shadow-xs'
+                    : 'text-[#0B4F32] dark:text-emerald-300 hover:bg-white/70 dark:hover:bg-slate-900/60'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                <span>{t(lang, 'joinCommittee')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('register');
+                  setError('');
+                  setInfoMsg('');
+                }}
+                className={`min-h-[42px] px-2 py-2 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center justify-center gap-1 transition-colors ${
+                  authMode === 'register'
+                    ? 'bg-[#0B4F32] text-white shadow-xs'
+                    : 'text-[#0B4F32] dark:text-emerald-300 hover:bg-white/70 dark:hover:bg-slate-900/60'
+                }`}
+              >
+                <Building2 className="w-3.5 h-3.5 shrink-0" />
+                <span>New Committee</span>
+              </button>
+            </div>
+
+            {authMode === 'register' ? (
+              <OwnerRegistrationWizard
+                onBackToLogin={() => setAuthMode('login')}
+                onRegistrationComplete={(u, c) => onLoginSuccess(u, c)}
+              />
+            ) : authMode === 'join' ? (
+              <MemberSignupWizard
+                onBackToLogin={(cid, uname) => {
+                  setAuthMode('login');
+                  setLoginType('member');
+                  if (cid) setCommitteeIdInput(cid);
+                  if (uname) setUsername(uname);
+                  setPassword('');
+                  setError('');
+                }}
+              />
+            ) : (
+              <>
             <div className="mb-5">
               <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
                 {loginType === 'owner'
@@ -319,7 +475,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </h2>
               <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
                 {loginType === 'owner'
-                  ? 'Single protected App Owner / Super Admin with full control over accounts, branding, banks, UPI & QR.'
+                  ? 'Sign in with your Unique Owner ID & Password (or verified Google Account) to manage your isolated committee.'
                   : loginType === 'admin'
                   ? 'Authorized Primary, Secondary, or Committee Administrators.'
                   : 'Sign in with your unique Member ID & Password for read-only transparency.'}
@@ -500,8 +656,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <>
                 <form onSubmit={handleSubmit} className="space-y-4">
                   <div>
+                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Committee ID <span className="text-slate-400">(Optional — auto-detected from Unique Owner ID)</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={committeeIdInput}
+                      onChange={(e) => setCommitteeIdInput(e.target.value.toUpperCase())}
+                      placeholder="e.g. CMT-SGN-0001 or your Unique Committee ID"
+                      className="w-full min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-900/70 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-data uppercase focus:outline-none focus:ring-2 focus:ring-[#0B4F32]"
+                    />
+                  </div>
+
+                  <div>
                     <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                      {t(lang, 'usernameLabel')}
+                      {loginType === 'owner' ? 'Unique Owner ID or Email' : t(lang, 'usernameLabel')}
                     </label>
                     <input
                       type="text"
@@ -509,7 +678,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       onChange={(e) => setUsername(e.target.value)}
                       placeholder={
                         loginType === 'owner'
-                          ? 'izharahmad46@gmail.com or OWNER-01'
+                          ? 'OWN-... or izharahmad46@gmail.com'
                           : loginType === 'admin'
                           ? 'Admin Email or Login ID (e.g. ADMIN-01)'
                           : 'Member ID or Email (e.g. M001)'
@@ -695,6 +864,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </button>
                 </div>
               </div>
+            )}
+              </>
             )}
           </div>
         </div>

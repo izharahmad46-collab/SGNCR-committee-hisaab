@@ -8,10 +8,12 @@ import {
   X,
   AlertTriangle,
   ArrowLeftRight,
+  Edit3,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
   isAdminRole,
+  isOwnerRole,
   type AppSettings,
   type AuthUser,
   type BankAccountRecord,
@@ -116,6 +118,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
   onNotify,
 }) => {
   const isAdmin = isAdminRole(user.role);
+  const isOwner = isOwnerRole(user.role);
 
   const initialTabState = (): 'funds' | 'masjid' | 'madrasa' | 'ledger' => {
     if (initialSubTab === 'ledger') return 'ledger';
@@ -135,6 +138,12 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
   const [showEntryModal, setShowEntryModal] = useState(initialSubTab === 'new_entry' && isAdmin);
   const [reverseTarget, setReverseTarget] = useState<TransactionRecord | null>(null);
   const [reverseReason, setReverseReason] = useState('');
+  const [correctTarget, setCorrectTarget] = useState<TransactionRecord | null>(null);
+  const [correctAmount, setCorrectAmount] = useState('');
+  const [correctParty, setCorrectParty] = useState('');
+  const [correctCategory, setCorrectCategory] = useState('');
+  const [correctDesc, setCorrectDesc] = useState('');
+  const [correctReason, setCorrectReason] = useState('');
   const [receiptPreview, setReceiptPreview] = useState<string | null>(null);
 
   // New Entry form
@@ -271,7 +280,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
 
   async function handleConfirmReversal(e: React.FormEvent) {
     e.preventDefault();
-    if (!reverseTarget) return;
+    if (!reverseTarget || !isOwner) return;
     setSubmitting(true);
     try {
       const res = await apiRequest<{ reversalTxnNumber: string }>(`/api/transactions/${reverseTarget.id}/reverse`, {
@@ -284,6 +293,48 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
       onNotify(`Original record preserved. Reversal entry ${res.reversalTxnNumber} logged.`, 'success');
     } catch (err: any) {
       onNotify(err.message || 'Reversal failed', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function openOwnerCorrection(tx: TransactionRecord) {
+    if (!isOwner) return;
+    setCorrectTarget(tx);
+    setCorrectAmount(String(tx.amount));
+    setCorrectParty(tx.partyName || '');
+    setCorrectCategory(tx.category || '');
+    setCorrectDesc(tx.description || '');
+    setCorrectReason('');
+  }
+
+  async function handleConfirmCorrection(e: React.FormEvent) {
+    e.preventDefault();
+    if (!correctTarget || !isOwner) return;
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<{ reversalTxnNumber: string; correctedTxnNumber: string }>(
+        `/api/transactions/${correctTarget.id}/correct`,
+        {
+          method: 'POST',
+          body: {
+            reason: correctReason,
+            amount: Number(correctAmount),
+            partyName: correctParty,
+            category: correctCategory,
+            description: correctDesc,
+          },
+        }
+      );
+      setCorrectTarget(null);
+      setCorrectReason('');
+      onRefresh();
+      onNotify(
+        `Authorized Correction posted (${res.correctedTxnNumber}). Original preserved & reversed via ${res.reversalTxnNumber}.`,
+        'success'
+      );
+    } catch (err: any) {
+      onNotify(err.message || 'Correction failed', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -677,18 +728,28 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                             <FileImage className="w-4 h-4" />
                           </button>
                         )}
-                        {isAdmin && tx.status === 'approved' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setReverseTarget(tx);
-                              setReverseReason('');
-                            }}
-                            title="Reverse entry (preserves audit history)"
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                          >
-                            <RotateCcw className="w-4 h-4" />
-                          </button>
+                        {isOwner && tx.status === 'approved' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openOwnerCorrection(tx)}
+                              title="Owner Authorized Correction Entry (reverses original & posts corrected record)"
+                              className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReverseTarget(tx);
+                                setReverseReason('');
+                              }}
+                              title="Owner Audited Reversal (preserves original entry)"
+                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                            </button>
+                          </>
                         )}
                       </div>
                     </td>
@@ -930,11 +991,11 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
         </div>
       )}
 
-      {/* Reversal Modal (Preserves original record permanently) */}
-      {reverseTarget && isAdmin && (
+      {/* Owner-Exclusive Reversal Modal (Preserves original record permanently) */}
+      {reverseTarget && isOwner && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
-            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">{t(lang, 'reverse')}</h3>
+            <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">{t(lang, 'reverse')} (Owner Only)</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
               Financial records are never permanently erased. Reversing{' '}
               <strong className="font-data text-slate-800 dark:text-slate-200">{reverseTarget.txnNumber}</strong> (
@@ -969,6 +1030,113 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                   className="min-h-[44px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold"
                 >
                   Confirm Audited Reversal
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Owner-Exclusive Authorized Financial Correction Entry Modal */}
+      {correctTarget && isOwner && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                Owner Authorized Correction Entry
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCorrectTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed mb-4">
+              Correcting <strong className="font-data text-slate-800 dark:text-slate-200">{correctTarget.txnNumber}</strong>{' '}
+              (Original: {formatINR(correctTarget.amount, numerals)}) will preserve the original record as{' '}
+              <strong>reversed</strong>, post an audited reversal, and create a new corrected replacement entry linked in the Audit Log.
+            </p>
+            <form onSubmit={handleConfirmCorrection} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Corrected Amount (₹) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={correctAmount}
+                    onChange={(e) => setCorrectAmount(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Category *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={correctCategory}
+                    onChange={(e) => setCorrectCategory(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Party / Donor / Payee *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={correctParty}
+                  onChange={(e) => setCorrectParty(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Description / Note
+                </label>
+                <input
+                  type="text"
+                  value={correctDesc}
+                  onChange={(e) => setCorrectDesc(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Mandatory Audit Reason for Correction * (min 5 chars)
+                </label>
+                <textarea
+                  required
+                  minLength={5}
+                  rows={3}
+                  value={correctReason}
+                  onChange={(e) => setCorrectReason(e.target.value)}
+                  placeholder="e.g. Receipt #402 verified as ₹1,500 instead of ₹1,800."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setCorrectTarget(null)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold"
+                >
+                  {submitting ? 'Posting...' : 'Post Audited Correction'}
                 </button>
               </div>
             </form>

@@ -19,6 +19,7 @@ import { fetchCloudStatus, type CloudStatusSnapshot } from '../lib/firestoreSync
 import { downloadFinancialReportPDF, downloadFinancialReportExcel } from '../lib/exports';
 import {
   isAdminRole,
+  isOwnerRole,
   isPrimaryAdminOrOwner,
   type AppSettings,
   type AuditLogRecord,
@@ -73,6 +74,7 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   onNotify,
 }) => {
   const isAdmin = isAdminRole(user.role);
+  const isOwner = isOwnerRole(user.role);
   const isMainAdmin = isPrimaryAdminOrOwner(user.role);
 
   // Reports state
@@ -93,6 +95,7 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   const [remFreq, setRemFreq] = useState<'monthly' | 'biweekly' | 'weekly'>(settings?.reminderFrequency ?? 'monthly');
   const [defaultContrib, setDefaultContrib] = useState(String(settings?.defaultMonthlyContribution ?? 500));
   const [hidePhones, setHidePhones] = useState(settings?.hideMemberPhonesForMembers ?? false);
+  const [allowPhotoChange, setAllowPhotoChange] = useState(settings?.allowMemberPhotoChange !== false);
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(user.twoFactorEnabled);
   const [curPass, setCurPass] = useState('');
   const [newPass, setNewPass] = useState('');
@@ -115,6 +118,7 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
       setRemFreq(settings.reminderFrequency);
       setDefaultContrib(String(settings.defaultMonthlyContribution));
       setHidePhones(settings.hideMemberPhonesForMembers);
+      setAllowPhotoChange(settings.allowMemberPhotoChange !== false);
     }
   }, [settings]);
 
@@ -204,6 +208,7 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
           reminderFrequency: remFreq,
           defaultMonthlyContribution: Number(defaultContrib),
           hideMemberPhonesForMembers: hidePhones,
+          ...(isOwner ? { allowMemberPhotoChange: allowPhotoChange } : {}),
         },
       });
       onRefresh();
@@ -1139,6 +1144,24 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
                     className="w-4 h-4 accent-[#0B4F32]"
                   />
                 </label>
+
+                {isOwner ? (
+                  <label className="flex items-center justify-between gap-3 text-xs cursor-pointer">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Allow Members to Update Their Own Profile Photo (Owner Policy)
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={allowPhotoChange}
+                      onChange={(e) => setAllowPhotoChange(e.target.checked)}
+                      className="w-4 h-4 accent-[#0B4F32]"
+                    />
+                  </label>
+                ) : (
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
+                    Committee Name, Address, Logo, and Profile Photo Policy are managed exclusively by the Committee Owner.
+                  </div>
+                )}
 
                 <button
                   type="submit"

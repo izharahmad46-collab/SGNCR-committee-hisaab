@@ -55,6 +55,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
 
     // Navigation
     navDashboard: 'Dashboard',
+    navMyProfile: 'My Profile',
     navOwnerPanel: 'Owner Control Panel',
     navAdminPanel: 'Admin Control Panel',
     navMembers: 'Members',
@@ -63,6 +64,9 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     navBankQr: 'Bank & QR',
     navApprovals: 'Approvals & Closing',
     navCommittee: 'Committee',
+    navMarriageFund: 'Marriage Fund',
+    navCalling: 'Calling Hub',
+    joinCommittee: 'Join Committee',
     navReminders: 'Reminders',
     navGoogleChat: 'Google Chat',
     navReports: 'Reports & Audit',
@@ -173,6 +177,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     committeeAdminBadge: 'कमेटी एडमिन',
 
     navDashboard: 'डैशबोर्ड',
+    navMyProfile: 'मेरी प्रोफाइल',
     navOwnerPanel: 'ओनर कंट्रोल पैनल',
     navAdminPanel: 'एडमिन कंट्रोल पैनल',
     navMembers: 'सभी सदस्य',
@@ -181,6 +186,9 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     navBankQr: 'बैंक व QR',
     navApprovals: 'अनुमोदन व क्लोज़िंग',
     navCommittee: 'कमेटी पदाधिकारी',
+    navMarriageFund: 'शादी फंड',
+    navCalling: 'कमेटी कॉलिंग',
+    joinCommittee: 'कमेटी से जुड़ें',
     navReminders: 'रिमाइंडर',
     navGoogleChat: 'गूगल चैट',
     navReports: 'रिपोर्ट व ऑडिट',
@@ -289,6 +297,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     committeeAdminBadge: 'کمیٹی ایڈمن',
 
     navDashboard: 'ڈیش بورڈ',
+    navMyProfile: 'میری پروفائل',
     navOwnerPanel: 'اونر کنٹرول پینل',
     navAdminPanel: 'ایڈمن کنٹرول پینل',
     navMembers: 'تمام ممبران',
@@ -297,6 +306,9 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     navBankQr: 'بینک اور QR',
     navApprovals: 'منظوری اور کلوزنگ',
     navCommittee: 'کمیٹی عہدیدار',
+    navMarriageFund: 'شادی فنڈ',
+    navCalling: 'کمیٹی کالنگ',
+    joinCommittee: 'کمیٹی میں شامل ہوں',
     navReminders: 'یاد دہانی',
     navGoogleChat: 'گوگل چیٹ',
     navReports: 'رپورٹس اور آڈٹ',

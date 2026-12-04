@@ -33,10 +33,38 @@ import {
   PRIMARY_OWNER_EMAIL,
   DEFAULT_ADMIN_PERMISSIONS,
   parseAdminPermissions,
+  LEGACY_COMMITTEE_ID,
+  getActiveCommitteeId,
   type AdminPermissionsMap,
 } from './server/db.ts';
+import {
+  COMMITTEE_ID_REGEX,
+  OWNER_UNIQUE_ID_REGEX,
+  initCommitteeRegistry,
+  getCommitteeById,
+  getCommitteeByOwnerUid,
+  getCommitteeByOwnerEmail,
+  isOwnerUniqueIdAvailable,
+  generateSuggestedOwnerId,
+  runWithCommitteeDb,
+  syncUserLoginDirectory,
+  removeUserFromLoginDirectory,
+  findLoginCommitteeIds,
+  registerNewCommitteeOwner,
+  updateCommitteeProfileInRegistry,
+  createGlobalSession,
+  resolveGlobalSession,
+  revokeGlobalSession,
+  revokeCommitteeUserSessions,
+  getRegisteredCommitteesCount,
+  listCommitteesForOwner,
+  type CommitteeRegistryRecord,
+} from './server/committeeRegistry.ts';
 import { runMonthlyAutomationJob, startMonthlyScheduler } from './server/scheduler.ts';
 import { buildCleanSourceZip } from './server/sourceZip.ts';
+import { registerPhase2to4Routes } from './server/phase2to4Routes.ts';
+import { registerPhase2ProfileRoutes } from './server/phase2RbacProfiles.ts';
+import { attachCallingSignalingServer } from './server/callingSignaling.ts';
 
 initSchema();
 seedInitialDemoData(false);
@@ -44,11 +72,13 @@ seedInitialDemoData(false);
 const app = express();
 app.use(express.json({ limit: '8mb' }));
 
-// ---------- REAL-TIME SSE BROADCAST ----------
-const sseClients = new Set<express.Response>();
-function broadcastUpdate(eventType: string): void {
-  const payload = `data: ${JSON.stringify({ eventType, ts: Date.now() })}\n\n`;
-  for (const res of sseClients) {
+// ---------- REAL-TIME SSE BROADCAST (STRICTLY SCOPED PER COMMITTEE) ----------
+const sseClients = new Map<express.Response, string>();
+function broadcastUpdate(eventType: string, explicitCommitteeId?: string): void {
+  const targetCommitteeId = explicitCommitteeId || getActiveCommitteeId();
+  const payload = `data: ${JSON.stringify({ eventType, committeeId: targetCommitteeId, ts: Date.now() })}\n\n`;
+  for (const [res, clientCommitteeId] of sseClients.entries()) {
+    if (clientCommitteeId !== targetCommitteeId) continue;
     try {
       res.write(payload);
     } catch {
@@ -57,8 +87,8 @@ function broadcastUpdate(eventType: string): void {
   }
 }
 
-// Start real 5th-of-month scheduler
-startMonthlyScheduler(broadcastUpdate);
+// Start real 5th-of-month scheduler (bound to legacy committee context)
+startMonthlyScheduler((eventType) => broadcastUpdate(eventType, LEGACY_COMMITTEE_ID));
 
 // ---------- AUTH MIDDLEWARE & RBAC ----------
 type UserRoleType = 'owner' | 'admin_main' | 'admin_secondary' | 'committee_admin' | 'member';
@@ -78,6 +108,10 @@ interface SessionUser {
   permissions: AdminPermissionsMap;
   credentialsClaimed: boolean;
   hasOwnerPin: boolean;
+  profilePhotoUrl?: string;
+  joiningDate?: string;
+  village?: string;
+  committeeId: string;
   token: string;
 }
 
@@ -85,6 +119,7 @@ declare global {
   namespace Express {
     interface Request {
       user?: SessionUser;
+      committee?: CommitteeRegistryRecord;
     }
   }
 }
@@ -106,7 +141,26 @@ function isPrimaryAdminOrOwner(role?: string): boolean {
   return role === 'owner' || role === 'admin_main';
 }
 
-function serializeUserRow(row: any): Omit<SessionUser, 'token'> {
+function serializeCommitteePublic(c: CommitteeRegistryRecord) {
+  return {
+    committeeId: c.committeeId,
+    committeeName: c.committeeName,
+    village: c.village,
+    address: c.address,
+    logoUrl: c.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png',
+    ownerUniqueId: c.ownerUniqueId,
+    ownerName: c.ownerName,
+    ownerMobile: c.ownerMobile,
+    ownerEmail: c.ownerEmail || null,
+    ownerUid: c.ownerUid || null,
+    isLegacy: c.isLegacy,
+    status: c.status,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+  };
+}
+
+function serializeUserRow(row: any, committeeId?: string): Omit<SessionUser, 'token'> {
   const statusRaw = String(row.account_status || (row.is_active ? 'active' : 'inactive'));
   const accountStatus: AccountStatusType =
     statusRaw === 'suspended' ? 'suspended' : statusRaw === 'inactive' || !row.is_active ? 'inactive' : 'active';
@@ -124,6 +178,10 @@ function serializeUserRow(row: any): Omit<SessionUser, 'token'> {
     permissions: parseAdminPermissions(row.permissions_json, row.role),
     credentialsClaimed: row.role === 'owner' ? Boolean(row.credentials_claimed) && Boolean(row.password_hash) : true,
     hasOwnerPin: Boolean(row.owner_pin_hash),
+    profilePhotoUrl: row.profile_photo_url || '',
+    joiningDate: row.joining_date || String(row.created_at || '').slice(0, 10),
+    village: row.village || '',
+    committeeId: committeeId || getActiveCommitteeId(),
   };
 }
 
@@ -171,6 +229,7 @@ function ensurePrimaryOwnerRow(displayName?: string): any {
 }
 
 ensurePrimaryOwnerRow();
+initCommitteeRegistry();
 
 async function verifyFirebaseIdToken(
   idToken: string
@@ -231,37 +290,76 @@ function getTokenFromRequest(req: express.Request): string | null {
   return qToken;
 }
 
+function extractRequestedCommitteeId(req: express.Request): string | null {
+  const candidates: Array<unknown> = [
+    req.params?.committeeId,
+    req.query?.committeeId,
+    req.headers['x-committee-id'],
+    req.body && typeof req.body === 'object' ? (req.body as any).committeeId : undefined,
+  ];
+  for (const val of candidates) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim().toUpperCase();
+    }
+  }
+  return null;
+}
+
 function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction): void {
   const token = getTokenFromRequest(req);
   if (!token) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  const row = db
-    .prepare(
-      `SELECT s.token, s.expires_at, u.*
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token = ?`
-    )
-    .get(token) as any;
 
-  const accountStatus = String(row?.account_status || 'active');
-  if (!row || !row.is_active || accountStatus !== 'active') {
-    res.status(401).json({ error: 'Invalid, inactive, or expired session.' });
-    return;
-  }
-  if (new Date(row.expires_at).getTime() < Date.now()) {
-    db.prepare(`DELETE FROM sessions WHERE token = ?`).run(token);
-    res.status(401).json({ error: 'Session expired. Please sign in again.' });
+  const globalSession = resolveGlobalSession(token);
+  const committeeId = globalSession?.committeeId || LEGACY_COMMITTEE_ID;
+  const committee = getCommitteeById(committeeId);
+  if (!committee) {
+    revokeGlobalSession(token);
+    res.status(401).json({ error: 'Committee workspace unavailable or session invalid.' });
     return;
   }
 
-  req.user = {
-    ...serializeUserRow(row),
-    token: row.token,
-  };
-  next();
+  // Strictly block any attempt to access another committee's data by tampering URL, query, header, or body
+  const requestedCommitteeId = extractRequestedCommitteeId(req);
+  if (requestedCommitteeId && requestedCommitteeId !== committee.committeeId.toUpperCase()) {
+    res.status(403).json({
+      error: 'Forbidden: Cross-committee access is strictly denied. You can only access your own committee data.',
+    });
+    return;
+  }
+
+  runWithCommitteeDb(committee.committeeId, () => {
+    const row = db
+      .prepare(
+        `SELECT s.token, s.expires_at, u.*
+         FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token = ?`
+      )
+      .get(token) as any;
+
+    const accountStatus = String(row?.account_status || 'active');
+    if (!row || !row.is_active || accountStatus !== 'active') {
+      revokeGlobalSession(token);
+      res.status(401).json({ error: 'Invalid, inactive, or expired session.' });
+      return;
+    }
+    if (new Date(row.expires_at).getTime() < Date.now()) {
+      db.prepare(`DELETE FROM sessions WHERE token = ?`).run(token);
+      revokeGlobalSession(token);
+      res.status(401).json({ error: 'Session expired. Please sign in again.' });
+      return;
+    }
+
+    req.committee = committee;
+    req.user = {
+      ...serializeUserRow(row, committee.committeeId),
+      token: row.token,
+    };
+    next();
+  });
 }
 
 function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction): void {
@@ -282,6 +380,12 @@ function requireOwner(req: express.Request, res: express.Response, next: express
     return;
   }
   next();
+}
+
+function hasPermission(user: SessionUser | undefined, permKey: keyof AdminPermissionsMap): boolean {
+  if (!user || !isAdminRole(user.role)) return false;
+  if (isOwnerRole(user.role)) return true;
+  return Boolean(user.permissions?.[permKey]);
 }
 
 function requirePermission(permKey: keyof AdminPermissionsMap) {
@@ -311,14 +415,15 @@ function isMonthLocked(monthKey: string): boolean {
   return Boolean(row && row.is_locked === 1);
 }
 
-// ---------- SSE STREAM ----------
+// ---------- SSE STREAM (SCOPED PER COMMITTEE) ----------
 app.get('/api/events', requireAuth, (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
-  res.write(`data: ${JSON.stringify({ eventType: 'connected', ts: Date.now() })}\n\n`);
-  sseClients.add(res);
+  const cid = req.user!.committeeId;
+  res.write(`data: ${JSON.stringify({ eventType: 'connected', committeeId: cid, ts: Date.now() })}\n\n`);
+  sseClients.set(res, cid);
   req.on('close', () => {
     sseClients.delete(res);
   });
@@ -339,13 +444,394 @@ app.get('/api/public/info', (_req, res) => {
     reminderDayOfMonth: settings.reminderDayOfMonth,
     hasOwnerAccount: Boolean(ownerRow),
     ownerCredentialsClaimed: Boolean(ownerRow && ownerRow.credentials_claimed && ownerRow.password_hash),
+    multiCommitteeEnabled: true,
+    registeredCommitteesCount: getRegisteredCommitteesCount(),
   });
 });
 
-// ---------- AUTHENTICATION (OWNER / ADMIN / MEMBER ID + PASSWORD) ----------
+// ---------- PHASE 1: MULTI-COMMITTEE OWNER REGISTRATION & TENANT PROFILE ----------
+function saveUploadedCommitteeLogo(dataUrl: string): string {
+  const match = String(dataUrl || '').trim().match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\r\n]+)$/);
+  if (!match) {
+    throw Object.assign(new Error('Committee logo must be a valid PNG, JPG, JPEG, or WebP image.'), { status: 400 });
+  }
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0 || buffer.length > 3 * 1024 * 1024) {
+    throw Object.assign(new Error('Committee logo image must be between 1 byte and 3 MB.'), { status: 400 });
+  }
+  const fileName = `committee_logo_${crypto.randomUUID().replace(/-/g, '')}.${ext}`;
+  const resolved = path.resolve(UPLOADS_DIR, fileName);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    throw Object.assign(new Error('Invalid logo destination.'), { status: 400 });
+  }
+  fs.writeFileSync(resolved, buffer);
+  return `/api/uploads/${fileName}`;
+}
+
+app.get('/api/committees/suggest-owner-id', (req, res) => {
+  const name = String(req.query.name || '').trim().slice(0, 60);
+  const generated = generateSuggestedOwnerId(name || 'OWNER');
+  res.json({
+    suggestedOwnerId: generated,
+    ownerUniqueId: generated,
+  });
+});
+
+app.post('/api/committees/register-owner', async (req, res) => {
+  const {
+    ownerName,
+    ownerMobile,
+    ownerUniqueId,
+    password,
+    ownerEmail,
+    firebaseIdToken,
+    committeeName,
+    village,
+    address,
+    logoDataUrl,
+    logoUrl,
+  } = req.body || {};
+
+  const cleanOwnerName = String(ownerName || '').trim().slice(0, 120);
+  const cleanMobileRaw = String(ownerMobile || '').trim().slice(0, 24);
+  const mobileDigits = cleanMobileRaw.replace(/\D/g, '');
+  const cleanOwnerUniqueId = String(ownerUniqueId || '').trim().slice(0, 40);
+  const cleanPassword = String(password || '');
+  const cleanCommitteeName = String(committeeName || '').trim().slice(0, 200);
+  const cleanVillage = String(village || '').trim().slice(0, 160);
+  const cleanAddress = String(address || '').trim().slice(0, 300);
+
+  if (cleanOwnerName.length < 2) {
+    res.status(400).json({ error: 'Owner full name (minimum 2 characters) is required.' });
+    return;
+  }
+  if (mobileDigits.length < 10 || mobileDigits.length > 15) {
+    res.status(400).json({ error: 'Valid Owner mobile number (10–15 digits) is required.' });
+    return;
+  }
+  if (!OWNER_UNIQUE_ID_REGEX.test(cleanOwnerUniqueId)) {
+    res.status(400).json({
+      error: 'Unique Owner ID must be 4–40 characters (letters, numbers, ., _, -, @).',
+    });
+    return;
+  }
+  if (cleanPassword.length < 8 || cleanPassword.length > 128) {
+    res.status(400).json({ error: 'Secure Owner password must be between 8 and 128 characters.' });
+    return;
+  }
+  if (cleanCommitteeName.length < 2) {
+    res.status(400).json({ error: 'Committee Name (minimum 2 characters) is required.' });
+    return;
+  }
+  if (cleanVillage.length < 2) {
+    res.status(400).json({ error: 'Village / Town name (minimum 2 characters) is required.' });
+    return;
+  }
+  if (cleanAddress.length < 3) {
+    res.status(400).json({ error: 'Complete Committee Address (minimum 3 characters) is required.' });
+    return;
+  }
+
+  // Enforce globally unique Owner ID across all committees
+  if (!isOwnerUniqueIdAvailable(cleanOwnerUniqueId)) {
+    res.status(409).json({
+      error: `Unique Owner ID "${cleanOwnerUniqueId}" is already registered. Please choose another Unique Owner ID.`,
+    });
+    return;
+  }
+
+  let verifiedUid: string | null = null;
+  let cleanEmail = String(ownerEmail || '').trim().toLowerCase().slice(0, 200);
+
+  if (firebaseIdToken && typeof firebaseIdToken === 'string') {
+    try {
+      const verified = await verifyFirebaseIdToken(firebaseIdToken);
+      verifiedUid = verified.localId;
+      cleanEmail = verified.email;
+    } catch (err: any) {
+      res.status(err?.status || 401).json({ error: err?.message || 'Firebase Google verification failed.' });
+      return;
+    }
+  } else if (cleanEmail) {
+    if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Please provide a valid email address or leave email blank.' });
+      return;
+    }
+    if (cleanEmail === PRIMARY_OWNER_EMAIL) {
+      res.status(403).json({
+        error: 'This protected platform Owner email can only be linked with verified Firebase Google authentication.',
+      });
+      return;
+    }
+  }
+
+  // Handle safe logo upload or validated URL
+  let finalLogoUrl = '/assets/aistudio/1795136479317_b68e267a.png';
+  try {
+    if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
+      finalLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
+    } else if (typeof logoUrl === 'string' && logoUrl.trim()) {
+      const trimmedUrl = logoUrl.trim().slice(0, 500);
+      if (
+        trimmedUrl.startsWith('/assets/') ||
+        trimmedUrl.startsWith('/api/uploads/') ||
+        trimmedUrl.startsWith('https://firebasestorage.googleapis.com/')
+      ) {
+        finalLogoUrl = trimmedUrl;
+      } else {
+        res.status(400).json({ error: 'Invalid Committee Logo URL. Upload a PNG/JPG/WebP image.' });
+        return;
+      }
+    }
+  } catch (err: any) {
+    res.status(err?.status || 400).json({ error: err?.message || 'Failed to save committee logo.' });
+    return;
+  }
+
+  // Hash password securely with bcrypt — NEVER store plaintext password anywhere
+  const passwordHash = bcrypt.hashSync(cleanPassword, 10);
+
+  let registered: { committee: CommitteeRegistryRecord; ownerUserId: string };
+  try {
+    registered = registerNewCommitteeOwner({
+      committeeName: cleanCommitteeName,
+      village: cleanVillage,
+      address: cleanAddress,
+      logoUrl: finalLogoUrl,
+      ownerName: cleanOwnerName,
+      ownerMobile: cleanMobileRaw,
+      ownerUniqueId: cleanOwnerUniqueId,
+      ownerEmail: cleanEmail,
+      ownerUid: verifiedUid,
+      passwordHash,
+    });
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.toLowerCase().includes('unique')) {
+      res.status(409).json({ error: 'This Unique Owner ID is already registered.' });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to register committee at this time. Please try again.' });
+    return;
+  }
+
+  const { committee, ownerUserId } = registered;
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
+  const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
+  const now = new Date();
+  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const token = crypto.randomBytes(32).toString('hex');
+
+  const ownerUser = runWithCommitteeDb(committee.committeeId, () => {
+    db.prepare(
+      `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(token, ownerUserId, now.toISOString(), expires.toISOString(), ip, ua);
+
+    db.prepare(
+      `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
+       VALUES (?, ?, ?, ?, 'owner', 'success', ?, ?, ?)`
+    ).run(crypto.randomUUID(), ownerUserId, cleanOwnerUniqueId, cleanOwnerName, ip, `${ua} [Owner Registration]`, now.toISOString());
+
+    return db.prepare(`SELECT * FROM users WHERE id = ?`).get(ownerUserId) as any;
+  });
+
+  createGlobalSession({
+    token,
+    committeeId: committee.committeeId,
+    userId: ownerUserId,
+    role: 'owner',
+    expiresAt: expires.toISOString(),
+    createdAt: now.toISOString(),
+  });
+
+  res.status(201).json({
+    ok: true,
+    token,
+    user: serializeUserRow(ownerUser, committee.committeeId),
+    committee: serializeCommitteePublic(committee),
+  });
+});
+
+app.get('/api/committees/current', requireAuth, (req, res) => {
+  res.json({
+    committee: serializeCommitteePublic(req.committee!),
+  });
+});
+
+app.get('/api/committees/:committeeId', requireAuth, (req, res) => {
+  // requireAuth already strictly rejects any :committeeId !== req.user.committeeId with HTTP 403
+  const requested = String(req.params.committeeId || '').trim().toUpperCase();
+  if (!COMMITTEE_ID_REGEX.test(requested) || requested !== req.user!.committeeId.toUpperCase()) {
+    res.status(403).json({
+      error: 'Forbidden: Cross-committee access is strictly denied.',
+    });
+    return;
+  }
+  res.json({
+    committee: serializeCommitteePublic(req.committee!),
+  });
+});
+
+app.put('/api/committees/current', requireAuth, requireOwner, (req, res) => {
+  const { committeeName, village, address, logoDataUrl, logoUrl, ownerName, ownerMobile } = req.body || {};
+  const current = req.committee!;
+
+  const nextCommitteeName =
+    committeeName !== undefined ? String(committeeName).trim().slice(0, 200) : current.committeeName;
+  const nextVillage = village !== undefined ? String(village).trim().slice(0, 160) : current.village;
+  const nextAddress = address !== undefined ? String(address).trim().slice(0, 300) : current.address;
+  const nextOwnerName = ownerName !== undefined ? String(ownerName).trim().slice(0, 120) : current.ownerName;
+  const nextOwnerMobile = ownerMobile !== undefined ? String(ownerMobile).trim().slice(0, 24) : current.ownerMobile;
+
+  if (nextCommitteeName.length < 2) {
+    res.status(400).json({ error: 'Committee Name must be at least 2 characters.' });
+    return;
+  }
+  if (nextVillage.length < 2) {
+    res.status(400).json({ error: 'Village / Town must be at least 2 characters.' });
+    return;
+  }
+  if (nextAddress.length < 3) {
+    res.status(400).json({ error: 'Committee Address must be at least 3 characters.' });
+    return;
+  }
+  if (nextOwnerName.length < 2) {
+    res.status(400).json({ error: 'Owner Name must be at least 2 characters.' });
+    return;
+  }
+
+  let nextLogoUrl = current.logoUrl;
+  try {
+    if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
+      nextLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
+    } else if (typeof logoUrl === 'string' && logoUrl.trim()) {
+      const trimmedUrl = logoUrl.trim().slice(0, 500);
+      if (
+        trimmedUrl.startsWith('/assets/') ||
+        trimmedUrl.startsWith('/api/uploads/') ||
+        trimmedUrl.startsWith('https://firebasestorage.googleapis.com/')
+      ) {
+        nextLogoUrl = trimmedUrl;
+      } else {
+        res.status(400).json({ error: 'Invalid logo URL.' });
+        return;
+      }
+    }
+  } catch (err: any) {
+    res.status(err?.status || 400).json({ error: err?.message || 'Logo upload failed.' });
+    return;
+  }
+
+  const upsert = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
+  upsert.run('committeeName', nextCommitteeName);
+  upsert.run('committeeVillage', nextVillage);
+  upsert.run('committeeAddress', nextAddress);
+  upsert.run('appLogoUrl', nextLogoUrl);
+
+  db.prepare(`UPDATE users SET full_name = ?, phone = ? WHERE id = ? AND role = 'owner'`).run(
+    nextOwnerName,
+    nextOwnerMobile,
+    req.user!.id
+  );
+
+  const updated = updateCommitteeProfileInRegistry(current.committeeId, {
+    committeeName: nextCommitteeName,
+    village: nextVillage,
+    address: nextAddress,
+    logoUrl: nextLogoUrl,
+    ownerName: nextOwnerName,
+    ownerMobile: nextOwnerMobile,
+  });
+
+  addAuditLog({
+    adminId: req.user!.id,
+    adminName: nextOwnerName,
+    action: 'COMMITTEE_PROFILE_UPDATED',
+    entityType: 'committee',
+    entityId: current.committeeId,
+    beforeData: {
+      committeeName: current.committeeName,
+      village: current.village,
+      address: current.address,
+      logoUrl: current.logoUrl,
+    },
+    afterData: {
+      committeeName: updated.committeeName,
+      village: updated.village,
+      address: updated.address,
+      logoUrl: updated.logoUrl,
+    },
+    reason: 'Committee Owner updated Committee Name, Village, Address, or Logo',
+  });
+
+  broadcastUpdate('settings', current.committeeId);
+  res.json({
+    ok: true,
+    committee: serializeCommitteePublic(updated),
+  });
+});
+
+app.post('/api/committees/current/link-firebase', requireAuth, requireOwner, async (req, res) => {
+  const { idToken } = req.body || {};
+  if (!idToken || typeof idToken !== 'string') {
+    res.status(400).json({ error: 'Verified Firebase Google ID token is required.' });
+    return;
+  }
+
+  let verified: { localId: string; email: string; emailVerified: boolean; displayName: string };
+  try {
+    verified = await verifyFirebaseIdToken(idToken);
+  } catch (err: any) {
+    res.status(err?.status || 401).json({ error: err?.message || 'Firebase verification failed.' });
+    return;
+  }
+
+  const current = req.committee!;
+  db.prepare(`UPDATE users SET firebase_email = ? WHERE id = ? AND role = 'owner'`).run(verified.email, req.user!.id);
+
+  const updated = updateCommitteeProfileInRegistry(current.committeeId, {
+    ownerUid: verified.localId,
+    ownerEmail: verified.email,
+  });
+
+  syncUserLoginDirectory(current.committeeId, req.user!.id, req.user!.username, verified.email, 'owner');
+
+  addAuditLog({
+    adminId: req.user!.id,
+    adminName: req.user!.fullName,
+    action: 'COMMITTEE_FIREBASE_LINKED',
+    entityType: 'committee',
+    entityId: current.committeeId,
+    afterData: {
+      committeeId: current.committeeId,
+      ownerUid: verified.localId,
+      ownerEmail: verified.email,
+    },
+    reason: 'Committee Owner verified and linked Firebase Authentication account',
+  });
+
+  broadcastUpdate('all', current.committeeId);
+  res.json({
+    ok: true,
+    committee: serializeCommitteePublic(updated),
+    firebaseUid: verified.localId,
+    firebaseEmail: verified.email,
+  });
+});
+
+// Strictly block any API attempt to add a second Owner to any committee
+app.post('/api/committees/:committeeId/owners', requireAuth, (_req, res) => {
+  res.status(403).json({
+    error: 'Forbidden: Strictly ONE Owner is allowed per committee. Unauthorized second Owner creation is permanently blocked.',
+  });
+});
+
+// ---------- AUTHENTICATION (MULTI-COMMITTEE OWNER / ADMIN / MEMBER ID + PASSWORD) ----------
 app.post('/api/auth/login', (req, res) => {
-  const { username, memberId, password, loginType, otpCode } = req.body || {};
+  const { username, memberId, password, loginType, otpCode, committeeId: requestedCommitteeIdRaw } = req.body || {};
   const rawId = String(username || memberId || '').trim();
+  const requestedCommitteeId = String(requestedCommitteeIdRaw || '').trim().toUpperCase();
   if (!rawId || !password) {
     res.status(400).json({ error: 'Login ID and password are required.' });
     return;
@@ -359,110 +845,197 @@ app.post('/api/auth/login', (req, res) => {
       ? 'ADMIN-02'
       : rawId;
 
-  const user = db
-    .prepare(
-      `SELECT * FROM users
-       WHERE LOWER(username) = LOWER(?)
-          OR (firebase_email != '' AND LOWER(firebase_email) = LOWER(?))
-       ORDER BY CASE WHEN LOWER(username) = LOWER(?) THEN 0 ELSE 1 END
-       LIMIT 1`
-    )
-    .get(normalizedId, normalizedId, normalizedId) as any;
+  if (requestedCommitteeId && !getCommitteeById(requestedCommitteeId)) {
+    res.status(404).json({ error: `Committee ID "${requestedCommitteeId}" was not found. Please check your Unique Committee ID.` });
+    return;
+  }
+
+  const phoneDigits = rawId.replace(/\D/g, '');
+  const normalizedPhone = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : '';
+
+  let candidateIds = findLoginCommitteeIds(normalizedId, requestedCommitteeId || undefined);
+  if (normalizedPhone) {
+    const phoneCids = findLoginCommitteeIds(normalizedPhone, requestedCommitteeId || undefined);
+    for (const pcid of phoneCids) {
+      if (!candidateIds.includes(pcid)) candidateIds.push(pcid);
+    }
+  }
+  if (candidateIds.length === 0 && !requestedCommitteeId) {
+    candidateIds = [LEGACY_COMMITTEE_ID];
+  } else if (candidateIds.length === 0 && requestedCommitteeId) {
+    candidateIds = [requestedCommitteeId];
+  }
 
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
 
-  if (user) {
-    const acctStatus = String(user.account_status || (user.is_active ? 'active' : 'inactive'));
-    if (acctStatus === 'suspended') {
-      res.status(403).json({ error: 'This account has been suspended by the App Owner. Please contact the Owner.' });
-      return;
-    }
-    if (acctStatus === 'inactive' || !user.is_active) {
-      res.status(403).json({ error: 'This account is inactive or disabled. Please contact the App Owner.' });
-      return;
-    }
-    if (user.role === 'owner' && (!user.password_hash || !user.credentials_claimed)) {
-      res.status(403).json({
-        error: 'Owner custom Login ID & Password has not been set up yet. Please sign in with your verified Owner Google account or click "Setup Owner ID & Password".',
-      });
-      return;
+  let matchedCommitteeId: string | null = null;
+  let matchedUser: any = null;
+  let fallbackFoundUser: { committeeId: string; user: any } | null = null;
+
+  for (const cid of candidateIds) {
+    const found = runWithCommitteeDb(cid, () =>
+      db
+        .prepare(
+          `SELECT * FROM users
+           WHERE LOWER(username) = LOWER(?)
+              OR (firebase_email != '' AND LOWER(firebase_email) = LOWER(?))
+              OR (? != '' AND phone != '' AND REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', '') LIKE '%' || ?)
+           ORDER BY CASE WHEN LOWER(username) = LOWER(?) THEN 0 ELSE 1 END
+           LIMIT 1`
+        )
+        .get(normalizedId, normalizedId, normalizedPhone, normalizedPhone, normalizedId) as any
+    );
+
+    if (!found) continue;
+    if (!fallbackFoundUser) fallbackFoundUser = { committeeId: cid, user: found };
+
+    if (found.password_hash && bcrypt.compareSync(String(password), found.password_hash)) {
+      matchedCommitteeId = cid;
+      matchedUser = found;
+      break;
     }
   }
 
-  if (!user || !user.password_hash || !bcrypt.compareSync(String(password), user.password_hash)) {
+  const targetCommitteeId = matchedCommitteeId || fallbackFoundUser?.committeeId || requestedCommitteeId || LEGACY_COMMITTEE_ID;
+  const user = matchedUser || fallbackFoundUser?.user || null;
+
+  runWithCommitteeDb(targetCommitteeId, () => {
+    // Check if an unapproved or rejected self-signup request matches this mobile number
+    if (!user && normalizedPhone) {
+      const pendingReq = db
+        .prepare(
+          `SELECT id, full_name, status, rejection_reason
+           FROM member_signup_requests
+           WHERE mobile = ? OR REPLACE(REPLACE(REPLACE(mobile, '+', ''), ' ', ''), '-', '') LIKE '%' || ?
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+        .get(normalizedPhone, normalizedPhone) as any;
+
+      if (pendingReq?.status === 'pending') {
+        res.status(403).json({
+          error:
+            'Your Member signup request is still pending approval from the Committee Owner/Admin. Once approved, you can log in with your assigned Member ID or mobile number.',
+          signupStatus: 'pending',
+          requestId: pendingReq.id,
+        });
+        return;
+      }
+      if (pendingReq?.status === 'rejected') {
+        res.status(403).json({
+          error: pendingReq.rejection_reason
+            ? `Your Member signup request was declined by the Committee Admin: ${pendingReq.rejection_reason}`
+            : 'Your Member signup request was declined by the Committee Admin. Please contact your Committee Owner.',
+          signupStatus: 'rejected',
+        });
+        return;
+      }
+    }
+
+    if (user) {
+      const acctStatus = String(user.account_status || (user.is_active ? 'active' : 'inactive'));
+      if (acctStatus === 'suspended') {
+        res.status(403).json({ error: 'This account has been suspended by the Committee Owner.' });
+        return;
+      }
+      if (acctStatus === 'inactive' || !user.is_active) {
+        res.status(403).json({ error: 'This account is inactive or disabled. Please contact your Committee Owner.' });
+        return;
+      }
+      if (user.role === 'owner' && (!user.password_hash || !user.credentials_claimed)) {
+        res.status(403).json({
+          error: 'Owner custom Login ID & Password has not been set up yet. Please sign in with your verified Owner Google account or click "Setup Owner ID & Password".',
+        });
+        return;
+      }
+    }
+
+    if (!matchedUser || !user || !user.password_hash) {
+      db.prepare(
+        `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
+         VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`
+      ).run(
+        crypto.randomUUID(),
+        user?.id || null,
+        normalizedId,
+        user?.full_name || 'Unknown',
+        user?.role || 'member',
+        ip,
+        ua,
+        new Date().toISOString()
+      );
+      res.status(401).json({ error: 'Invalid Login ID or password.' });
+      return;
+    }
+
+    if (loginType === 'owner' && !isOwnerRole(user.role)) {
+      res.status(403).json({ error: 'This ID is not a Committee Owner account. Please use the Admin or Member Login tab.' });
+      return;
+    }
+    if (loginType === 'admin' && !isAdminRole(user.role)) {
+      res.status(403).json({ error: 'This Member ID belongs to a Read-Only Member. Please use the Member Login tab.' });
+      return;
+    }
+    if (loginType === 'member' && isAdminRole(user.role)) {
+      res.status(403).json({ error: 'This ID belongs to an Owner/Administrator. Please use the Owner or Admin Login tab.' });
+      return;
+    }
+    if (!isAdminRole(user.role) && !getAppSettings().memberLoginEnabled) {
+      res.status(403).json({
+        error: 'Member portal login is temporarily paused by the Committee Administrator. Please contact Sadar/Secretary.',
+      });
+      return;
+    }
+
+    if (isAdminRole(user.role) && user.two_factor_enabled) {
+      if (!otpCode) {
+        res.status(200).json({
+          requiresTwoFactor: true,
+          message: 'Enter your 6-digit Administrator 2FA verification code (Demo OTP: 123456).',
+        });
+        return;
+      }
+      if (String(otpCode).trim() !== String(user.two_factor_secret || '123456')) {
+        res.status(401).json({ error: 'Invalid 2FA verification code.' });
+        return;
+      }
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = new Date();
+    const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    db.prepare(
+      `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(token, user.id, now.toISOString(), expires.toISOString(), ip, ua);
+
+    createGlobalSession({
+      token,
+      committeeId: targetCommitteeId,
+      userId: user.id,
+      role: user.role,
+      expiresAt: expires.toISOString(),
+      createdAt: now.toISOString(),
+    });
+
     db.prepare(
       `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
-       VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      user?.id || null,
-      normalizedId,
-      user?.full_name || 'Unknown',
-      user?.role || 'member',
-      ip,
-      ua,
-      new Date().toISOString()
-    );
-    res.status(401).json({ error: 'Invalid Login ID or password.' });
-    return;
-  }
+       VALUES (?, ?, ?, ?, ?, 'success', ?, ?, ?)`
+    ).run(crypto.randomUUID(), user.id, user.username, user.full_name, user.role, ip, ua, now.toISOString());
 
-  if (loginType === 'owner' && !isOwnerRole(user.role)) {
-    res.status(403).json({ error: 'This ID is not the App Owner account. Please use the Admin or Member Login tab.' });
-    return;
-  }
-  if (loginType === 'admin' && !isAdminRole(user.role)) {
-    res.status(403).json({ error: 'This Member ID belongs to a Read-Only Member. Please use the Member Login tab.' });
-    return;
-  }
-  if (loginType === 'member' && isAdminRole(user.role)) {
-    res.status(403).json({ error: 'This ID belongs to an Owner/Administrator. Please use the Owner or Admin Login tab.' });
-    return;
-  }
-  if (!isAdminRole(user.role) && !getAppSettings().memberLoginEnabled) {
-    res.status(403).json({
-      error: 'Member portal login is temporarily paused by the Committee Administrator. Please contact Sadar/Secretary.',
+    const committee = getCommitteeById(targetCommitteeId);
+    res.json({
+      token,
+      user: serializeUserRow(user, targetCommitteeId),
+      committee: committee ? serializeCommitteePublic(committee) : undefined,
     });
-    return;
-  }
-
-  if (isAdminRole(user.role) && user.two_factor_enabled) {
-    if (!otpCode) {
-      res.status(200).json({
-        requiresTwoFactor: true,
-        message: 'Enter your 6-digit Administrator 2FA verification code (Demo OTP: 123456).',
-      });
-      return;
-    }
-    if (String(otpCode).trim() !== String(user.two_factor_secret || '123456')) {
-      res.status(401).json({ error: 'Invalid 2FA verification code.' });
-      return;
-    }
-  }
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const now = new Date();
-  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-
-  db.prepare(
-    `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(token, user.id, now.toISOString(), expires.toISOString(), ip, ua);
-
-  db.prepare(
-    `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
-     VALUES (?, ?, ?, ?, ?, 'success', ?, ?, ?)`
-  ).run(crypto.randomUUID(), user.id, user.username, user.full_name, user.role, ip, ua, now.toISOString());
-
-  res.json({
-    token,
-    user: serializeUserRow(user),
   });
 });
 
-// ---------- FIREBASE GOOGLE AUTHENTICATION (VERIFIED VIA IDENTITY TOOLKIT) ----------
+// ---------- FIREBASE GOOGLE AUTHENTICATION (MULTI-COMMITTEE VERIFIED VIA IDENTITY TOOLKIT) ----------
 app.post('/api/auth/firebase-login', async (req, res) => {
-  const { idToken } = req.body || {};
+  const { idToken, committeeId: requestedCommitteeIdRaw } = req.body || {};
   if (!idToken || typeof idToken !== 'string') {
     res.status(400).json({ error: 'Firebase ID token is required.' });
     return;
@@ -479,62 +1052,107 @@ app.post('/api/auth/firebase-login', async (req, res) => {
   const email = verifiedAccount.email;
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
+  const requestedCommitteeId = String(requestedCommitteeIdRaw || '').trim().toUpperCase();
 
-  // Single protected App Owner email maps to the unique 'owner' account;
-  // other verified Google users map by assigned firebase_email or get Read-Only Member access.
-  let user: any = null;
-  if (email === PRIMARY_OWNER_EMAIL) {
-    user = ensurePrimaryOwnerRow(verifiedAccount.displayName);
+  // Route verified Firebase users strictly to their owned committee (if any), else legacy committee
+  let targetCommitteeId = LEGACY_COMMITTEE_ID;
+  if (requestedCommitteeId) {
+    const c = getCommitteeById(requestedCommitteeId);
+    if (!c) {
+      res.status(404).json({ error: `Committee ID "${requestedCommitteeId}" not found.` });
+      return;
+    }
+    // Prevent another Google user from logging into someone else's newly created committee as Owner
+    if (!c.isLegacy && c.ownerUid && c.ownerUid !== verifiedAccount.localId && c.ownerEmail.toLowerCase() !== email) {
+      res.status(403).json({
+        error: 'Forbidden: This Google account does not match the registered Owner of that committee.',
+      });
+      return;
+    }
+    targetCommitteeId = c.committeeId;
+  } else if (email === PRIMARY_OWNER_EMAIL) {
+    targetCommitteeId = LEGACY_COMMITTEE_ID;
   } else {
-    user = db.prepare(`SELECT * FROM users WHERE LOWER(firebase_email) = LOWER(?) LIMIT 1`).get(email);
-    if (!user) {
-      const fbUsername = `G-${verifiedAccount.localId.slice(0, 10).toUpperCase()}`;
-      user = db.prepare(`SELECT * FROM users WHERE username = ?`).get(fbUsername);
-      if (!user) {
-        const uid = `usr_fb_${verifiedAccount.localId.slice(0, 20)}`;
-        const randomPassHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
-        db.prepare(
-          `INSERT INTO users (id, username, password_hash, full_name, role, member_id, phone, two_factor_enabled, is_active, account_status, firebase_email, created_at)
-           VALUES (?, ?, ?, ?, 'member', NULL, '', 0, 1, 'active', ?, ?)`
-        ).run(uid, fbUsername, randomPassHash, verifiedAccount.displayName, email, new Date().toISOString());
-        user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(uid);
-      }
+    const ownedByUid = getCommitteeByOwnerUid(verifiedAccount.localId);
+    const ownedByEmail = ownedByUid || getCommitteeByOwnerEmail(email);
+    if (ownedByEmail) {
+      targetCommitteeId = ownedByEmail.committeeId;
     }
   }
 
-  const acctStatus = String(user?.account_status || (user?.is_active ? 'active' : 'inactive'));
-  if (!user || !user.is_active || acctStatus !== 'active') {
-    res.status(403).json({
-      error:
-        acctStatus === 'suspended'
-          ? 'Your account has been suspended by the App Owner.'
-          : 'Account is inactive or unavailable.',
+  runWithCommitteeDb(targetCommitteeId, () => {
+    let user: any = null;
+    if (targetCommitteeId === LEGACY_COMMITTEE_ID && email === PRIMARY_OWNER_EMAIL) {
+      user = ensurePrimaryOwnerRow(verifiedAccount.displayName);
+    } else {
+      user = db.prepare(`SELECT * FROM users WHERE LOWER(firebase_email) = LOWER(?) LIMIT 1`).get(email);
+      if (!user && targetCommitteeId !== LEGACY_COMMITTEE_ID) {
+        const reg = getCommitteeById(targetCommitteeId);
+        if (reg && reg.ownerUid === verifiedAccount.localId) {
+          user = db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get();
+        }
+      }
+      if (!user && targetCommitteeId === LEGACY_COMMITTEE_ID) {
+        const fbUsername = `G-${verifiedAccount.localId.slice(0, 10).toUpperCase()}`;
+        user = db.prepare(`SELECT * FROM users WHERE username = ?`).get(fbUsername);
+        if (!user) {
+          const uid = `usr_fb_${verifiedAccount.localId.slice(0, 20)}`;
+          const randomPassHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
+          db.prepare(
+            `INSERT INTO users (id, username, password_hash, full_name, role, member_id, phone, two_factor_enabled, is_active, account_status, firebase_email, created_at)
+             VALUES (?, ?, ?, ?, 'member', NULL, '', 0, 1, 'active', ?, ?)`
+          ).run(uid, fbUsername, randomPassHash, verifiedAccount.displayName, email, new Date().toISOString());
+          user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(uid);
+          syncUserLoginDirectory(LEGACY_COMMITTEE_ID, uid, fbUsername, email, 'member');
+        }
+      }
+    }
+
+    const acctStatus = String(user?.account_status || (user?.is_active ? 'active' : 'inactive'));
+    if (!user || !user.is_active || acctStatus !== 'active') {
+      res.status(403).json({
+        error:
+          acctStatus === 'suspended'
+            ? 'Your account has been suspended by the Committee Owner.'
+            : 'Account is inactive or unavailable for this committee.',
+      });
+      return;
+    }
+    if (!isAdminRole(user.role) && !getAppSettings().memberLoginEnabled) {
+      res.status(403).json({
+        error: 'Member portal login is temporarily paused by the Committee Administrator.',
+      });
+      return;
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = new Date();
+    const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    db.prepare(
+      `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(token, user.id, now.toISOString(), expires.toISOString(), ip, ua);
+
+    createGlobalSession({
+      token,
+      committeeId: targetCommitteeId,
+      userId: user.id,
+      role: user.role,
+      expiresAt: expires.toISOString(),
+      createdAt: now.toISOString(),
     });
-    return;
-  }
-  if (!isAdminRole(user.role) && !getAppSettings().memberLoginEnabled) {
-    res.status(403).json({
-      error: 'Member portal login is temporarily paused by the Committee Administrator.',
+
+    db.prepare(
+      `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
+       VALUES (?, ?, ?, ?, ?, 'success', ?, ?, ?)`
+    ).run(crypto.randomUUID(), user.id, user.username, user.full_name, user.role, ip, `${ua} [Firebase]`, now.toISOString());
+
+    const committee = getCommitteeById(targetCommitteeId);
+    res.json({
+      token,
+      user: serializeUserRow(user, targetCommitteeId),
+      committee: committee ? serializeCommitteePublic(committee) : undefined,
     });
-    return;
-  }
-
-  const token = crypto.randomBytes(32).toString('hex');
-  const now = new Date();
-  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
-
-  db.prepare(
-    `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(token, user.id, now.toISOString(), expires.toISOString(), ip, ua);
-
-  db.prepare(
-    `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
-     VALUES (?, ?, ?, ?, ?, 'success', ?, ?, ?)`
-  ).run(crypto.randomUUID(), user.id, user.username, user.full_name, user.role, ip, `${ua} [Firebase]`, now.toISOString());
-
-  res.json({
-    token,
-    user: serializeUserRow(user),
   });
 });
 
@@ -608,6 +1226,7 @@ app.post('/api/owner/claim-or-reset-password', async (req, res) => {
 
   // Invalidate previous sessions on password reset
   db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(ownerRow.id);
+  revokeCommitteeUserSessions(LEGACY_COMMITTEE_ID, ownerRow.id);
 
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
@@ -619,7 +1238,22 @@ app.post('/api/owner/claim-or-reset-password', async (req, res) => {
     `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
   ).run(token, ownerRow.id, now.toISOString(), expires.toISOString(), ip, ua);
 
+  createGlobalSession({
+    token,
+    committeeId: LEGACY_COMMITTEE_ID,
+    userId: ownerRow.id,
+    role: 'owner',
+    expiresAt: expires.toISOString(),
+    createdAt: now.toISOString(),
+  });
+
   const updatedOwner = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ownerRow.id) as any;
+  syncUserLoginDirectory(LEGACY_COMMITTEE_ID, updatedOwner.id, updatedOwner.username, PRIMARY_OWNER_EMAIL, 'owner');
+  updateCommitteeProfileInRegistry(LEGACY_COMMITTEE_ID, {
+    ownerUniqueId: updatedOwner.username,
+    ownerName: updatedOwner.full_name,
+    ownerEmail: PRIMARY_OWNER_EMAIL,
+  });
 
   addAuditLog({
     adminId: updatedOwner.id,
@@ -637,16 +1271,21 @@ app.post('/api/owner/claim-or-reset-password', async (req, res) => {
       : 'Owner claimed custom Login ID & Password after Firebase Google verification',
   });
 
-  broadcastUpdate('all');
+  broadcastUpdate('all', LEGACY_COMMITTEE_ID);
+  const legacyCommittee = getCommitteeById(LEGACY_COMMITTEE_ID);
   res.json({
     ok: true,
     token,
-    user: serializeUserRow(updatedOwner),
+    user: serializeUserRow(updatedOwner, LEGACY_COMMITTEE_ID),
+    committee: legacyCommittee ? serializeCommitteePublic(legacyCommittee) : undefined,
   });
 });
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
-  res.json({ user: req.user });
+  res.json({
+    user: req.user,
+    committee: req.committee ? serializeCommitteePublic(req.committee) : undefined,
+  });
 });
 
 app.post('/api/auth/change-password', requireAuth, (req, res) => {
@@ -668,6 +1307,7 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
   db.prepare(`UPDATE users SET password_hash = ?, credentials_claimed = 1 WHERE id = ?`).run(newHash, req.user!.id);
   // Revoke other active sessions while keeping the current session signed in
   db.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).run(req.user!.id, req.user!.token);
+  revokeCommitteeUserSessions(req.user!.committeeId, req.user!.id, req.user!.token);
 
   addAuditLog({
     adminId: req.user!.id,
@@ -685,6 +1325,7 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
 
 app.post('/api/auth/logout', requireAuth, (req, res) => {
   db.prepare(`DELETE FROM sessions WHERE token = ?`).run(req.user!.token);
+  revokeGlobalSession(req.user!.token);
   db.prepare(
     `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
      VALUES (?, ?, ?, ?, ?, 'logout', ?, ?, ?)`
@@ -1118,25 +1759,8 @@ app.get('/api/admin/roles', requireAuth, requireAdmin, (_req, res) => {
   });
 });
 
-app.post('/api/admin/roles/promote', requireAuth, requireOwner, (req, res) => {
-  if (!isOwnerRole(req.user!.role)) {
-    res.status(403).json({
-      error: 'Forbidden: Only the App Owner / Super Admin is authorized to create or promote Administrators.',
-    });
-    return;
-  }
-
-  const { userId, memberId, reason } = req.body || {};
-  const adminCount = (
-    db.prepare(`SELECT COUNT(*) as c FROM users WHERE role IN ('admin_main', 'admin_secondary')`).get() as { c: number }
-  ).c;
-
-  if (adminCount >= 2) {
-    res.status(409).json({
-      error: 'Maximum of 2 standard administrators already exists. Use the Owner Control Panel to create additional Committee Admins, or revoke Secondary Admin first.',
-    });
-    return;
-  }
+app.post('/api/admin/roles/promote', requireAuth, requireAdmin, (req, res) => {
+  const { userId, memberId, reason, targetRole } = req.body || {};
 
   const targetUser = userId
     ? (db.prepare(`SELECT * FROM users WHERE id = ?`).get(String(userId)) as any)
@@ -1145,29 +1769,63 @@ app.post('/api/admin/roles/promote', requireAuth, requireOwner, (req, res) => {
     : null;
 
   if (!targetUser) {
-    res.status(404).json({ error: 'Selected member account was not found.' });
+    res.status(404).json({ error: 'Selected member account was not found in your committee.' });
     return;
   }
   if (targetUser.role === 'owner') {
-    res.status(403).json({ error: 'App Owner account cannot be modified here.' });
+    res.status(403).json({ error: 'Forbidden: Committee Owner account cannot be modified here.' });
+    return;
+  }
+  if (targetUser.id === req.user!.id) {
+    res.status(403).json({ error: 'Forbidden: You cannot promote or change your own role.' });
     return;
   }
   if (targetUser.role !== 'member') {
-    res.status(400).json({ error: 'Selected user is already an administrator.' });
+    res.status(400).json({ error: 'Only an active Member can be promoted to Admin. Admins cannot modify other Admins.' });
     return;
   }
-  if (!targetUser.is_active) {
-    res.status(400).json({ error: 'Cannot promote an inactive/revoked user to Secondary Administrator.' });
+  const targetStatus = String(targetUser.account_status || (targetUser.is_active ? 'active' : 'inactive'));
+  if (!targetUser.is_active || targetStatus !== 'active') {
+    res.status(400).json({ error: 'Cannot promote an inactive or suspended member to Administrator.' });
     return;
   }
 
-  try {
-    db.prepare(`UPDATE users SET role = 'admin_secondary', is_active = 1, account_status = 'active' WHERE id = ?`).run(targetUser.id);
-    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetUser.id);
-  } catch (err: any) {
-    res.status(409).json({ error: err?.message || 'Maximum administrator limit reached.' });
-    return;
+  // Admin can ONLY promote Member -> committee_admin; Owner may choose committee_admin or admin_secondary (never owner)
+  let nextRole: UserRoleType = 'committee_admin';
+  if (targetRole !== undefined) {
+    const cleanTarget = String(targetRole).trim();
+    if (cleanTarget === 'owner') {
+      res.status(403).json({ error: 'Forbidden: Nobody can promote any user to Owner.' });
+      return;
+    }
+    if (isOwnerRole(req.user!.role) && ['committee_admin', 'admin_secondary', 'admin_main'].includes(cleanTarget)) {
+      nextRole = cleanTarget as UserRoleType;
+    } else if (!isOwnerRole(req.user!.role) && cleanTarget !== 'committee_admin') {
+      res.status(403).json({ error: 'Forbidden: Admins can only promote a Member to Committee Admin.' });
+      return;
+    }
   }
+
+  const defaultPerms = JSON.stringify(DEFAULT_ADMIN_PERMISSIONS);
+  db.prepare(
+    `UPDATE users SET role = ?, is_active = 1, account_status = 'active', permissions_json = ? WHERE id = ?`
+  ).run(nextRole, defaultPerms, targetUser.id);
+
+  // Force target user to re-authenticate with updated Admin permissions & update login directory
+  db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetUser.id);
+  revokeCommitteeUserSessions(req.user!.committeeId, targetUser.id);
+  syncUserLoginDirectory(
+    req.user!.committeeId,
+    targetUser.id,
+    targetUser.username,
+    targetUser.firebase_email || '',
+    nextRole,
+    targetUser.phone || ''
+  );
+
+  const cleanReason = String(
+    reason || `Promoted ${targetUser.full_name} (${targetUser.username}) from Member to Admin by ${req.user!.fullName}`
+  ).slice(0, 400);
 
   addAuditLog({
     adminId: req.user!.id,
@@ -1175,19 +1833,38 @@ app.post('/api/admin/roles/promote', requireAuth, requireOwner, (req, res) => {
     action: 'ADMIN_ROLE_PROMOTED',
     entityType: 'users',
     entityId: targetUser.id,
-    beforeData: { username: targetUser.username, fullName: targetUser.full_name, role: targetUser.role },
-    afterData: { username: targetUser.username, fullName: targetUser.full_name, role: 'admin_secondary' },
-    reason: String(reason || 'Promoted to Secondary Administrator').slice(0, 400),
+    beforeData: { username: targetUser.username, fullName: targetUser.full_name, role: 'member' },
+    afterData: {
+      username: targetUser.username,
+      fullName: targetUser.full_name,
+      role: nextRole,
+      promotedByRole: req.user!.role,
+    },
+    reason: cleanReason,
+  });
+
+  // Notify Committee Owner immediately so Owner can review or revoke any promotion
+  addNotification({
+    type: 'role_promotion',
+    title: 'Member Promoted to Admin — Owner Review',
+    message: `${targetUser.full_name} (${targetUser.username}) was promoted from Member to Admin by ${req.user!.fullName} (${req.user!.role}). Reason: ${cleanReason}`,
+    targetRole: 'admin',
   });
 
   broadcastUpdate('all');
-  res.json({ ok: true, userId: targetUser.id, username: targetUser.username, role: 'admin_secondary' });
+  res.json({
+    ok: true,
+    userId: targetUser.id,
+    username: targetUser.username,
+    fullName: targetUser.full_name,
+    role: nextRole,
+  });
 });
 
 app.post('/api/admin/roles/revoke', requireAuth, requireOwner, (req, res) => {
   if (!isOwnerRole(req.user!.role)) {
     res.status(403).json({
-      error: 'Forbidden: Only the App Owner / Super Admin can revoke or remove Administrator privileges.',
+      error: 'Forbidden: Only the Committee Owner can demote an Admin or revoke Administrator privileges.',
     });
     return;
   }
@@ -1195,20 +1872,30 @@ app.post('/api/admin/roles/revoke', requireAuth, requireOwner, (req, res) => {
   const { userId, reason } = req.body || {};
   const targetUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(String(userId || '')) as any;
   if (!targetUser) {
-    res.status(404).json({ error: 'Administrator account not found.' });
+    res.status(404).json({ error: 'Administrator account not found in your committee.' });
     return;
   }
-  if (targetUser.role === 'owner' || targetUser.role === 'admin_main' || targetUser.id === req.user!.id) {
-    res.status(403).json({ error: 'Owner and Primary Administrator roles cannot be revoked here.' });
+  if (targetUser.role === 'owner' || targetUser.id === req.user!.id) {
+    res.status(403).json({ error: 'Protected Committee Owner role cannot be revoked or demoted.' });
     return;
   }
-  if (targetUser.role !== 'admin_secondary') {
-    res.status(400).json({ error: 'Selected account is not a Secondary Administrator.' });
+  if (!['admin_main', 'admin_secondary', 'committee_admin'].includes(targetUser.role)) {
+    res.status(400).json({ error: 'Selected account is not an Administrator.' });
     return;
   }
 
+  const prevRole = targetUser.role;
   db.prepare(`UPDATE users SET role = 'member' WHERE id = ?`).run(targetUser.id);
   db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetUser.id);
+  revokeCommitteeUserSessions(req.user!.committeeId, targetUser.id);
+  syncUserLoginDirectory(
+    req.user!.committeeId,
+    targetUser.id,
+    targetUser.username,
+    targetUser.firebase_email || '',
+    'member',
+    targetUser.phone || ''
+  );
 
   addAuditLog({
     adminId: req.user!.id,
@@ -1216,9 +1903,9 @@ app.post('/api/admin/roles/revoke', requireAuth, requireOwner, (req, res) => {
     action: 'ADMIN_ROLE_REVOKED',
     entityType: 'users',
     entityId: targetUser.id,
-    beforeData: { username: targetUser.username, fullName: targetUser.full_name, role: 'admin_secondary' },
+    beforeData: { username: targetUser.username, fullName: targetUser.full_name, role: prevRole },
     afterData: { username: targetUser.username, fullName: targetUser.full_name, role: 'member' },
-    reason: String(reason || 'Secondary Administrator privileges revoked by Super Admin').slice(0, 400),
+    reason: String(reason || 'Administrator demoted to Member by Committee Owner').slice(0, 400),
   });
 
   broadcastUpdate('all');
@@ -1228,8 +1915,54 @@ app.post('/api/admin/roles/revoke', requireAuth, requireOwner, (req, res) => {
 // ---------- MEMBERS, MONTHLY DUES & PARTIAL CONTRIBUTIONS ----------
 app.get('/api/members', requireAuth, (req, res) => {
   const settings = getAppSettings();
-  const maskPhones = !isAdminRole(req.user!.role) && settings.hideMemberPhonesForMembers;
-  res.json({ members: computeMembers(maskPhones) });
+  const isViewerAdmin = isAdminRole(req.user!.role);
+  const maskPhones = !isViewerAdmin && settings.hideMemberPhonesForMembers;
+  const computed = computeMembers(maskPhones);
+
+  // Attach linked userId & current role so Owners/Admins can view Individual Profiles or Promote to Admin
+  const userRows = db
+    .prepare(`SELECT id, member_id, role, account_status, profile_photo_url FROM users WHERE member_id IS NOT NULL`)
+    .all() as Array<any>;
+  const userByMemberId = new Map<string, any>();
+  for (const u of userRows) {
+    userByMemberId.set(u.member_id, u);
+  }
+
+  const members = computed.map((m) => {
+    const linked = userByMemberId.get(m.id);
+    const isSelfMember = Boolean(req.user!.memberId && m.id === req.user!.memberId);
+
+    // Privacy isolation: regular Members can see the committee directory and their OWN full financials,
+    // but NEVER another Member's private mobile number or personal financial history!
+    if (!isViewerAdmin && !isSelfMember) {
+      return {
+        ...m,
+        userId: linked?.id || null,
+        userRole: linked?.role || 'member',
+        profilePhotoUrl: linked?.profile_photo_url || '',
+        phone: '',
+        monthlyAmount: 0,
+        totalExpected: 0,
+        totalPaid: 0,
+        outstandingAmount: 0,
+        pendingMonthsCount: 0,
+        pendingMonths: [],
+        pendingSince: null,
+        monthHistory: [],
+        isPrivateRedacted: true,
+      };
+    }
+
+    return {
+      ...m,
+      userId: linked?.id || null,
+      userRole: linked?.role || 'member',
+      profilePhotoUrl: linked?.profile_photo_url || '',
+      isPrivateRedacted: false,
+    };
+  });
+
+  res.json({ members });
 });
 
 app.post('/api/contributions/generate', requireAuth, requireAdmin, (req, res) => {
@@ -1290,23 +2023,30 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
   }
 
   const id = `mem_${crypto.randomUUID().slice(0, 8)}`;
+  const userId = `usr_${id}`;
   const amt = Number(monthlyAmount || getAppSettings().defaultMonthlyContribution || 500);
   if (!Number.isFinite(amt) || amt < 1) {
     res.status(400).json({ error: 'Monthly contribution amount must be a positive number.' });
     return;
   }
   const join = joiningDate || getTodayISO();
+  const cleanName = String(fullName).trim().slice(0, 120);
+  const cleanPhone = String(phone).trim().slice(0, 24);
+  const cleanVillage = String(village).trim().slice(0, 160);
 
   db.prepare(
     `INSERT INTO members (id, member_code, full_name, phone, village, monthly_amount, joining_date, status, is_demo)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0)`
-  ).run(id, memberCode, String(fullName).trim(), String(phone).trim(), String(village).trim(), amt, join);
+  ).run(id, memberCode, cleanName, cleanPhone, cleanVillage, amt, join);
 
-  const passHash = bcrypt.hashSync(cleanPassword, 8);
+  const passHash = bcrypt.hashSync(cleanPassword, 10);
   db.prepare(
-    `INSERT INTO users (id, username, password_hash, full_name, role, member_id, phone, is_active, created_at)
-     VALUES (?, ?, ?, ?, 'member', ?, ?, 1, ?)`
-  ).run(`usr_${id}`, memberCode, passHash, String(fullName).trim(), id, String(phone).trim(), new Date().toISOString());
+    `INSERT INTO users (id, username, password_hash, full_name, role, member_id, phone, is_active, account_status, joining_date, village, created_at)
+     VALUES (?, ?, ?, ?, 'member', ?, ?, 1, 'active', ?, ?, ?)`
+  ).run(userId, memberCode, passHash, cleanName, id, cleanPhone, join, cleanVillage, new Date().toISOString());
+
+  // Sync login directory immediately so member can log in inside this committee via Member ID or Mobile
+  syncUserLoginDirectory(req.user!.committeeId, userId, memberCode, '', 'member', cleanPhone);
 
   // Immediately generate dues for the new member according to their individual monthly amount
   syncContributionsDuesForAllMembers();
@@ -1317,15 +2057,22 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
     action: 'MEMBER_CREATED',
     entityType: 'member',
     entityId: id,
-    afterData: { memberCode, fullName, phone, village, monthlyAmount: amt, joiningDate: join },
-    reason: 'New committee member registered with individual monthly contribution amount',
+    afterData: { userId, memberCode, fullName: cleanName, phone: cleanPhone, village: cleanVillage, monthlyAmount: amt, joiningDate: join },
+    reason: 'New committee member registered with Login ID and temporary password',
   });
 
   broadcastUpdate('members');
-  res.status(201).json({ id, memberCode, defaultPassword: cleanPassword });
+  res.status(201).json({
+    id,
+    userId,
+    memberCode,
+    temporaryPassword: cleanPassword,
+    defaultPassword: cleanPassword,
+  });
 });
 
-app.put('/api/members/:id', requireAuth, requireAdmin, (req, res) => {
+// Phase 2 RBAC: Only the Committee Owner may edit member profile/amount, suspend/deactivate, or reset passwords
+app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const existing = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
   if (!existing) {
@@ -1334,47 +2081,51 @@ app.put('/api/members/:id', requireAuth, requireAdmin, (req, res) => {
   }
 
   const { fullName, phone, village, monthlyAmount, joiningDate, status, reason, resetPassword } = req.body || {};
-  const nextName = fullName ? String(fullName).trim() : existing.full_name;
-  const nextPhone = phone ? String(phone).trim() : existing.phone;
-  const nextVillage = village ? String(village).trim() : existing.village;
+  const nextName = fullName ? String(fullName).trim().slice(0, 120) : existing.full_name;
+  const nextPhone = phone ? String(phone).trim().slice(0, 24) : existing.phone;
+  const nextVillage = village ? String(village).trim().slice(0, 160) : existing.village;
   const nextAmt = monthlyAmount !== undefined ? Number(monthlyAmount) : Number(existing.monthly_amount);
   const nextJoin = joiningDate || existing.joining_date;
   const nextStatus = status === 'inactive' ? 'inactive' : 'active';
 
-  const linkedUserForMember = db.prepare(`SELECT id, role FROM users WHERE member_id = ?`).get(id) as any;
-  const isLinkedProtectedRole = Boolean(linkedUserForMember && linkedUserForMember.role !== 'member');
-
-  if (resetPassword && String(resetPassword).length >= 6) {
-    if (isLinkedProtectedRole && !isOwnerRole(req.user!.role)) {
-      res.status(403).json({
-        error: 'Forbidden: Admins can only reset passwords for Member accounts. Only the App Owner can reset Admin or Owner passwords.',
-      });
-      return;
-    }
-  }
+  const linkedUserForMember = db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(id) as any;
+  const isLinkedProtectedRole = Boolean(linkedUserForMember && linkedUserForMember.role === 'owner');
 
   db.prepare(
     `UPDATE members SET full_name = ?, phone = ?, village = ?, monthly_amount = ?, joining_date = ?, status = ? WHERE id = ?`
   ).run(nextName, nextPhone, nextVillage, nextAmt, nextJoin, nextStatus, id);
 
-  if (!isLinkedProtectedRole) {
-    db.prepare(`UPDATE users SET full_name = ?, phone = ?, is_active = ?, account_status = ? WHERE member_id = ? AND role = 'member'`).run(
+  if (linkedUserForMember && !isLinkedProtectedRole) {
+    db.prepare(`UPDATE users SET full_name = ?, phone = ?, village = ?, joining_date = ?, is_active = ?, account_status = ? WHERE id = ?`).run(
       nextName,
       nextPhone,
+      nextVillage,
+      nextJoin,
       nextStatus === 'active' ? 1 : 0,
       nextStatus === 'active' ? 'active' : 'inactive',
-      id
+      linkedUserForMember.id
     );
 
     if (nextStatus === 'inactive') {
-      db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE member_id = ? AND role = 'member')`).run(id);
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUserForMember.id);
+      revokeCommitteeUserSessions(req.user!.committeeId, linkedUserForMember.id);
     }
-  }
 
-  if (resetPassword && String(resetPassword).length >= 6) {
-    const newHash = bcrypt.hashSync(String(resetPassword), 10);
-    db.prepare(`UPDATE users SET password_hash = ? WHERE member_id = ? AND role = 'member'`).run(newHash, id);
-    db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE member_id = ? AND role = 'member')`).run(id);
+    if (resetPassword && String(resetPassword).length >= 6) {
+      const newHash = bcrypt.hashSync(String(resetPassword), 10);
+      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(newHash, linkedUserForMember.id);
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUserForMember.id);
+      revokeCommitteeUserSessions(req.user!.committeeId, linkedUserForMember.id);
+    }
+
+    syncUserLoginDirectory(
+      req.user!.committeeId,
+      linkedUserForMember.id,
+      linkedUserForMember.username,
+      linkedUserForMember.firebase_email || '',
+      linkedUserForMember.role,
+      nextPhone
+    );
   }
 
   // Update future/unpaid current-month expected amount if monthly_amount changed
@@ -1403,14 +2154,15 @@ app.put('/api/members/:id', requireAuth, requireAdmin, (req, res) => {
       status: nextStatus,
       passwordReset: Boolean(resetPassword && String(resetPassword).length >= 6),
     },
-    reason: reason || 'Member details updated',
+    reason: reason || 'Member details updated by Committee Owner',
   });
 
   broadcastUpdate('members');
   res.json({ ok: true });
 });
 
-app.post('/api/admin/members/:id/access', requireAuth, requirePermission('canManageMembers'), (req, res) => {
+// Phase 2 RBAC: Strictly Owner-only for suspending/activating member accounts or resetting passwords
+app.post('/api/admin/members/:id/access', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const { isActive, resetPassword, reason } = req.body || {};
   const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
@@ -1420,10 +2172,8 @@ app.post('/api/admin/members/:id/access', requireAuth, requirePermission('canMan
   }
 
   const linkedUser = db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(id) as any;
-  if (linkedUser && linkedUser.role !== 'member') {
-    res.status(403).json({
-      error: 'Forbidden: Admins can only manage login access or reset passwords for Member accounts. Only the App Owner can manage Administrator or Owner accounts.',
-    });
+  if (linkedUser && linkedUser.role === 'owner') {
+    res.status(403).json({ error: 'Forbidden: Protected Owner account cannot be modified here.' });
     return;
   }
 
@@ -1431,16 +2181,18 @@ app.post('/api/admin/members/:id/access', requireAuth, requirePermission('canMan
   if (linkedUser) {
     db.prepare(`UPDATE users SET is_active = ?, account_status = ? WHERE id = ?`).run(
       nextActive,
-      nextActive ? 'active' : 'inactive',
+      nextActive ? 'active' : 'suspended',
       linkedUser.id
     );
     if (!nextActive) {
       db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+      revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
     }
     if (resetPassword && String(resetPassword).length >= 6) {
       const hash = bcrypt.hashSync(String(resetPassword), 10);
       db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hash, linkedUser.id);
       db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+      revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
     }
   }
 
@@ -1454,14 +2206,15 @@ app.post('/api/admin/members/:id/access', requireAuth, requirePermission('canMan
     entityId: id,
     beforeData: { status: member.status, loginActive: linkedUser ? Boolean(linkedUser.is_active) : false },
     afterData: { status: nextActive ? 'active' : 'inactive', loginActive: Boolean(nextActive), passwordReset: Boolean(resetPassword) },
-    reason: String(reason || (nextActive ? 'Member login access enabled' : 'Member login access revoked (financial history preserved)')).slice(0, 400),
+    reason: String(reason || (nextActive ? 'Member login access enabled by Owner' : 'Member login access suspended by Owner (financial history preserved)')).slice(0, 400),
   });
 
   broadcastUpdate('members');
   res.json({ ok: true, isActive: Boolean(nextActive) });
 });
 
-app.delete('/api/members/:id', requireAuth, requirePermission('canManageMembers'), (req, res) => {
+// Phase 2 RBAC: Strictly Owner-only — Admins can NEVER delete or remove any Member or Admin!
+app.delete('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const existing = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
   if (!existing) {
@@ -1469,11 +2222,9 @@ app.delete('/api/members/:id', requireAuth, requirePermission('canManageMembers'
     return;
   }
 
-  const linkedAdmin = db
-    .prepare(`SELECT id, role FROM users WHERE member_id = ? AND role IN ('owner', 'admin_main', 'admin_secondary', 'committee_admin')`)
-    .get(id) as any;
-  if (linkedAdmin) {
-    res.status(403).json({ error: 'Cannot remove an active Owner or Administrator account.' });
+  const linkedUser = db.prepare(`SELECT id, role FROM users WHERE member_id = ?`).get(id) as any;
+  if (linkedUser && linkedUser.role === 'owner') {
+    res.status(403).json({ error: 'Cannot remove the protected Committee Owner account.' });
     return;
   }
 
@@ -1486,8 +2237,11 @@ app.delete('/api/members/:id', requireAuth, requirePermission('canManageMembers'
 
   if (payCount > 0 || txnCount > 0 || subCount > 0 || paidContribCount > 0) {
     db.prepare(`UPDATE members SET status = 'inactive' WHERE id = ?`).run(id);
-    db.prepare(`UPDATE users SET is_active = 0 WHERE member_id = ?`).run(id);
-    db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE member_id = ?)`).run(id);
+    if (linkedUser) {
+      db.prepare(`UPDATE users SET is_active = 0, account_status = 'inactive' WHERE id = ?`).run(linkedUser.id);
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+      revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
+    }
     addAuditLog({
       adminId: req.user!.id,
       adminName: req.user!.fullName,
@@ -1496,14 +2250,18 @@ app.delete('/api/members/:id', requireAuth, requirePermission('canManageMembers'
       entityId: id,
       beforeData: existing,
       afterData: { status: 'inactive', loginRevoked: true, preservedRecords: payCount + txnCount + subCount },
-      reason: 'Access revoked & member deactivated instead of deleting to preserve permanent payment & accounting history',
+      reason: 'Owner revoked access & deactivated member to preserve permanent financial history',
     });
     broadcastUpdate('members');
     res.json({ ok: true, mode: 'deactivated_history_preserved' });
     return;
   } else {
-    db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE member_id = ?)`).run(id);
-    db.prepare(`DELETE FROM users WHERE member_id = ?`).run(id);
+    if (linkedUser) {
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+      revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
+      removeUserFromLoginDirectory(req.user!.committeeId, linkedUser.id);
+      db.prepare(`DELETE FROM users WHERE id = ?`).run(linkedUser.id);
+    }
     db.prepare(`DELETE FROM members WHERE id = ?`).run(id);
     addAuditLog({
       adminId: req.user!.id,
@@ -1513,7 +2271,7 @@ app.delete('/api/members/:id', requireAuth, requirePermission('canManageMembers'
       entityId: id,
       beforeData: existing,
       afterData: null,
-      reason: 'Member removed (no prior financial transactions)',
+      reason: 'Owner removed member (no prior financial transactions)',
     });
   }
 
@@ -1990,7 +2748,8 @@ app.post('/api/transactions/:id/approve', requireAuth, requirePermission('canApp
   res.json({ ok: true, status: nextStatus });
 });
 
-app.post('/api/transactions/:id/reverse', requireAuth, requireAdmin, (req, res) => {
+// Phase 2 Financial Record Protection: Strictly Owner-only reversal (Admins/Members can NEVER alter or delete saved transactions)
+app.post('/api/transactions/:id/reverse', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const { reason } = req.body || {};
   if (!reason || String(reason).trim().length < 3) {
@@ -2081,7 +2840,189 @@ app.post('/api/transactions/:id/reverse', requireAuth, requireAdmin, (req, res) 
   res.json({ ok: true, reversalTxnNumber: revNum });
 });
 
-app.put('/api/transactions/:id', requireAuth, requireAdmin, (req, res) => {
+// Phase 2 Financial Record Protection: Owner-Only Authorized Correction Entry (Reversal + Replacement Entry with immutable Audit Log)
+app.post('/api/transactions/:id/correct', requireAuth, requireOwner, (req, res) => {
+  const { id } = req.params;
+  const { amount, fundId, paymentMethod, category, partyName, description, date, reason } = req.body || {};
+  const cleanReason = String(reason || '').trim();
+  if (cleanReason.length < 5) {
+    res.status(400).json({ error: 'A clear audit reason (minimum 5 characters) is mandatory for an Owner Correction Entry.' });
+    return;
+  }
+
+  const txn = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as any;
+  if (!txn) {
+    res.status(404).json({ error: 'Original transaction not found.' });
+    return;
+  }
+  if (txn.status !== 'approved') {
+    res.status(400).json({ error: 'Only approved transactions can be corrected.' });
+    return;
+  }
+  if (isMonthLocked(txn.month_key)) {
+    res.status(423).json({ error: `Month ${txn.month_key} is closed and locked. Reopen the month first.` });
+    return;
+  }
+
+  const nextAmount = amount !== undefined ? Number(amount) : Number(txn.amount);
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    res.status(400).json({ error: 'Corrected amount must be greater than zero.' });
+    return;
+  }
+
+  const nextFundId = fundId ? String(fundId).trim() : txn.fund_id;
+  const fundExists = db.prepare(`SELECT id FROM funds WHERE id = ?`).get(nextFundId);
+  if (!fundExists) {
+    res.status(400).json({ error: 'Selected fund does not exist.' });
+    return;
+  }
+
+  const nextMethod: 'Cash' | 'UPI' | 'Bank' =
+    paymentMethod && ['Cash', 'UPI', 'Bank'].includes(String(paymentMethod))
+      ? (String(paymentMethod) as 'Cash' | 'UPI' | 'Bank')
+      : txn.payment_method;
+  const nextDate = date && /^\d{4}-\d{2}-\d{2}$/.test(String(date)) ? String(date) : txn.date;
+  const nextMonthKey = nextDate.slice(0, 7);
+  const nextCategory = category ? String(category).trim().slice(0, 80) : txn.category;
+  const nextParty = partyName ? String(partyName).trim().slice(0, 160) : txn.party_name;
+  const nextDesc =
+    description !== undefined
+      ? String(description).trim().slice(0, 500)
+      : `${txn.description || ''} [Corrected from ${txn.txn_number}: ${cleanReason}]`.trim().slice(0, 500);
+
+  const now = new Date().toISOString();
+  const revId = crypto.randomUUID();
+  const revNum = generateTxnNumber(getTodayISO());
+  const corrId = crypto.randomUUID();
+  const corrNum = generateTxnNumber(nextDate);
+
+  const doCorrection = db.transaction(() => {
+    // 1. Mark original transaction reversed (never delete)
+    db.prepare(`UPDATE transactions SET status = 'reversed' WHERE id = ?`).run(id);
+    db.prepare(`UPDATE member_payments SET status = 'reversed' WHERE txn_id = ?`).run(id);
+
+    // 2. Post official reversal entry
+    db.prepare(
+      `INSERT INTO transactions (
+        id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id,
+        bank_account_id, payment_method, amount, party_name, member_id, description, receipt_url,
+        status, created_by, created_by_name, approved_by, approved_by_name, approved_at, reversed_txn_id, is_demo
+      ) VALUES (?, ?, ?, ?, ?, 'reversal', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'reversed', ?, ?, ?, ?, ?, ?, 0)`
+    ).run(
+      revId,
+      revNum,
+      getTodayISO(),
+      now,
+      getCurrentMonthKey(),
+      `Reversal of ${txn.txn_number}`,
+      txn.fund_id,
+      txn.target_fund_id,
+      txn.bank_account_id,
+      txn.payment_method,
+      txn.amount,
+      txn.party_name,
+      txn.member_id,
+      `Owner Correction Reversal: ${cleanReason}`,
+      req.user!.id,
+      req.user!.fullName,
+      req.user!.id,
+      req.user!.fullName,
+      now,
+      txn.id
+    );
+
+    postDoubleEntryForTransaction({
+      transactionId: revId,
+      txnNumber: revNum,
+      date: getTodayISO(),
+      type: 'reversal',
+      originalType: txn.type,
+      fundId: txn.fund_id,
+      targetFundId: txn.target_fund_id,
+      paymentMethod: txn.payment_method,
+      amount: Number(txn.amount),
+      memo: `Owner Correction Reversal of ${txn.txn_number}: ${cleanReason}`,
+    });
+
+    // 3. Post corrected replacement entry
+    db.prepare(
+      `INSERT INTO transactions (
+        id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id,
+        bank_account_id, payment_method, amount, party_name, member_id, description, receipt_url,
+        status, created_by, created_by_name, approved_by, approved_by_name, approved_at, reversed_txn_id, is_demo
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?, ?, 0)`
+    ).run(
+      corrId,
+      corrNum,
+      nextDate,
+      now,
+      nextMonthKey,
+      txn.type,
+      nextCategory,
+      nextFundId,
+      txn.target_fund_id,
+      nextMethod === 'Cash' ? null : txn.bank_account_id || SINGLE_BANK_ID,
+      nextMethod,
+      nextAmount,
+      nextParty,
+      txn.member_id,
+      nextDesc,
+      txn.receipt_url,
+      req.user!.id,
+      req.user!.fullName,
+      req.user!.id,
+      req.user!.fullName,
+      now,
+      txn.id
+    );
+
+    postDoubleEntryForTransaction({
+      transactionId: corrId,
+      txnNumber: corrNum,
+      date: nextDate,
+      type: txn.type,
+      fundId: nextFundId,
+      targetFundId: txn.target_fund_id,
+      paymentMethod: nextMethod,
+      amount: nextAmount,
+      memo: `Owner Corrected Entry replacing ${txn.txn_number}: ${cleanReason}`,
+    });
+
+    syncContributionsDuesForAllMembers();
+
+    addAuditLog({
+      adminId: req.user!.id,
+      adminName: req.user!.fullName,
+      action: 'OWNER_FINANCIAL_CORRECTION',
+      entityType: 'transaction',
+      entityId: id,
+      beforeData: {
+        txnNumber: txn.txn_number,
+        amount: txn.amount,
+        fundId: txn.fund_id,
+        paymentMethod: txn.payment_method,
+        partyName: txn.party_name,
+      },
+      afterData: {
+        reversalTxnNumber: revNum,
+        correctedTxnId: corrId,
+        correctedTxnNumber: corrNum,
+        amount: nextAmount,
+        fundId: nextFundId,
+        paymentMethod: nextMethod,
+        partyName: nextParty,
+      },
+      reason: cleanReason,
+    });
+  });
+
+  doCorrection();
+  broadcastUpdate('transactions');
+  res.json({ ok: true, reversalTxnNumber: revNum, correctedTxnId: corrId, correctedTxnNumber: corrNum });
+});
+
+// Phase 2 Financial Record Protection: Strictly Owner-only — Admins can NEVER modify saved financial records
+app.put('/api/transactions/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const txn = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as any;
   if (!txn) {
@@ -3244,6 +4185,9 @@ app.get('/api/notifications', requireAuth, (req, res) => {
   const isAdmin = isAdminRole(req.user!.role);
   const rows = db.prepare(`SELECT * FROM notifications ORDER BY created_at DESC LIMIT 80`).all() as Array<any>;
   const filtered = rows.filter((n) => {
+    if (n.type === 'missed_call' && n.target_member_id) {
+      return n.target_member_id === req.user!.id || (req.user!.memberId && n.target_member_id === req.user!.memberId);
+    }
     if (isAdmin) return n.target_role === 'all' || n.target_role === 'admin' || !n.target_member_id;
     return n.target_role === 'all' || (n.target_role === 'member' && (!n.target_member_id || n.target_member_id === req.user!.memberId));
   });
@@ -3342,16 +4286,32 @@ app.put('/api/settings', requireAuth, requirePermission('canManageSettings'), (r
     reminderFrequency,
     defaultMonthlyContribution,
     hideMemberPhonesForMembers,
+    allowMemberPhotoChange,
   } = body;
 
+  // Phase 2 RBAC: Non-Owner Admins can NEVER change Committee Name, Address, Logo, or Owner-only profile policy
+  if (!isOwnerRole(req.user!.role)) {
+    const changingName = committeeName !== undefined && String(committeeName).trim() !== before.committeeName;
+    const changingAddr = committeeAddress !== undefined && String(committeeAddress).trim() !== before.committeeAddress;
+    const changingLogo = appLogoUrl !== undefined && String(appLogoUrl || '').trim() !== String(before.appLogoUrl || '');
+    const changingPhotoPolicy =
+      allowMemberPhotoChange !== undefined && Boolean(allowMemberPhotoChange) !== Boolean(before.allowMemberPhotoChange);
+    if (changingName || changingAddr || changingLogo || changingPhotoPolicy) {
+      res.status(403).json({
+        error: 'Forbidden: Only the Committee Owner can modify Committee Name, Address, Logo, or Owner Settings.',
+      });
+      return;
+    }
+  }
+
   const upsert = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
-  if (committeeName !== undefined && String(committeeName).trim()) {
+  if (isOwnerRole(req.user!.role) && committeeName !== undefined && String(committeeName).trim()) {
     upsert.run('committeeName', String(committeeName).trim().slice(0, 200));
   }
-  if (committeeAddress !== undefined && String(committeeAddress).trim()) {
+  if (isOwnerRole(req.user!.role) && committeeAddress !== undefined && String(committeeAddress).trim()) {
     upsert.run('committeeAddress', String(committeeAddress).trim().slice(0, 300));
   }
-  if (appLogoUrl !== undefined) {
+  if (isOwnerRole(req.user!.role) && appLogoUrl !== undefined) {
     const candidateLogo = String(appLogoUrl || '').trim();
     if (candidateLogo && !isSafeMediaUrl(candidateLogo)) {
       res.status(400).json({ error: 'Invalid logo image URL. Please upload a PNG, JPG, or WebP logo.' });
@@ -3359,9 +4319,12 @@ app.put('/api/settings', requireAuth, requirePermission('canManageSettings'), (r
     }
     if (candidateLogo) {
       upsert.run('appLogoUrl', candidateLogo.slice(0, 500));
-    } else if (isOwnerRole(req.user!.role)) {
+    } else {
       upsert.run('appLogoUrl', '');
     }
+  }
+  if (isOwnerRole(req.user!.role) && allowMemberPhotoChange !== undefined) {
+    upsert.run('allowMemberPhotoChange', String(Boolean(allowMemberPhotoChange)));
   }
   if (defaultLanguage !== undefined && ['en', 'hi', 'ur'].includes(String(defaultLanguage))) {
     upsert.run('defaultLanguage', String(defaultLanguage));
@@ -3383,6 +4346,14 @@ app.put('/api/settings', requireAuth, requirePermission('canManageSettings'), (r
     upsert.run('hideMemberPhonesForMembers', String(Boolean(hideMemberPhonesForMembers)));
 
   const after = getAppSettings();
+  if (isOwnerRole(req.user!.role)) {
+    updateCommitteeProfileInRegistry(req.user!.committeeId, {
+      committeeName: after.committeeName,
+      address: after.committeeAddress,
+      logoUrl: after.appLogoUrl,
+    });
+  }
+
   addAuditLog({
     adminId: req.user!.id,
     adminName: req.user!.fullName,
@@ -3520,7 +4491,7 @@ app.post('/api/admin/data-mode', requireAuth, requireAdmin, (req, res) => {
 // OWNER / SUPER ADMIN EXCLUSIVE CONTROL SYSTEM (/api/owner/*)
 // =========================================================================
 
-app.get('/api/owner/overview', requireAuth, requireOwner, (_req, res) => {
+app.get('/api/owner/overview', requireAuth, requireOwner, (req, res) => {
   const settings = getAppSettings();
   const users = db
     .prepare(
@@ -3558,6 +4529,88 @@ app.get('/api/owner/overview', requireAuth, requireOwner, (_req, res) => {
     .prepare(`SELECT * FROM audit_logs ORDER BY timestamp DESC LIMIT 300`)
     .all() as Array<any>;
 
+  // Aggregate financial overview (Total Income, Total Expenses, Current Net Balance) across authorized committees
+  const { scope: financialScope, committees: ownerCommittees } = listCommitteesForOwner({
+    currentCommitteeId: req.user!.committeeId,
+    ownerEmail: req.user!.firebaseEmail || null,
+  });
+
+  let totalOpeningBalance = 0;
+  let totalIncome = 0;
+  let totalExpense = 0;
+  let totalTransactionCount = 0;
+
+  const committeeFinancials = ownerCommittees.map((cmt) => {
+    try {
+      return runWithCommitteeDb(cmt.committeeId, () => {
+        const cmtFunds = computeFunds();
+        const fundOpening = cmtFunds.reduce((sum, f) => sum + Number(f.openingBalance || 0), 0);
+        const fundIncome = cmtFunds.reduce((sum, f) => sum + Number(f.totalIncome || 0), 0);
+        const fundExpense = cmtFunds.reduce((sum, f) => sum + Number(f.totalExpense || 0), 0);
+        const fundTxnCount = cmtFunds.reduce((sum, f) => sum + Number(f.transactionCount || 0), 0);
+
+        let mfIncome = 0;
+        let mfExpense = 0;
+        let mfCount = 0;
+        try {
+          const mfRow = db
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN entry_type = 'collection' AND status = 'active' THEN amount ELSE 0 END), 0) as mf_income,
+                 COALESCE(SUM(CASE WHEN entry_type = 'payout' AND status = 'active' THEN amount ELSE 0 END), 0) as mf_expense,
+                 COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) as mf_count
+               FROM marriage_fund_entries`
+            )
+            .get() as any;
+          mfIncome = Number(mfRow?.mf_income || 0);
+          mfExpense = Number(mfRow?.mf_expense || 0);
+          mfCount = Number(mfRow?.mf_count || 0);
+        } catch {
+          // Table may not exist in older snapshots
+        }
+
+        const cmtIncome = fundIncome + mfIncome;
+        const cmtExpense = fundExpense + mfExpense;
+        const cmtNetBalance = fundOpening + cmtIncome - cmtExpense;
+        const cmtTxnCount = fundTxnCount + mfCount;
+
+        totalOpeningBalance += fundOpening;
+        totalIncome += cmtIncome;
+        totalExpense += cmtExpense;
+        totalTransactionCount += cmtTxnCount;
+
+        return {
+          committeeId: cmt.committeeId,
+          committeeName: cmt.committeeName,
+          village: cmt.village,
+          isCurrent: cmt.committeeId === req.user!.committeeId,
+          openingBalance: fundOpening,
+          totalIncome: cmtIncome,
+          totalExpense: cmtExpense,
+          netBalance: cmtNetBalance,
+          transactionCount: cmtTxnCount,
+          fundCount: cmtFunds.length,
+        };
+      });
+    } catch {
+      return {
+        committeeId: cmt.committeeId,
+        committeeName: cmt.committeeName,
+        village: cmt.village,
+        isCurrent: cmt.committeeId === req.user!.committeeId,
+        openingBalance: 0,
+        totalIncome: 0,
+        totalExpense: 0,
+        netBalance: 0,
+        transactionCount: 0,
+        fundCount: 0,
+      };
+    }
+  });
+
+  const netBalance = totalOpeningBalance + totalIncome - totalExpense;
+  const expenseToIncomeRatio = totalIncome > 0 ? Math.round((totalExpense / totalIncome) * 1000) / 10 : 0;
+
   res.json({
     overview: {
       protectedBranding: {
@@ -3574,6 +4627,17 @@ app.get('/api/owner/overview', requireAuth, requireOwner, (_req, res) => {
         activeCount: accounts.filter((a) => a.accountStatus === 'active').length,
         inactiveCount: accounts.filter((a) => a.accountStatus === 'inactive').length,
         suspendedCount: accounts.filter((a) => a.accountStatus === 'suspended').length,
+      },
+      financialOverview: {
+        scope: financialScope,
+        committeesCount: committeeFinancials.length,
+        totalOpeningBalance,
+        totalIncome,
+        totalExpense,
+        netBalance,
+        totalTransactionCount,
+        expenseToIncomeRatio,
+        committees: committeeFinancials,
       },
       accounts,
       loginActivity: loginActivity.map((l) => ({
@@ -3691,9 +4755,16 @@ app.put('/api/owner/credentials', requireAuth, requireOwner, async (req, res) =>
   if (passwordChanged) {
     // Keep current session alive, revoke other older sessions
     db.prepare(`DELETE FROM sessions WHERE user_id = ? AND token != ?`).run(ownerRow.id, req.user!.token);
+    revokeCommitteeUserSessions(req.user!.committeeId, ownerRow.id, req.user!.token);
   }
 
   const updated = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ownerRow.id) as any;
+  syncUserLoginDirectory(req.user!.committeeId, updated.id, updated.username, updated.firebase_email || '', 'owner');
+  updateCommitteeProfileInRegistry(req.user!.committeeId, {
+    ownerUniqueId: updated.username,
+    ownerName: updated.full_name,
+    ownerMobile: updated.phone || '',
+  });
 
   addAuditLog({
     adminId: updated.id,
@@ -3777,7 +4848,11 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
   const now = new Date().toISOString();
   let linkedMemberId: string | null = null;
 
-  if (cleanRole === 'member' && createMemberProfile) {
+  const cleanPhoneStr = String(phone || '').trim().slice(0, 24);
+  const cleanVillageStr = String(village || req.committee?.village || 'Ragdih, Chalkusha').trim().slice(0, 160);
+  const todayISO = getTodayISO();
+
+  if (cleanRole === 'member' && createMemberProfile !== false) {
     const memberId = `mem_${crypto.randomBytes(5).toString('hex')}`;
     const existingCode = db.prepare(`SELECT id FROM members WHERE LOWER(member_code) = LOWER(?)`).get(cleanUsername);
     const memberCode = existingCode ? `M-${crypto.randomBytes(3).toString('hex').toUpperCase()}` : cleanUsername.toUpperCase();
@@ -3788,10 +4863,10 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
       memberId,
       memberCode,
       cleanName,
-      String(phone || '').trim().slice(0, 24),
-      String(village || 'Ragdih, Chalkusha').trim().slice(0, 160),
+      cleanPhoneStr,
+      cleanVillageStr,
       Math.max(10, Number(monthlyAmount || getAppSettings().defaultMonthlyContribution || 500)),
-      getTodayISO(),
+      todayISO,
       isActive ? 'active' : 'inactive'
     );
     linkedMemberId = memberId;
@@ -3803,8 +4878,8 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
     `INSERT INTO users (
        id, username, password_hash, full_name, role, member_id, phone,
        two_factor_enabled, two_factor_secret, is_active, account_status,
-       firebase_email, permissions_json, owner_pin_hash, credentials_claimed, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, '123456', ?, ?, ?, ?, '', 1, ?)`
+       firebase_email, permissions_json, owner_pin_hash, credentials_claimed, joining_date, village, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, '123456', ?, ?, ?, ?, '', 1, ?, ?, ?)`
   ).run(
     userId,
     cleanUsername,
@@ -3812,15 +4887,18 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
     cleanName,
     cleanRole,
     linkedMemberId,
-    String(phone || '').trim().slice(0, 24),
+    cleanPhoneStr,
     isActive,
     cleanStatus,
     cleanEmail,
     JSON.stringify(normalizedPerms),
+    todayISO,
+    cleanVillageStr,
     now
   );
 
   const created = db.prepare(`SELECT * FROM users WHERE id = ?`).get(userId) as any;
+  syncUserLoginDirectory(req.user!.committeeId, userId, cleanUsername, cleanEmail, cleanRole, cleanPhoneStr);
 
   addAuditLog({
     adminId: req.user!.id,
@@ -3956,9 +5034,18 @@ app.put('/api/owner/accounts/:id', requireAuth, requireOwner, (req, res) => {
   // Revoke active sessions if password, role, or status changed
   if (passwordChanged || nextRole !== target.role || nextStatus !== target.account_status || nextUsername !== target.username) {
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(id);
+    revokeCommitteeUserSessions(req.user!.committeeId, id);
   }
 
   const updated = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as any;
+  syncUserLoginDirectory(
+    req.user!.committeeId,
+    updated.id,
+    updated.username,
+    updated.firebase_email || '',
+    updated.role,
+    updated.phone || ''
+  );
 
   addAuditLog({
     adminId: req.user!.id,
@@ -4009,6 +5096,7 @@ app.patch('/api/owner/accounts/:id/status', requireAuth, requireOwner, (req, res
   db.prepare(`UPDATE users SET account_status = ?, is_active = ? WHERE id = ?`).run(accountStatus, nextIsActive, id);
   if (!nextIsActive) {
     db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(id);
+    revokeCommitteeUserSessions(req.user!.committeeId, id);
   }
   if (target.member_id) {
     db.prepare(`UPDATE members SET status = ? WHERE id = ?`).run(nextIsActive ? 'active' : 'inactive', target.member_id);
@@ -4144,6 +5232,8 @@ app.delete('/api/owner/accounts/:id', requireAuth, requireOwner, (req, res) => {
 
   db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(id);
   db.prepare(`DELETE FROM users WHERE id = ?`).run(id);
+  revokeCommitteeUserSessions(req.user!.committeeId, id);
+  removeUserFromLoginDirectory(req.user!.committeeId, id);
 
   // If linked to a member, keep financial history intact and mark member inactive only if they have payments; otherwise keep member record intact
   if (target.member_id) {
@@ -4372,8 +5462,14 @@ app.delete('/api/owner/banks/:id', requireAuth, requireOwner, (req, res) => {
   res.json({ ok: true, mode: 'deleted' });
 });
 
-// ---------- PROTECTED MAIN APP NAME (SPECIAL OWNER VERIFICATION ONLY) ----------
+// ---------- PROTECTED MAIN APP NAME (SPECIAL PLATFORM OWNER VERIFICATION ONLY) ----------
 app.post('/api/owner/branding/app-name', requireAuth, requireOwner, async (req, res) => {
+  if (req.user!.committeeId !== LEGACY_COMMITTEE_ID) {
+    res.status(403).json({
+      error: 'Only the Primary Platform Owner can rename the global application. Use My Committee Profile to edit your own Committee Name, Village, Address, and Logo.',
+    });
+    return;
+  }
   const {
     newAppMainName,
     resetToDefault,
@@ -4458,11 +5554,16 @@ app.post('/api/owner/branding/app-name', requireAuth, requireOwner, async (req, 
   res.json({ ok: true, settings: after, verifiedMethod });
 });
 
+// ---------- PHASES 2–4: MEMBER SIGNUP APPROVAL, MARRIAGE FUND & COMMITTEE CALLING ----------
+registerPhase2to4Routes(app, { requireAuth, broadcastUpdate, hasPermission });
+registerPhase2ProfileRoutes(app, { requireAuth, requireOwner, broadcastUpdate });
+
 // ---------- VITE / STATIC SERVING ----------
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
   const httpServer = http.createServer(app);
+  attachCallingSignalingServer(httpServer);
 
   if (!isProd) {
     const hmrDisabled = process.env.DISABLE_HMR === 'true';

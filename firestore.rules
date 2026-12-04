@@ -36,6 +36,13 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9._-]+$');
     }
 
+    function isValidCommitteeId(committeeId) {
+      return committeeId is string
+        && committeeId.size() >= 6
+        && committeeId.size() <= 48
+        && committeeId.matches('^CMT-[A-Z0-9-]+$');
+    }
+
     function isValidMonthKey(key) {
       return key is string && key.size() == 7 && key.matches('^[0-9]{4}-[0-9]{2}$');
     }
@@ -56,6 +63,31 @@ service cloud.firestore {
 
     function isAdmin() {
       return isPrimaryAdmin() || isRegisteredAdmin();
+    }
+
+    function isCommitteeOwner(committeeId) {
+      return isVerified()
+        && isValidCommitteeId(committeeId)
+        && exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+        && get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
+    }
+
+    function isCommitteeOwnerAfter(committeeId) {
+      return isVerified()
+        && isValidCommitteeId(committeeId)
+        && existsAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+        && getAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
+    }
+
+    function isCommitteeAdmin(committeeId) {
+      return isVerified()
+        && isValidCommitteeId(committeeId)
+        && exists(/databases/$(database)/documents/committees/$(committeeId)/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/committees/$(committeeId)/admins/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isCommitteeManager(committeeId) {
+      return isCommitteeOwner(committeeId) || isCommitteeAdmin(committeeId);
     }
 
     function isNonEmptyString(val, maxLen) {
@@ -104,6 +136,262 @@ service cloud.firestore {
         && data.appMainNameLocked is bool
         && isNonEmptyString(data.ownerEmail, 254)
         && isNonEmptyString(data.updatedBy, 128)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeRecord(data, committeeId) {
+      return data.keys().hasAll([
+          'committeeId', 'committeeName', 'village', 'address',
+          'ownerUid', 'ownerUniqueId', 'ownerName', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'committeeId', 'committeeName', 'village', 'address', 'logoUrl',
+          'ownerUid', 'ownerUniqueId', 'ownerName', 'ownerMobileMasked', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && data.committeeName is string && data.committeeName.size() >= 2 && data.committeeName.size() <= 200
+        && data.village is string && data.village.size() >= 2 && data.village.size() <= 160
+        && data.address is string && data.address.size() >= 3 && data.address.size() <= 300
+        && isOptionalString(data, 'logoUrl', 500)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.ownerUniqueId is string && data.ownerUniqueId.size() >= 4 && data.ownerUniqueId.size() <= 48
+        && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 120
+        && isOptionalString(data, 'ownerMobileMasked', 32)
+        && data.status == 'active'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeOwnerLock(data, committeeId) {
+      return data.keys().hasAll(['committeeId', 'ownerUid', 'ownerUniqueId', 'createdAt'])
+        && data.keys().hasOnly(['committeeId', 'ownerUid', 'ownerUniqueId', 'ownerEmail', 'createdAt'])
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.ownerUniqueId is string && data.ownerUniqueId.size() >= 4 && data.ownerUniqueId.size() <= 48
+        && isOptionalString(data, 'ownerEmail', 254)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCommitteeTenantSettings(data, committeeId) {
+      return data.keys().hasAll(['committeeId', 'committeeName', 'village', 'address', 'updatedAt'])
+        && data.keys().hasOnly(['committeeId', 'committeeName', 'village', 'address', 'logoUrl', 'defaultLanguage', 'updatedAt'])
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && data.committeeName is string && data.committeeName.size() >= 2 && data.committeeName.size() <= 200
+        && data.village is string && data.village.size() >= 2 && data.village.size() <= 160
+        && data.address is string && data.address.size() >= 3 && data.address.size() <= 300
+        && isOptionalString(data, 'logoUrl', 500)
+        && (!('defaultLanguage' in data) || data.defaultLanguage in ['en', 'hi', 'ur'])
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeAuditLog(data, committeeId, logId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'timestamp', 'actorId',
+          'actorName', 'action', 'entityType', 'entityId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'timestamp', 'actorId',
+          'actorName', 'action', 'entityType', 'entityId', 'reason', 'createdAt'
+        ])
+        && data.id == logId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.timestamp, 40)
+        && isNonEmptyString(data.actorId, 128)
+        && isNonEmptyString(data.actorName, 120)
+        && isNonEmptyString(data.action, 80)
+        && isNonEmptyString(data.entityType, 80)
+        && isNonEmptyString(data.entityId, 120)
+        && isOptionalString(data, 'reason', 500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCommitteeAdminRecord(data, committeeId, adminId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'fullName', 'username',
+          'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'fullName', 'username',
+          'phoneMasked', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.id == adminId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 64
+        && isOptionalString(data, 'phoneMasked', 32)
+        && data.role in ['admin_main', 'admin_secondary', 'committee_admin']
+        && data.status in ['active', 'suspended', 'pending']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemberSignupRequest(data, committeeId, requestId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'fullName', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'fullName', 'village', 'phoneMasked',
+          'status', 'assignedMemberCode', 'reviewedByName', 'rejectionReason',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == requestId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && isOptionalString(data, 'village', 160)
+        && isOptionalString(data, 'phoneMasked', 32)
+        && data.status in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'assignedMemberCode', 32)
+        && isOptionalString(data, 'reviewedByName', 120)
+        && isOptionalString(data, 'rejectionReason', 300)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeMemberTenant(data, committeeId, memberId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'memberCode', 'fullName',
+          'monthlyAmount', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'memberCode', 'fullName',
+          'village', 'phoneMasked', 'monthlyAmount', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.id == memberId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.memberCode, 32)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && isOptionalString(data, 'village', 160)
+        && isOptionalString(data, 'phoneMasked', 32)
+        && data.monthlyAmount is number && data.monthlyAmount >= 0 && data.monthlyAmount <= 1000000
+        && data.status in ['active', 'inactive']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMarriageFundEntry(data, committeeId, entryId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'receiptNo', 'entryType', 'date',
+          'amount', 'paymentMethod', 'partyName', 'status', 'createdByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'receiptNo', 'entryType', 'date',
+          'amount', 'paymentMethod', 'partyName', 'guardianName', 'marriageDate',
+          'notes', 'status', 'createdByName', 'approvedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id == entryId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.receiptNo is string && data.receiptNo.size() >= 3 && data.receiptNo.size() <= 48
+        && data.entryType in ['collection', 'payout']
+        && data.date is string && data.date.size() == 10
+        && data.amount is number && data.amount >= 1 && data.amount <= 100000000
+        && data.paymentMethod in ['Cash', 'UPI', 'Bank']
+        && data.partyName is string && data.partyName.size() >= 2 && data.partyName.size() <= 160
+        && isOptionalString(data, 'guardianName', 160)
+        && isOptionalString(data, 'marriageDate', 16)
+        && isOptionalString(data, 'notes', 500)
+        && data.status in ['approved', 'pending_approval', 'rejected']
+        && isNonEmptyString(data.createdByName, 120)
+        && isOptionalString(data, 'approvedByName', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeCallLog(data, committeeId, callId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'callType', 'callerUserId', 'callerName',
+          'calleeName', 'status', 'durationSeconds', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'callType', 'callerUserId', 'callerName',
+          'calleeUserId', 'calleeName', 'calleePhoneMasked', 'status',
+          'durationSeconds', 'startedAt', 'endedAt', 'createdAt'
+        ])
+        && data.id == callId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.callType in ['in_app_audio', 'in_app_video', 'direct_phone', 'phone', 'whatsapp']
+        && isNonEmptyString(data.callerUserId, 128)
+        && isNonEmptyString(data.callerName, 120)
+        && isOptionalString(data, 'calleeUserId', 128)
+        && isNonEmptyString(data.calleeName, 120)
+        && isOptionalString(data, 'calleePhoneMasked', 32)
+        && data.status in ['initiated', 'ringing', 'answered', 'connected', 'missed', 'declined', 'ended', 'failed']
+        && data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && isOptionalString(data, 'startedAt', 40)
+        && isOptionalString(data, 'endedAt', 40)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCommitteeCallSignal(data, committeeId, callId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'callType', 'callerUid', 'callerName',
+          'calleeUid', 'calleeName', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'callType', 'callerUid', 'callerName',
+          'callerPhotoUrl', 'calleeUid', 'calleeName', 'committeeName',
+          'status', 'offerSdp', 'answerSdp', 'createdAt', 'updatedAt'
+        ])
+        && data.id == callId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && data.callType in ['in_app_audio', 'in_app_video']
+        && isNonEmptyString(data.callerUid, 128)
+        && isNonEmptyString(data.callerName, 120)
+        && isOptionalString(data, 'callerPhotoUrl', 500)
+        && isNonEmptyString(data.calleeUid, 128)
+        && data.callerUid != data.calleeUid
+        && isNonEmptyString(data.calleeName, 120)
+        && isOptionalString(data, 'committeeName', 200)
+        && data.status in ['ringing', 'answered', 'connected', 'declined', 'missed', 'ended']
+        && isOptionalString(data, 'offerSdp', 16000)
+        && isOptionalString(data, 'answerSdp', 16000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeUserProfile(data, committeeId, userId) {
+      return data.keys().hasAll([
+          'userId', 'committeeId', 'ownerUid', 'username', 'fullName', 'role',
+          'accountStatus', 'totalDeposit', 'totalPayment', 'currentBalance',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'committeeId', 'ownerUid', 'username', 'fullName', 'role',
+          'phone', 'profilePhotoUrl', 'village', 'joiningDate', 'accountStatus',
+          'totalDeposit', 'totalPayment', 'currentBalance', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == userId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 64
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.role in ['owner', 'admin_main', 'admin_secondary', 'committee_admin', 'member']
+        && isOptionalString(data, 'phone', 24)
+        && isOptionalString(data, 'profilePhotoUrl', 500)
+        && isOptionalString(data, 'village', 160)
+        && isOptionalString(data, 'joiningDate', 16)
+        && data.accountStatus in ['active', 'inactive', 'suspended']
+        && data.totalDeposit is number && data.totalDeposit >= 0
+        && data.totalPayment is number && data.totalPayment >= 0
+        && data.currentBalance is number
+        && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
@@ -427,7 +715,7 @@ service cloud.firestore {
           'appMainName', 'appMainNameLocked', 'committeeName', 'committeeAddress', 'appLogoUrl', 'defaultLanguage',
           'memberLoginEnabled', 'autoBackupEnabled', 'dualApprovalEnabled', 'dualApprovalLimit',
           'reminderDayOfMonth', 'reminderFrequency', 'defaultMonthlyContribution',
-          'hideMemberPhonesForMembers', 'isDemoDataActive', 'lastSyncedBy', 'updatedAt'
+          'hideMemberPhonesForMembers', 'allowMemberPhotoChange', 'isDemoDataActive', 'lastSyncedBy', 'updatedAt'
         ])
         && isOptionalString(data, 'appMainName', 100)
         && (!('appMainNameLocked' in data) || data.appMainNameLocked is bool)
@@ -443,6 +731,7 @@ service cloud.firestore {
         && data.reminderFrequency in ['monthly', 'biweekly', 'weekly']
         && data.defaultMonthlyContribution is number && data.defaultMonthlyContribution >= 10 && data.defaultMonthlyContribution <= 100000
         && data.hideMemberPhonesForMembers is bool
+        && (!('allowMemberPhotoChange' in data) || data.allowMemberPhotoChange is bool)
         && data.isDemoDataActive is bool
         && isOptionalString(data, 'lastSyncedBy', 128)
         && data.updatedAt is timestamp;
@@ -507,15 +796,19 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isOwnerAccount() && uid != request.auth.uid;
     }
 
-    // 3. Committee Members (Masked phone only; verified read-only, admin write)
+    // 3. Committee Members (Admins may create new members; ONLY Owner may update/deactivate/delete existing members)
     match /members/{memberId} {
       allow get: if isValidId(memberId) && isVerified();
       allow list: if isVerified();
-      allow create, update: if isValidId(memberId)
+      allow create: if isValidId(memberId)
         && isAdmin()
         && isValidMember(incoming(), memberId)
         && incoming().updatedAt == request.time;
-      allow delete: if isValidId(memberId) && isPrimaryAdmin();
+      allow update: if isValidId(memberId)
+        && isOwnerAccount()
+        && isValidMember(incoming(), memberId)
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(memberId) && isOwnerAccount();
     }
 
     // 4. Monthly Member Contributions
@@ -540,7 +833,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 6. Financial Transactions (No deletion; terminal state guard on rejected/reversed)
+    // 6. Financial Transactions (No deletion; Admins create only; ONLY Owner may reverse or amend saved records)
     match /transactions/{transactionId} {
       allow get: if isValidId(transactionId) && isVerified();
       allow list: if isVerified();
@@ -550,7 +843,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(transactionId)
-        && isAdmin()
+        && isOwnerAccount()
         && isValidTransaction(incoming(), transactionId)
         && existing().status in ['pending_approval', 'approved']
         && incoming().createdAt == existing().createdAt
@@ -702,20 +995,24 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 15. Application Governance Settings (Protected Main App Name modifiable strictly by Owner)
+    // 15. Application Governance Settings (Committee Name, Address, Logo, Photo Policy & Protected Branding are Owner-ONLY)
     match /app_settings/{settingId} {
       allow get: if isValidId(settingId) && isVerified();
       allow list: if isVerified();
       allow create: if isValidId(settingId)
-        && isAdmin()
+        && isOwnerAccount()
         && isValidAppSettings(incoming())
-        && incoming().updatedAt == request.time
-        && ((!('appMainName' in incoming()) && !('appMainNameLocked' in incoming())) || isOwnerAccount());
+        && incoming().updatedAt == request.time;
       allow update: if isValidId(settingId)
         && isAdmin()
         && isValidAppSettings(incoming())
         && incoming().updatedAt == request.time
-        && (!incoming().diff(existing()).affectedKeys().hasAny(['appMainName', 'appMainNameLocked']) || isOwnerAccount());
+        && (
+          !incoming().diff(existing()).affectedKeys().hasAny([
+            'appMainName', 'appMainNameLocked', 'committeeName', 'committeeAddress', 'appLogoUrl', 'allowMemberPhotoChange'
+          ])
+          || isOwnerAccount()
+        );
       allow delete: if false;
     }
 
@@ -728,6 +1025,351 @@ service cloud.firestore {
         && isValidProtectedBranding(incoming(), brandId)
         && incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // =========================================================================
+    // PHASE 1: MULTI-COMMITTEE ISOLATED TENANTS & IMMUTABLE SINGLE OWNER LOCK
+    // =========================================================================
+
+    // 17. Isolated Committee Tenant Registry (Strict Owner-Only Isolation)
+    match /committees/{committeeId} {
+      allow get: if isValidCommitteeId(committeeId)
+        && isVerified()
+        && existing().ownerUid == request.auth.uid;
+
+      // Pillar 8 Secure List Query: Forces query where('ownerUid', '==', request.auth.uid)
+      allow list: if isVerified() && resource.data.ownerUid == request.auth.uid;
+
+      // Atomic creation requires matching immutable owner_lock/primary in the same batch
+      allow create: if isValidCommitteeId(committeeId)
+        && isVerified()
+        && isValidCommitteeRecord(incoming(), committeeId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && !exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+        && existsAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+        && getAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
+
+      // Strictly the committee's own verified Owner may update profile metadata; ownership is immutable
+      allow update: if isValidCommitteeId(committeeId)
+        && isCommitteeOwner(committeeId)
+        && isValidCommitteeRecord(incoming(), committeeId)
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().ownerUniqueId == existing().ownerUniqueId
+        && incoming().committeeId == existing().committeeId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'committeeName', 'village', 'address', 'logoUrl', 'ownerName', 'ownerMobileMasked', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      // 17a. Immutable Single-Owner Lock (Write-once 'primary' lock — prevents 2nd Owner forever)
+      match /owner_lock/{lockId} {
+        allow get: if lockId == 'primary' && isCommitteeOwner(committeeId);
+        allow list: if false;
+        allow create: if lockId == 'primary'
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && isValidCommitteeOwnerLock(incoming(), committeeId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && existsAfter(/databases/$(database)/documents/committees/$(committeeId))
+          && getAfter(/databases/$(database)/documents/committees/$(committeeId)).data.ownerUid == request.auth.uid;
+        allow update, delete: if false;
+      }
+
+      // 17b. Tenant-Isolated Committee Settings
+      match /settings/{settingId} {
+        allow get: if settingId == 'default' && isCommitteeOwner(committeeId);
+        allow list: if false;
+        allow create: if settingId == 'default'
+          && isValidCommitteeId(committeeId)
+          && (isCommitteeOwner(committeeId) || isCommitteeOwnerAfter(committeeId))
+          && isValidCommitteeTenantSettings(incoming(), committeeId)
+          && incoming().updatedAt == request.time;
+        allow update: if settingId == 'default'
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantSettings(incoming(), committeeId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      // 17c. Tenant-Isolated Immutable Audit Trail (Append-Only)
+      match /audit_logs/{logId} {
+        allow get: if isValidId(logId) && isCommitteeOwner(committeeId);
+        allow list: if isVerified()
+          && isValidCommitteeId(committeeId)
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(logId)
+          && isValidCommitteeId(committeeId)
+          && (isCommitteeOwner(committeeId) || isCommitteeOwnerAfter(committeeId))
+          && isValidCommitteeAuditLog(incoming(), committeeId, logId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // 17d. Phase 2: Tenant-Isolated Committee Admins (Sole Owner managed, never second owner)
+      match /admins/{adminId} {
+        allow get: if isValidId(adminId)
+          && isValidCommitteeId(committeeId)
+          && (isCommitteeOwner(committeeId) || (isVerified() && request.auth.uid == adminId));
+        allow list: if isVerified()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(adminId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeAdminRecord(incoming(), committeeId, adminId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(adminId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeAdminRecord(incoming(), committeeId, adminId)
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().committeeId == existing().committeeId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'role', 'status', 'phoneMasked', 'updatedAt'
+          ]);
+        allow delete: if isValidId(adminId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId);
+      }
+
+      // 17e. Phase 2: Tenant-Isolated Member Self-Signup Requests (Terminal Lock on Approved/Rejected)
+      match /signup_requests/{requestId} {
+        allow get: if isValidId(requestId) && isCommitteeManager(committeeId);
+        allow list: if isVerified()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(requestId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidMemberSignupRequest(incoming(), committeeId, requestId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(requestId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidMemberSignupRequest(incoming(), committeeId, requestId)
+          && existing().status == 'pending'
+          && incoming().status in ['approved', 'rejected']
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'assignedMemberCode', 'reviewedByName', 'rejectionReason', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17f. Phase 2: Tenant-Isolated Approved Committee Members (Admins create ONLY; Owner updates/removes)
+      match /members/{memberId} {
+        allow get: if isValidId(memberId) && isCommitteeManager(committeeId);
+        allow list: if isVerified()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(memberId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidCommitteeMemberTenant(incoming(), committeeId, memberId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(memberId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeMemberTenant(incoming(), committeeId, memberId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'village', 'phoneMasked', 'monthlyAmount', 'status', 'updatedAt'
+          ]);
+        allow delete: if isValidId(memberId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId);
+      }
+
+      // 17g. Phase 3: Tenant-Isolated Marriage Fund (Shadi Fund) Collection & Payout Ledger
+      match /marriage_fund/{entryId} {
+        allow get: if isValidId(entryId) && isCommitteeManager(committeeId);
+        allow list: if isVerified()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(entryId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidMarriageFundEntry(incoming(), committeeId, entryId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(entryId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidMarriageFundEntry(incoming(), committeeId, entryId)
+          && existing().status == 'pending_approval'
+          && incoming().status in ['approved', 'rejected']
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().amount == existing().amount
+          && incoming().entryType == existing().entryType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'approvedByName', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17h. Phase 4: Tenant-Isolated Append-Only Committee Call History Logs (Private per-user + Owner oversight)
+      match /call_logs/{callId} {
+        allow get: if isValidId(callId)
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && (
+            isCommitteeOwner(committeeId)
+            || existing().callerUserId == request.auth.uid
+            || ('calleeUserId' in existing() && existing().calleeUserId == request.auth.uid)
+          );
+        allow list: if isVerified()
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (
+            resource.data.ownerUid == request.auth.uid
+            || resource.data.callerUserId == request.auth.uid
+            || resource.data.calleeUserId == request.auth.uid
+          );
+        allow create: if isValidId(callId)
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && isValidCommitteeCallLog(incoming(), committeeId, callId)
+          && exists(/databases/$(database)/documents/committees/$(committeeId))
+          && (isCommitteeManager(committeeId) || incoming().callerUserId == request.auth.uid)
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      // 17h2. Phase 4: Ephemeral Same-Committee WebRTC Call Signaling (Auto-Deleted on Call End)
+      match /call_signaling/{callId} {
+        allow get: if isValidId(callId)
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && (
+            existing().callerUid == request.auth.uid
+            || existing().calleeUid == request.auth.uid
+            || isCommitteeOwner(committeeId)
+          );
+        allow list: if isVerified()
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (
+            resource.data.callerUid == request.auth.uid
+            || resource.data.calleeUid == request.auth.uid
+          );
+        allow create: if isValidId(callId)
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && isValidCommitteeCallSignal(incoming(), committeeId, callId)
+          && exists(/databases/$(database)/documents/committees/$(committeeId))
+          && incoming().callerUid == request.auth.uid
+          && incoming().status == 'ringing'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(callId)
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && isValidCommitteeCallSignal(incoming(), committeeId, callId)
+          && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid)
+          && incoming().committeeId == existing().committeeId
+          && incoming().callerUid == existing().callerUid
+          && incoming().calleeUid == existing().calleeUid
+          && incoming().callType == existing().callType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'updatedAt']);
+        allow delete: if isValidId(callId)
+          && isValidCommitteeId(committeeId)
+          && isVerified()
+          && (
+            existing().callerUid == request.auth.uid
+            || existing().calleeUid == request.auth.uid
+            || isCommitteeOwner(committeeId)
+          );
+      }
+
+      // 17i. Phase 2: Tenant-Isolated Private Individual User Profiles (Strict Three-Level RBAC & Privacy Isolation)
+      match /user_profiles/{userId} {
+        allow get: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && (
+            isCommitteeOwner(committeeId)
+            || (isVerified() && request.auth.uid == userId)
+            || (isCommitteeAdmin(committeeId) && existing().role == 'member')
+          );
+        allow list: if isVerified()
+          && isValidCommitteeId(committeeId)
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isValidCommitteeUserProfile(incoming(), committeeId, userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (isCommitteeOwner(committeeId) && (incoming().role != 'owner' || userId == request.auth.uid))
+            || (isCommitteeAdmin(committeeId) && incoming().role == 'member')
+          );
+        allow update: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isValidCommitteeUserProfile(incoming(), committeeId, userId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Self-update: strictly mobile number and profile photo ONLY (never role, status, or balances)
+            (
+              isVerified()
+              && request.auth.uid == userId
+              && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'profilePhotoUrl', 'updatedAt'])
+            )
+            // Admin: strictly Member -> Admin promotion ONLY (never demote, suspend, or modify financials)
+            || (
+              isCommitteeAdmin(committeeId)
+              && existing().role == 'member'
+              && existing().accountStatus == 'active'
+              && incoming().role == 'committee_admin'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+            )
+            // Owner: full management over any non-Owner user inside own committee (never demote/replace Owner)
+            || (
+              isCommitteeOwner(committeeId)
+              && (existing().role != 'owner' || (userId == request.auth.uid && incoming().role == 'owner' && incoming().accountStatus == 'active'))
+              && (incoming().role != 'owner' || userId == request.auth.uid)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'fullName', 'phone', 'profilePhotoUrl', 'village', 'role', 'accountStatus',
+                'totalDeposit', 'totalPayment', 'currentBalance', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && existing().role != 'owner'
+          && userId != request.auth.uid;
+      }
     }
   }
 }

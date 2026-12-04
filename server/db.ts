@@ -3,19 +3,71 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { AsyncLocalStorage } from 'async_hooks';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
+export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+export const COMMITTEES_DIR = path.resolve(DATA_DIR, 'committees');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(BACKUP_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(COMMITTEES_DIR, { recursive: true });
+
+export const LEGACY_COMMITTEE_ID = 'CMT-SGN-0001';
+export function configureSqliteConnection(conn: Database.Database): void {
+  conn.pragma('busy_timeout = 10000');
+  conn.pragma('temp_store = MEMORY');
+  conn.pragma('mmap_size = 0');
+  try {
+    const curMode = String(conn.pragma('journal_mode', { simple: true }) || '').toLowerCase();
+    if (curMode === 'wal') {
+      try {
+        conn.pragma('wal_checkpoint(TRUNCATE)');
+      } catch {
+        // Ignore transient checkpoint errors before switching mode
+      }
+    }
+    conn.pragma('journal_mode = DELETE');
+  } catch {
+    // Fallback gracefully if another connection holds a transient lock
+  }
+  conn.pragma('synchronous = NORMAL');
+  conn.pragma('foreign_keys = ON');
+}
 
 export const DB_PATH = path.resolve(DATA_DIR, 'sgn_committee.db');
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+export const defaultDb = new Database(DB_PATH);
+configureSqliteConnection(defaultDb);
+
+export interface CommitteeDbContext {
+  db: Database.Database;
+  committeeId: string;
+  dbPath: string;
+}
+
+export const committeeDbStorage = new AsyncLocalStorage<CommitteeDbContext>();
+
+export function getActiveDb(): Database.Database {
+  return committeeDbStorage.getStore()?.db || defaultDb;
+}
+
+export function getActiveCommitteeId(): string {
+  return committeeDbStorage.getStore()?.committeeId || LEGACY_COMMITTEE_ID;
+}
+
+export function getActiveDbPath(): string {
+  return committeeDbStorage.getStore()?.dbPath || DB_PATH;
+}
+
+export const db: Database.Database = new Proxy(defaultDb, {
+  get(_target, prop, _receiver) {
+    const active = getActiveDb();
+    const val = Reflect.get(active, prop, active);
+    return typeof val === 'function' ? val.bind(active) : val;
+  },
+});
 
 export const COMMITTEE_NAME = 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom';
 export const COMMITTEE_ADDRESS = 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand – 825109, India.';
@@ -473,6 +525,8 @@ export function initSchema(): void {
     END;
   `);
 
+  ensurePhase2to4Tables(getActiveDb());
+
   // Safe lossless migration of existing `users` table if its CHECK constraint predates Owner / Committee Admin roles
   const usersSchemaRow = db
     .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'`)
@@ -615,16 +669,20 @@ export function initSchema(): void {
   }
 }
 
-let txnCounterCache = 0;
+const txnCounterMap = new WeakMap<Database.Database, number>();
 
 export function generateTxnNumber(dateStr?: string): string {
   const year = (dateStr || getTodayISO()).slice(0, 4);
-  if (txnCounterCache === 0) {
-    const row = db.prepare(`SELECT COUNT(*) as c FROM transactions`).get() as { c: number };
-    txnCounterCache = row.c;
+  const active = getActiveDb();
+  let count = txnCounterMap.get(active) || 0;
+  if (count === 0) {
+    const row = active.prepare(`SELECT COUNT(*) as c FROM transactions`).get() as { c: number };
+    count = row.c;
   }
-  txnCounterCache += 1;
-  return `SGN-${year}-${String(txnCounterCache).padStart(4, '0')}`;
+  count += 1;
+  txnCounterMap.set(active, count);
+  const prefix = getActiveCommitteeId() === LEGACY_COMMITTEE_ID ? 'SGN' : 'TXN';
+  return `${prefix}-${year}-${String(count).padStart(4, '0')}`;
 }
 
 export function generateReceiptNumber(dateStr?: string): string {
@@ -971,7 +1029,7 @@ export function seedInitialDemoData(forceReset = false): void {
     DELETE FROM users WHERE role != 'owner';
     DELETE FROM app_settings WHERE key NOT IN ('appMainName', 'appMainNameLocked');
   `);
-  txnCounterCache = 0;
+  txnCounterMap.set(getActiveDb(), 0);
 
   const now = new Date().toISOString();
   const curMonth = getCurrentMonthKey();
@@ -1518,6 +1576,7 @@ export function getAppSettings() {
     reminderFrequency: (s.reminderFrequency || 'monthly') as 'monthly' | 'biweekly' | 'weekly',
     defaultMonthlyContribution: Number(s.defaultMonthlyContribution || 500),
     hideMemberPhonesForMembers: s.hideMemberPhonesForMembers === 'true',
+    allowMemberPhotoChange: s.allowMemberPhotoChange !== 'false',
     isDemoDataActive: s.isDemoDataActive === 'true',
     lastBackupAt: s.lastBackupAt || null,
   };
@@ -1818,11 +1877,208 @@ export function computeStaffSalaries() {
   });
 }
 
+export function initializeFreshCommitteeDb(params: {
+  committeeId: string;
+  committeeName: string;
+  village: string;
+  address: string;
+  logoUrl: string;
+  ownerId: string;
+  ownerUniqueId: string;
+  ownerName: string;
+  ownerMobile: string;
+  ownerEmail: string;
+  passwordHash: string;
+}): void {
+  initSchema();
+
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    // 1. Create the single immutable Owner row for this committee (password stored ONLY as bcrypt hash)
+    db.prepare(
+      `INSERT INTO users (
+         id, username, password_hash, full_name, role, member_id, phone,
+         two_factor_enabled, two_factor_secret, is_active, account_status,
+         firebase_email, permissions_json, owner_pin_hash, credentials_claimed, created_at
+       ) VALUES (?, ?, ?, ?, 'owner', NULL, ?, 0, '123456', 1, 'active', ?, ?, '', 1, ?)`
+    ).run(
+      params.ownerId,
+      params.ownerUniqueId,
+      params.passwordHash,
+      params.ownerName,
+      params.ownerMobile,
+      params.ownerEmail,
+      JSON.stringify(DEFAULT_ADMIN_PERMISSIONS),
+      now
+    );
+
+    // 2. Committee-specific settings (zero legacy data leakage)
+    const settingsEntries: Array<[string, string]> = [
+      ['appMainName', DEFAULT_APP_MAIN_NAME],
+      ['appMainNameLocked', 'true'],
+      ['committeeId', params.committeeId],
+      ['committeeName', params.committeeName],
+      ['committeeVillage', params.village],
+      ['committeeAddress', params.address],
+      ['appLogoUrl', params.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png'],
+      ['defaultLanguage', 'en'],
+      ['memberLoginEnabled', 'true'],
+      ['autoBackupEnabled', 'true'],
+      ['dualApprovalEnabled', 'true'],
+      ['dualApprovalLimit', String(DEFAULT_DUAL_APPROVAL_LIMIT)],
+      ['reminderDayOfMonth', String(DEFAULT_REMINDER_DAY)],
+      ['reminderFrequency', 'monthly'],
+      ['defaultMonthlyContribution', '500'],
+      ['hideMemberPhonesForMembers', 'false'],
+      ['allowMemberPhotoChange', 'true'],
+      ['isDemoDataActive', 'false'],
+      ['openingCashBalance', '0'],
+    ];
+    const insSetting = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
+    for (const [k, v] of settingsEntries) {
+      insSetting.run(k, v);
+    }
+
+    // 3. Clean zero-balance virtual fund templates for this new committee
+    const insFund = db.prepare(
+      `INSERT OR IGNORE INTO funds (
+         id, code, name_en, name_hi, name_ur, description, scope,
+         is_restricted, restricted_rule, opening_balance, sort_order, is_active
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1)`
+    );
+    for (const f of TEN_FUNDS) {
+      insFund.run(
+        f.id,
+        f.code,
+        f.name_en,
+        f.name_hi,
+        f.name_ur,
+        f.restricted_rule,
+        f.scope,
+        f.is_restricted,
+        f.restricted_rule,
+        f.sort_order
+      );
+    }
+
+    // 4. Immutable registration audit log
+    addAuditLog({
+      adminId: params.ownerId,
+      adminName: params.ownerName,
+      action: 'COMMITTEE_OWNER_REGISTERED',
+      entityType: 'committee',
+      entityId: params.committeeId,
+      afterData: {
+        committeeId: params.committeeId,
+        committeeName: params.committeeName,
+        village: params.village,
+        ownerUniqueId: params.ownerUniqueId,
+        ownerName: params.ownerName,
+      },
+      reason: 'New isolated committee workspace and single Owner registered',
+    });
+  });
+
+  tx();
+}
+
+export function ensurePhase2to4Tables(targetDb: Database.Database = getActiveDb()): void {
+  targetDb.exec(`
+    CREATE TABLE IF NOT EXISTS member_signup_requests (
+      id TEXT PRIMARY KEY,
+      committee_id TEXT NOT NULL,
+      full_name TEXT NOT NULL,
+      father_name TEXT NOT NULL DEFAULT '',
+      mobile TEXT NOT NULL,
+      village TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      password_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      assigned_member_code TEXT DEFAULT NULL,
+      assigned_user_id TEXT DEFAULT NULL,
+      reviewed_by TEXT DEFAULT NULL,
+      reviewed_by_name TEXT DEFAULT NULL,
+      reviewed_at TEXT DEFAULT NULL,
+      rejection_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_signup_requests_status
+      ON member_signup_requests(status, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_signup_requests_mobile
+      ON member_signup_requests(mobile);
+
+    CREATE TABLE IF NOT EXISTS marriage_fund_entries (
+      id TEXT PRIMARY KEY,
+      receipt_no TEXT UNIQUE NOT NULL,
+      entry_type TEXT NOT NULL CHECK (entry_type IN ('collection', 'payout')),
+      date TEXT NOT NULL,
+      month_key TEXT NOT NULL,
+      amount REAL NOT NULL CHECK (amount > 0),
+      payment_method TEXT NOT NULL CHECK (payment_method IN ('Cash', 'UPI', 'Bank')),
+      member_id TEXT DEFAULT NULL,
+      party_name TEXT NOT NULL,
+      guardian_name TEXT NOT NULL DEFAULT '',
+      party_mobile TEXT NOT NULL DEFAULT '',
+      marriage_date TEXT NOT NULL DEFAULT '',
+      reference_no TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'approved' CHECK (status IN ('approved', 'pending_approval', 'rejected')),
+      created_by TEXT NOT NULL,
+      created_by_name TEXT NOT NULL,
+      approved_by TEXT DEFAULT NULL,
+      approved_by_name TEXT DEFAULT NULL,
+      approved_at TEXT DEFAULT NULL,
+      rejection_reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_marriage_fund_date
+      ON marriage_fund_entries(date DESC, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_marriage_fund_type_status
+      ON marriage_fund_entries(entry_type, status);
+
+    CREATE TABLE IF NOT EXISTS call_logs (
+      id TEXT PRIMARY KEY,
+      call_type TEXT NOT NULL CHECK (call_type IN ('in_app_audio', 'in_app_video', 'phone', 'whatsapp')),
+      caller_user_id TEXT NOT NULL,
+      caller_name TEXT NOT NULL,
+      callee_user_id TEXT NOT NULL,
+      callee_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'initiated' CHECK (status IN ('initiated', 'answered', 'missed', 'declined', 'ended')),
+      started_at TEXT NOT NULL,
+      ended_at TEXT DEFAULT NULL,
+      duration_seconds INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_call_logs_started
+      ON call_logs(started_at DESC);
+  `);
+
+  // Phase 2 RBAC & Individual Profile columns on users (strictly additive & idempotent)
+  const userCols = targetDb.prepare(`PRAGMA table_info(users)`).all() as Array<{ name: string }>;
+  if (userCols.length > 0) {
+    if (!userCols.some((c) => c.name === 'profile_photo_url')) {
+      targetDb.exec(`ALTER TABLE users ADD COLUMN profile_photo_url TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!userCols.some((c) => c.name === 'joining_date')) {
+      targetDb.exec(`ALTER TABLE users ADD COLUMN joining_date TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!userCols.some((c) => c.name === 'village')) {
+      targetDb.exec(`ALTER TABLE users ADD COLUMN village TEXT NOT NULL DEFAULT ''`);
+    }
+  }
+}
+
 export function createDatabaseBackup(): { fileName: string; path: string; createdAt: string } {
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const fileName = `sgn_committee_backup_${ts}.db`;
+  const committeeId = getActiveCommitteeId();
+  const prefix = committeeId === LEGACY_COMMITTEE_ID ? 'sgn_committee' : committeeId.toLowerCase();
+  const fileName = `${prefix}_backup_${ts}.db`;
   const dest = path.resolve(BACKUP_DIR, fileName);
-  fs.copyFileSync(DB_PATH, dest);
+  fs.copyFileSync(getActiveDbPath(), dest);
   const now = new Date().toISOString();
   db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES ('lastBackupAt', ?)`).run(now);
   return { fileName, path: dest, createdAt: now };
@@ -1830,9 +2086,11 @@ export function createDatabaseBackup(): { fileName: string; path: string; create
 
 export function listBackups(): Array<{ fileName: string; sizeBytes: number; createdAt: string }> {
   if (!fs.existsSync(BACKUP_DIR)) return [];
+  const committeeId = getActiveCommitteeId();
+  const expectedPrefix = committeeId === LEGACY_COMMITTEE_ID ? 'sgn_committee_backup_' : `${committeeId.toLowerCase()}_backup_`;
   return fs
     .readdirSync(BACKUP_DIR)
-    .filter((f) => f.endsWith('.db'))
+    .filter((f) => f.endsWith('.db') && (committeeId === LEGACY_COMMITTEE_ID ? !f.startsWith('cmt-') : f.startsWith(expectedPrefix)))
     .map((fileName) => {
       const stat = fs.statSync(path.resolve(BACKUP_DIR, fileName));
       return {

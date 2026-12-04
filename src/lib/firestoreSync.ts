@@ -1,6 +1,7 @@
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -11,6 +12,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -26,6 +28,7 @@ import type {
   AuditLogRecord,
   BankAccountRecord,
   CommitteeMemberRecord,
+  CommitteeProfile,
   FundSummary,
   MemberSummary,
   MonthlyClosingRecord,
@@ -1078,3 +1081,410 @@ export async function syncSettingsToFirestore(settings: AppSettings): Promise<bo
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
+
+// =========================================================================
+// PHASE 1: MULTI-COMMITTEE ISOLATED FIRESTORE TENANT REGISTRATION & SYNC
+// =========================================================================
+
+export async function registerCommitteeInFirestore(
+  committee: CommitteeProfile,
+  fbUser: FirebaseUser
+): Promise<{ synced: boolean; committeeId: string }> {
+  if (!fbUser || !fbUser.emailVerified) {
+    throw new Error('A verified Firebase account is required to register committee records in Cloud Firestore.');
+  }
+
+  const cid = clip(committee.committeeId, 48).toUpperCase();
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) {
+    throw new Error('Invalid Unique Committee ID format.');
+  }
+
+  const committeeRef = doc(db, 'committees', cid);
+  const lockRef = doc(db, 'committees', cid, 'owner_lock', 'primary');
+  const settingsRef = doc(db, 'committees', cid, 'settings', 'default');
+  const auditId = sanitizeId(`aud_reg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  const auditRef = doc(db, 'committees', cid, 'audit_logs', auditId);
+
+  const safeLogo =
+    committee.logoUrl && committee.logoUrl.length <= 500 && !committee.logoUrl.startsWith('data:')
+      ? clip(committee.logoUrl, 500)
+      : '';
+
+  const committeePayload: Record<string, unknown> = {
+    committeeId: cid,
+    committeeName: clip(committee.committeeName, 200),
+    village: clip(committee.village, 160),
+    address: clip(committee.address, 300),
+    ownerUid: fbUser.uid,
+    ownerUniqueId: clip(committee.ownerUniqueId, 48),
+    ownerName: clip(committee.ownerName, 120),
+    ownerMobileMasked: maskPhone(committee.ownerMobile || ''),
+    status: 'active',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (safeLogo) committeePayload.logoUrl = safeLogo;
+
+  const lockPayload: Record<string, unknown> = {
+    committeeId: cid,
+    ownerUid: fbUser.uid,
+    ownerUniqueId: clip(committee.ownerUniqueId, 48),
+    createdAt: serverTimestamp(),
+  };
+  if (fbUser.email) lockPayload.ownerEmail = clip(fbUser.email.toLowerCase(), 254);
+
+  const settingsPayload: Record<string, unknown> = {
+    committeeId: cid,
+    committeeName: clip(committee.committeeName, 200),
+    village: clip(committee.village, 160),
+    address: clip(committee.address, 300),
+    defaultLanguage: 'en',
+    updatedAt: serverTimestamp(),
+  };
+  if (safeLogo) settingsPayload.logoUrl = safeLogo;
+
+  const auditPayload: Record<string, unknown> = {
+    id: auditId,
+    committeeId: cid,
+    ownerUid: fbUser.uid,
+    timestamp: new Date().toISOString(),
+    actorId: fbUser.uid,
+    actorName: clip(committee.ownerName || fbUser.displayName || 'Committee Owner', 120),
+    action: 'COMMITTEE_REGISTERED_IN_FIRESTORE',
+    entityType: 'committee',
+    entityId: cid,
+    reason: clip(`Single Owner (${committee.ownerUniqueId}) registered isolated committee ${committee.committeeName}`, 500),
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    // Check if committee doc already exists for this owner; if so, perform a compliant profile update instead
+    let existsForOwner = false;
+    try {
+      const existingSnap = await getDoc(committeeRef);
+      if (existingSnap.exists()) {
+        existsForOwner = true;
+      }
+    } catch {
+      // Document may not exist yet (get rule checks existing().ownerUid, so missing doc can return permission-denied)
+      existsForOwner = false;
+    }
+
+    if (existsForOwner) {
+      await updateCommitteeProfileInFirestore(committee, fbUser);
+      return { synced: true, committeeId: cid };
+    }
+
+    // Atomic batch: creates /committees/{id} + immutable /owner_lock/primary + /settings/default + /audit_logs/{id}
+    const batch = writeBatch(db);
+    batch.set(committeeRef, committeePayload);
+    batch.set(lockRef, lockPayload);
+    batch.set(settingsRef, settingsPayload);
+    batch.set(auditRef, auditPayload);
+    await batch.commit();
+
+    return { synced: true, committeeId: cid };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `committees/${cid}`);
+  }
+}
+
+export async function updateCommitteeProfileInFirestore(
+  committee: CommitteeProfile,
+  fbUser: FirebaseUser
+): Promise<boolean> {
+  if (!fbUser || !fbUser.emailVerified) {
+    return false;
+  }
+
+  const cid = clip(committee.committeeId, 48).toUpperCase();
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+
+  const committeeRef = doc(db, 'committees', cid);
+  const settingsRef = doc(db, 'committees', cid, 'settings', 'default');
+  const auditId = sanitizeId(`aud_upd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  const auditRef = doc(db, 'committees', cid, 'audit_logs', auditId);
+
+  const safeLogo =
+    committee.logoUrl && committee.logoUrl.length <= 500 && !committee.logoUrl.startsWith('data:')
+      ? clip(committee.logoUrl, 500)
+      : '';
+
+  const updatePayload: Record<string, unknown> = {
+    committeeName: clip(committee.committeeName, 200),
+    village: clip(committee.village, 160),
+    address: clip(committee.address, 300),
+    ownerName: clip(committee.ownerName, 120),
+    ownerMobileMasked: maskPhone(committee.ownerMobile || ''),
+    updatedAt: serverTimestamp(),
+  };
+  if (safeLogo) updatePayload.logoUrl = safeLogo;
+
+  const settingsPayload: Record<string, unknown> = {
+    committeeId: cid,
+    committeeName: clip(committee.committeeName, 200),
+    village: clip(committee.village, 160),
+    address: clip(committee.address, 300),
+    defaultLanguage: 'en',
+    updatedAt: serverTimestamp(),
+  };
+  if (safeLogo) settingsPayload.logoUrl = safeLogo;
+
+  const auditPayload: Record<string, unknown> = {
+    id: auditId,
+    committeeId: cid,
+    ownerUid: fbUser.uid,
+    timestamp: new Date().toISOString(),
+    actorId: fbUser.uid,
+    actorName: clip(committee.ownerName || fbUser.displayName || 'Committee Owner', 120),
+    action: 'COMMITTEE_PROFILE_UPDATED',
+    entityType: 'committee',
+    entityId: cid,
+    reason: clip(`Owner updated committee profile (${committee.committeeName}, ${committee.village})`, 500),
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(committeeRef, updatePayload);
+    batch.set(settingsRef, settingsPayload);
+    batch.set(auditRef, auditPayload);
+    await batch.commit();
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `committees/${cid}`);
+  }
+}
+
+export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): Promise<CommitteeProfile[]> {
+  if (!fbUser || !fbUser.emailVerified) return [];
+  const path = 'committees';
+  try {
+    // Pillar 8 Secure List Query: strictly filters by ownerUid == current verified user's UID
+    const q = query(collection(db, path), where('ownerUid', '==', fbUser.uid));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        committeeId: String(data.committeeId || d.id),
+        committeeName: String(data.committeeName || ''),
+        village: String(data.village || ''),
+        address: String(data.address || ''),
+        logoUrl: String(data.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png'),
+        ownerUniqueId: String(data.ownerUniqueId || ''),
+        ownerName: String(data.ownerName || ''),
+        ownerMobile: String(data.ownerMobileMasked || ''),
+        ownerEmail: fbUser.email || null,
+        ownerUid: String(data.ownerUid || fbUser.uid),
+        isLegacy: false,
+        status: 'active',
+        createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : '',
+        updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : '',
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+// =========================================================================
+// PHASES 3 & 4: TENANT-SCOPED MARRIAGE FUND & CALL LOG FIRESTORE MIRROR
+// =========================================================================
+
+export async function syncMarriageFundEntryToFirestore(entry: {
+  id: string;
+  committeeId: string;
+  receiptNumber: string;
+  entryType: 'collection' | 'payout';
+  date: string;
+  monthKey: string;
+  amount: number;
+  paymentMethod: 'Cash' | 'UPI' | 'Bank';
+  donorName?: string;
+  beneficiaryName?: string;
+  guardianName?: string;
+  marriageDate?: string;
+  notes?: string;
+  status: 'approved' | 'pending_approval' | 'rejected';
+  createdByName: string;
+}): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  const cid = clip(entry.committeeId, 48).toUpperCase();
+  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+    return false;
+  }
+
+  const id = sanitizeId(entry.id);
+  const ref = doc(db, 'committees', cid, 'marriage_fund', id);
+  try {
+    const payload: Record<string, unknown> = {
+      id,
+      committeeId: cid,
+      receiptNumber: clip(entry.receiptNumber || id, 48),
+      entryType: entry.entryType === 'payout' ? 'payout' : 'collection',
+      date: clip(entry.date, 10),
+      monthKey: clip(entry.monthKey, 7),
+      amount: Math.max(0.01, Math.min(100000000, Number(entry.amount || 1))),
+      paymentMethod: ['Cash', 'UPI', 'Bank'].includes(entry.paymentMethod) ? entry.paymentMethod : 'Cash',
+      status: ['approved', 'pending_approval', 'rejected'].includes(entry.status) ? entry.status : 'approved',
+      createdBy: fbUser.uid,
+      createdByName: clip(entry.createdByName || fbUser.displayName || 'Admin', 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (entry.donorName) payload.donorName = clip(entry.donorName, 160);
+    if (entry.beneficiaryName) payload.beneficiaryName = clip(entry.beneficiaryName, 160);
+    if (entry.guardianName) payload.guardianName = clip(entry.guardianName, 160);
+    if (entry.marriageDate) payload.marriageDate = clip(entry.marriageDate, 20);
+    if (entry.notes) payload.notes = clip(entry.notes, 500);
+    await setDoc(ref, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncCallLogToFirestore(log: {
+  id: string;
+  committeeId: string;
+  ownerUid?: string;
+  callType: 'in_app_audio' | 'in_app_video' | 'direct_phone' | 'whatsapp';
+  callerName: string;
+  calleeUserId?: string | null;
+  calleeName: string;
+  calleePhoneMasked?: string;
+  status: 'initiated' | 'ringing' | 'connected' | 'ended' | 'missed' | 'declined' | 'failed';
+  durationSec?: number;
+  startedAt: string;
+  endedAt?: string | null;
+}): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  const cid = clip(log.committeeId, 48).toUpperCase();
+  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+    return false;
+  }
+
+  const id = sanitizeId(log.id);
+  const ref = doc(db, 'committees', cid, 'call_logs', id);
+  try {
+    const payload: Record<string, unknown> = {
+      id,
+      committeeId: cid,
+      ownerUid: clip(log.ownerUid || fbUser.uid, 128),
+      callType: log.callType,
+      callerUserId: fbUser.uid,
+      callerName: clip(log.callerName || fbUser.displayName || 'Member', 120),
+      calleeName: clip(log.calleeName || 'Committee Member', 120),
+      status: log.status,
+      durationSeconds: Math.max(0, Math.min(86400, Math.round(Number(log.durationSec || 0)))),
+      startedAt: clip(log.startedAt || new Date().toISOString(), 40),
+      createdAt: serverTimestamp(),
+    };
+    if (log.calleeUserId) payload.calleeUserId = clip(log.calleeUserId, 128);
+    if (log.calleePhoneMasked) payload.calleePhoneMasked = clip(log.calleePhoneMasked, 32);
+    if (log.endedAt) payload.endedAt = clip(log.endedAt, 40);
+    await setDoc(ref, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Phase 4: Writes or updates ephemeral WebRTC call signaling metadata inside
+ * `/committees/{committeeId}/call_signaling/{callId}` during an active call.
+ * Automatically purged by `cleanupEphemeralCallSignalInFirestore` when the call ends.
+ */
+export async function syncEphemeralCallSignalToFirestore(signal: {
+  callId: string;
+  committeeId: string;
+  callType: 'in_app_audio' | 'in_app_video';
+  callerName: string;
+  callerPhotoUrl?: string;
+  calleeUid: string;
+  calleeName: string;
+  committeeName?: string;
+  status: 'ringing' | 'answered' | 'connected' | 'declined' | 'missed' | 'ended';
+  offerSdp?: string;
+  answerSdp?: string;
+  isUpdate?: boolean;
+}): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  const cid = clip(signal.committeeId, 48).toUpperCase();
+  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+    return false;
+  }
+  const calleeUid = clip(signal.calleeUid, 128);
+  if (!calleeUid || calleeUid === fbUser.uid) {
+    return false;
+  }
+
+  const id = sanitizeId(signal.callId);
+  const ref = doc(db, 'committees', cid, 'call_signaling', id);
+
+  try {
+    if (signal.isUpdate) {
+      const upd: Record<string, unknown> = {
+        status: signal.status,
+        updatedAt: serverTimestamp(),
+      };
+      if (signal.answerSdp) {
+        upd.answerSdp = clip(signal.answerSdp, 16000);
+      }
+      await updateDoc(ref, upd);
+      return true;
+    }
+
+    const payload: Record<string, unknown> = {
+      id,
+      committeeId: cid,
+      callType: signal.callType === 'in_app_video' ? 'in_app_video' : 'in_app_audio',
+      callerUid: fbUser.uid,
+      callerName: clip(signal.callerName || fbUser.displayName || 'Member', 120),
+      calleeUid,
+      calleeName: clip(signal.calleeName || 'Committee Member', 120),
+      status: 'ringing',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (signal.callerPhotoUrl && signal.callerPhotoUrl.length <= 500 && !signal.callerPhotoUrl.startsWith('data:')) {
+      payload.callerPhotoUrl = clip(signal.callerPhotoUrl, 500);
+    }
+    if (signal.committeeName) {
+      payload.committeeName = clip(signal.committeeName, 200);
+    }
+    if (signal.offerSdp) {
+      payload.offerSdp = clip(signal.offerSdp, 16000);
+    }
+    await setDoc(ref, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Phase 4: Permanently removes ephemeral WebRTC signaling state from Firestore
+ * after a call ends, declines, or misses, keeping `/call_logs` and financial data intact.
+ */
+export async function cleanupEphemeralCallSignalInFirestore(
+  committeeId: string,
+  callId: string
+): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  const cid = clip(committeeId, 48).toUpperCase();
+  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+    return false;
+  }
+  const id = sanitizeId(callId);
+  if (!id) return false;
+  try {
+    await deleteDoc(doc(db, 'committees', cid, 'call_signaling', id));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+
+

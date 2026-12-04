@@ -25,6 +25,23 @@ export function isPrimaryAdminOrOwner(role?: string | null): boolean {
   return role === 'owner' || role === 'admin_main';
 }
 
+export interface CommitteeProfile {
+  committeeId: string;
+  committeeName: string;
+  village: string;
+  address: string;
+  logoUrl: string;
+  ownerUniqueId: string;
+  ownerName: string;
+  ownerMobile: string;
+  ownerEmail: string | null;
+  ownerUid: string | null;
+  isLegacy: boolean;
+  status: 'active';
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AuthUser {
   id: string;
   username: string;
@@ -39,6 +56,10 @@ export interface AuthUser {
   permissions?: AdminPermissions;
   credentialsClaimed?: boolean;
   hasOwnerPin?: boolean;
+  profilePhotoUrl?: string;
+  joiningDate?: string;
+  village?: string;
+  committeeId?: string;
 }
 
 export interface OwnerManagedAccount {
@@ -55,9 +76,37 @@ export interface OwnerManagedAccount {
   permissions: AdminPermissions;
   credentialsClaimed: boolean;
   hasOwnerPin: boolean;
+  profilePhotoUrl?: string;
+  joiningDate?: string;
+  village?: string;
   createdAt: string;
   activeSessions: number;
   lastLoginAt: string | null;
+}
+
+export interface OwnerCommitteeFinancialItem {
+  committeeId: string;
+  committeeName: string;
+  village: string;
+  isCurrent: boolean;
+  openingBalance: number;
+  totalIncome: number;
+  totalExpense: number;
+  netBalance: number;
+  transactionCount: number;
+  fundCount: number;
+}
+
+export interface OwnerFinancialOverview {
+  scope: 'all_committees' | 'owner_committees';
+  committeesCount: number;
+  totalOpeningBalance: number;
+  totalIncome: number;
+  totalExpense: number;
+  netBalance: number;
+  totalTransactionCount: number;
+  expenseToIncomeRatio: number;
+  committees: OwnerCommitteeFinancialItem[];
 }
 
 export interface OwnerOverviewData {
@@ -76,6 +125,7 @@ export interface OwnerOverviewData {
     inactiveCount: number;
     suspendedCount: number;
   };
+  financialOverview?: OwnerFinancialOverview;
   accounts: OwnerManagedAccount[];
   loginActivity: LoginActivityRecord[];
   ownerAuditLogs: AuditLogRecord[];
@@ -131,6 +181,10 @@ export interface MemberSummary {
   pendingSince: string | null;
   monthHistory: MemberMonthRecord[];
   isDemo: boolean;
+  userId?: string | null;
+  userRole?: UserRole;
+  profilePhotoUrl?: string;
+  isPrivateRedacted?: boolean;
 }
 
 export interface TransactionRecord {
@@ -349,6 +403,7 @@ export interface AppSettings {
   reminderFrequency: 'monthly' | 'biweekly' | 'weekly';
   defaultMonthlyContribution: number;
   hideMemberPhonesForMembers: boolean;
+  allowMemberPhotoChange?: boolean;
   isDemoDataActive: boolean;
   lastBackupAt: string | null;
 }
@@ -461,3 +516,191 @@ export interface FinancialReportData {
   transactions: TransactionRecord[];
   isDemo: boolean;
 }
+
+// =========================================================================
+// PHASES 2–4: MEMBER SIGNUP APPROVAL, MARRIAGE FUND & COMMITTEE CALLING
+// =========================================================================
+
+export interface MemberSignupRequest {
+  id: string;
+  committeeId: string;
+  fullName: string;
+  fatherName: string;
+  mobile: string;
+  village: string;
+  address: string;
+  status: 'pending' | 'approved' | 'rejected';
+  assignedMemberCode: string | null;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  rejectionReason: string;
+  createdAt: string;
+}
+
+export interface MarriageFundEntry {
+  id: string;
+  receiptNo: string;
+  entryType: 'collection' | 'payout';
+  date: string; // YYYY-MM-DD
+  monthKey: string; // YYYY-MM
+  amount: number;
+  paymentMethod: 'Cash' | 'UPI' | 'Bank';
+  memberId: string | null;
+  partyName: string;
+  guardianName: string;
+  partyMobile: string;
+  marriageDate: string;
+  referenceNo: string;
+  notes: string;
+  status: 'approved' | 'pending_approval' | 'rejected';
+  createdBy: string;
+  createdByName: string;
+  approvedBy: string | null;
+  approvedByName: string | null;
+  approvedAt: string | null;
+  rejectionReason: string;
+  createdAt: string;
+}
+
+export interface MarriageFundSummary {
+  totalCollected: number;
+  totalDisbursed: number;
+  availableBalance: number;
+  pendingPayoutAmount: number;
+  collectionCount: number;
+  payoutCount: number;
+  pendingApprovalsCount: number;
+}
+
+export interface CallingDirectoryContact {
+  id: string;
+  username: string;
+  memberCode?: string;
+  fullName: string;
+  role: UserRole;
+  village: string;
+  profilePhotoUrl?: string;
+  committeeId?: string;
+  committeeName?: string;
+  isSelf: boolean;
+  isOnline: boolean;
+  phoneDisplay: string;
+  phoneCallable: string;
+  phoneMasked: boolean;
+}
+
+export interface CallLogRecord {
+  id: string;
+  committeeId?: string;
+  callType: 'in_app_audio' | 'in_app_video' | 'phone' | 'whatsapp';
+  direction?: 'outgoing' | 'incoming' | 'committee';
+  callerUserId: string;
+  callerName: string;
+  callerUsername?: string;
+  callerPhotoUrl?: string;
+  calleeUserId: string | null;
+  calleeName: string;
+  calleeUsername?: string;
+  calleePhotoUrl?: string;
+  status: 'initiated' | 'ringing' | 'connected' | 'ended' | 'missed' | 'declined' | 'failed';
+  startedAt: string;
+  endedAt: string | null;
+  durationSeconds: number;
+}
+
+// =========================================================================
+// PHASE 2: INDIVIDUAL PROFILE & USER ACTIVITY HISTORY TYPES
+// =========================================================================
+
+export interface UserProfileTransaction {
+  id: string;
+  date: string;
+  createdAt: string;
+  txnNumber: string;
+  type: 'deposit' | 'payment' | 'reversal';
+  category: string;
+  fundId: string;
+  fundName: string;
+  paymentMethod: string;
+  amount: number;
+  description: string;
+  status: string;
+  source: 'ledger' | 'marriage_fund';
+  runningBalance: number;
+}
+
+export interface UserProfileLinkedFund {
+  fundId: string;
+  fundName: string;
+  totalDeposit: number;
+  totalPayment: number;
+  count: number;
+}
+
+export interface UserProfileData {
+  userId: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+  roleLabel: string;
+  phone: string;
+  profilePhotoUrl: string;
+  village: string;
+  joiningDate: string;
+  accountStatus: AccountStatus;
+  isActive: boolean;
+  memberId: string | null;
+  memberCode: string;
+  monthlyAmount: number;
+  createdAt: string;
+  committee: {
+    committeeId: string;
+    committeeName: string;
+    village: string;
+    address: string;
+    logoUrl: string;
+  };
+  allowMemberPhotoChange: boolean;
+  canEditPhoto: boolean;
+  financialSummary: {
+    totalDeposit: number;
+    totalPayment: number;
+    currentBalance: number;
+    totalExpected: number;
+    outstandingDues: number;
+    pendingMonthsCount: number;
+    pendingMonths: string[];
+    linkedFunds: UserProfileLinkedFund[];
+  };
+  monthHistory: MemberMonthRecord[];
+  transactions: UserProfileTransaction[];
+}
+
+export interface UserActivityData {
+  user: {
+    id: string;
+    username: string;
+    fullName: string;
+    role: UserRole;
+    phone: string;
+    accountStatus: AccountStatus;
+    createdAt: string;
+  };
+  loginActivity: LoginActivityRecord[];
+  auditLogs: AuditLogRecord[];
+  recentTransactions: {
+    id: string;
+    txnNumber: string;
+    date: string;
+    type: string;
+    category: string;
+    fundId: string;
+    amount: number;
+    partyName: string;
+    status: string;
+    createdAt: string;
+  }[];
+}
+
+
+
