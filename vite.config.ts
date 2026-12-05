@@ -20,13 +20,14 @@ export default defineConfig(() => {
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
           'pwa-splash-1080x1920.png',
+          'assets/amanat-logo.png',
         ],
         manifest: {
           id: '/',
-          name: 'S.G.N Committee Hisaab',
-          short_name: 'SGN Hisaab',
+          name: 'AMANAT (امانت)',
+          short_name: 'AMANAT',
           description:
-            'Official Financial Management & Transparency Portal for S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom.',
+            'AMANAT (امانت) — Official Multi-Committee Financial Management & Transparency Platform.',
           theme_color: '#0B4F32',
           background_color: '#0B4F32',
           display: 'standalone',

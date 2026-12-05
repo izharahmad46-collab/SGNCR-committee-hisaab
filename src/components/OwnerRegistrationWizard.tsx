@@ -22,8 +22,12 @@ import {
   Lock,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
-import { signInWithGoogle } from '../firebase';
-import { ensureFirebaseUserProfile, registerCommitteeInFirestore } from '../lib/firestoreSync';
+import { signInWithGoogle, tryRegisterOwnerFirebaseEmailPassword } from '../firebase';
+import {
+  ensureFirebaseUserProfile,
+  isFirebaseTenantAuthenticated,
+  registerCommitteeInFirestore,
+} from '../lib/firestoreSync';
 import type { AuthUser, CommitteeProfile } from '../types';
 import { COMMITTEE_LOGO_URL } from '../i18n/translations';
 
@@ -198,12 +202,27 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
 
     setSubmitting(true);
     try {
+      let activeFbUser: FirebaseUser | null = linkedFbUser;
       let freshToken = linkedIdToken;
-      if (linkedFbUser) {
+      if (activeFbUser) {
         try {
-          freshToken = await linkedFbUser.getIdToken(true);
+          freshToken = await activeFbUser.getIdToken(true);
         } catch {
           // fallback to existing token
+        }
+      } else {
+        // Attempt non-blocking Firebase Email/Password provisioning for persistent cross-reload login & Firestore isolation
+        const emailPassResult = await tryRegisterOwnerFirebaseEmailPassword({
+          ownerUniqueId: ownerUniqueId.trim().toUpperCase(),
+          password,
+          fullName: ownerName.trim(),
+          email: ownerEmail.trim() || undefined,
+        });
+        if (emailPassResult) {
+          activeFbUser = emailPassResult.user;
+          freshToken = emailPassResult.idToken;
+          setLinkedFbUser(emailPassResult.user);
+          setLinkedIdToken(emailPassResult.idToken);
         }
       }
 
@@ -237,10 +256,10 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
       setRegisteredUser(res.user);
       setRegisteredCommittee(res.committee);
 
-      // If Owner already linked Firebase Google Auth in Step 1, immediately sync isolated committee + immutable owner_lock to Firestore
-      if (linkedFbUser && linkedFbUser.emailVerified) {
+      // Immediately sync isolated committee + immutable owner_lock to Firestore when Firebase Auth is active
+      if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
         try {
-          await registerCommitteeInFirestore(res.committee, linkedFbUser);
+          await registerCommitteeInFirestore(res.committee, activeFbUser);
           setFirestoreSynced(true);
         } catch {
           setFirestoreSynced(false);

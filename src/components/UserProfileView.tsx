@@ -26,7 +26,13 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { callingClient } from '../lib/callingClient';
-import { formatINR, formatMonthKey } from '../i18n/translations';
+import {
+  APP_MAIN_NAME,
+  APP_MAIN_NAME_UR,
+  COMMITTEE_LOGO_URL,
+  formatINR,
+  formatMonthKey,
+} from '../i18n/translations';
 import {
   isOwnerRole,
   type AuthUser,
@@ -338,6 +344,31 @@ export const UserProfileView: React.FC<Props> = ({
 
       {/* Identity Header Card */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6">
+        <div className="flex items-center justify-between gap-3 pb-4 mb-4 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <img
+              src={profile.committee.logoUrl || COMMITTEE_LOGO_URL}
+              alt={`${APP_MAIN_NAME} (${APP_MAIN_NAME_UR})`}
+              referrerPolicy="no-referrer"
+              className="w-8 h-8 rounded-lg object-contain shrink-0"
+            />
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-xs font-extrabold tracking-wider uppercase text-[#0B4F32] dark:text-emerald-400">
+                {APP_MAIN_NAME}
+              </span>
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-200" dir="rtl">
+                {APP_MAIN_NAME_UR}
+              </span>
+              <span className="text-xs text-slate-400">·</span>
+              <span className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                Verified Member Profile
+              </span>
+            </div>
+          </div>
+          <span className="text-[11px] font-mono font-semibold text-amber-700 dark:text-amber-300 shrink-0">
+            {profile.committee.committeeId}
+          </span>
+        </div>
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="flex items-start gap-4">
             {/* Avatar */}

@@ -132,7 +132,7 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
         committeeId: committee.committeeId,
         committeeName: committee.committeeName,
         village: committee.village,
-        logoUrl: committee.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png',
+        logoUrl: committee.logoUrl || '/assets/amanat-logo.png',
       },
     });
   });

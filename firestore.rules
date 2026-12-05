@@ -28,8 +28,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    // Allows verified Google/OAuth users OR authenticated Firebase Email/Password users
+    // strictly inside ownerUid-locked tenant paths (/committees/{committeeId}/...).
+    function isTenantAuthenticated() {
+      return isSignedIn()
+        && (
+          request.auth.token.email_verified == true
+          || request.auth.token.firebase.sign_in_provider == 'password'
+        );
+    }
+
     function isOwner(uid) {
-      return isVerified() && request.auth.uid == uid;
+      return isTenantAuthenticated() && request.auth.uid == uid;
     }
 
     function isValidId(id) {
@@ -66,21 +76,21 @@ service cloud.firestore {
     }
 
     function isCommitteeOwner(committeeId) {
-      return isVerified()
+      return isTenantAuthenticated()
         && isValidCommitteeId(committeeId)
         && exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
         && get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
     }
 
     function isCommitteeOwnerAfter(committeeId) {
-      return isVerified()
+      return isTenantAuthenticated()
         && isValidCommitteeId(committeeId)
         && existsAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
         && getAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
     }
 
     function isCommitteeAdmin(committeeId) {
-      return isVerified()
+      return isTenantAuthenticated()
         && isValidCommitteeId(committeeId)
         && exists(/databases/$(database)/documents/committees/$(committeeId)/admins/$(request.auth.uid))
         && get(/databases/$(database)/documents/committees/$(committeeId)/admins/$(request.auth.uid)).data.status == 'active';
@@ -263,7 +273,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'committeeId', 'ownerUid', 'memberCode', 'fullName',
-          'village', 'phoneMasked', 'monthlyAmount', 'status', 'createdAt', 'updatedAt'
+          'village', 'phoneMasked', 'joiningDate', 'monthlyAmount', 'status', 'createdAt', 'updatedAt'
         ])
         && data.id == memberId
         && data.committeeId == committeeId
@@ -273,9 +283,219 @@ service cloud.firestore {
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && isOptionalString(data, 'village', 160)
         && isOptionalString(data, 'phoneMasked', 32)
+        && isOptionalString(data, 'joiningDate', 16)
         && data.monthlyAmount is number && data.monthlyAmount >= 0 && data.monthlyAmount <= 1000000
         && data.status in ['active', 'inactive']
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantFund(data, committeeId, fundId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'code', 'nameEn', 'scope', 'isRestricted',
+          'openingBalance', 'totalIncome', 'totalExpense',
+          'transfersIn', 'transfersOut', 'currentBalance', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'code', 'nameEn', 'nameHi', 'nameUr',
+          'scope', 'isRestricted', 'restrictedRule', 'description', 'isActive',
+          'openingBalance', 'totalIncome', 'totalExpense',
+          'transfersIn', 'transfersOut', 'currentBalance', 'updatedAt'
+        ])
+        && data.id == fundId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.code, 32)
+        && isNonEmptyString(data.nameEn, 120)
+        && isOptionalString(data, 'nameHi', 120)
+        && isOptionalString(data, 'nameUr', 120)
+        && data.scope in ['masjid', 'madrasa', 'restricted', 'general']
+        && data.isRestricted is bool
+        && isOptionalString(data, 'restrictedRule', 300)
+        && isOptionalString(data, 'description', 400)
+        && (!('isActive' in data) || data.isActive is bool)
+        && data.openingBalance is number
+        && data.totalIncome is number && data.totalIncome >= 0
+        && data.totalExpense is number && data.totalExpense >= 0
+        && data.transfersIn is number && data.transfersIn >= 0
+        && data.transfersOut is number && data.transfersOut >= 0
+        && data.currentBalance is number
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantTransaction(data, committeeId, txnId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'txnNumber', 'date', 'monthKey', 'type',
+          'category', 'fundId', 'paymentMethod', 'amount', 'partyName', 'status',
+          'createdBy', 'createdByName', 'isDemo', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'txnNumber', 'date', 'monthKey', 'type',
+          'category', 'fundId', 'targetFundId', 'bankAccountId', 'memberId',
+          'paymentMethod', 'amount', 'partyName', 'description', 'status',
+          'createdBy', 'createdByName', 'approvedBy', 'approvedByName',
+          'isDemo', 'createdAt', 'updatedAt'
+        ])
+        && data.id == txnId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.txnNumber, 48)
+        && data.date is string && data.date.size() == 10
+        && isValidMonthKey(data.monthKey)
+        && data.type in ['income', 'expense', 'transfer', 'reversal']
+        && isNonEmptyString(data.category, 80)
+        && isNonEmptyString(data.fundId, 80)
+        && isOptionalString(data, 'targetFundId', 80)
+        && isOptionalString(data, 'bankAccountId', 80)
+        && isOptionalString(data, 'memberId', 80)
+        && data.paymentMethod in ['Cash', 'UPI', 'Bank']
+        && data.amount is number && data.amount > 0 && data.amount <= 100000000
+        && isNonEmptyString(data.partyName, 160)
+        && isOptionalString(data, 'description', 500)
+        && data.status in ['approved', 'pending_approval', 'rejected', 'reversed']
+        && isNonEmptyString(data.createdBy, 128)
+        && isNonEmptyString(data.createdByName, 120)
+        && isOptionalString(data, 'approvedBy', 128)
+        && isOptionalString(data, 'approvedByName', 120)
+        && data.isDemo is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantContribution(data, committeeId, contribId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'memberId', 'memberCode', 'memberName',
+          'monthKey', 'expectedAmount', 'paidAmount', 'remainingAmount', 'status', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'memberId', 'memberCode', 'memberName',
+          'monthKey', 'expectedAmount', 'paidAmount', 'remainingAmount', 'status',
+          'paidDate', 'txnNumber', 'updatedAt'
+        ])
+        && data.id == contribId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.memberId, 80)
+        && isNonEmptyString(data.memberCode, 32)
+        && isNonEmptyString(data.memberName, 120)
+        && isValidMonthKey(data.monthKey)
+        && data.expectedAmount is number && data.expectedAmount >= 1 && data.expectedAmount <= 1000000
+        && data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 1000000
+        && data.remainingAmount is number && data.remainingAmount >= 0 && data.remainingAmount <= 1000000
+        && data.status in ['paid', 'partial', 'unpaid', 'overdue']
+        && isOptionalString(data, 'paidDate', 32)
+        && isOptionalString(data, 'txnNumber', 48)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantBankAccount(data, committeeId, bankId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'bankName', 'accountName', 'accountNumber',
+          'ifsc', 'openingBalance', 'currentBalance', 'isActive', 'isDemo', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'bankName', 'accountName', 'accountNumber',
+          'ifsc', 'branch', 'upiId', 'qrCodeUrl', 'fundScope', 'openingBalance',
+          'currentBalance', 'instructions', 'isActive', 'isDemo', 'updatedAt'
+        ])
+        && data.id == bankId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.bankName, 120)
+        && isNonEmptyString(data.accountName, 160)
+        && data.accountNumber is string && data.accountNumber.size() >= 4 && data.accountNumber.size() <= 40
+        && data.ifsc is string && data.ifsc.size() >= 4 && data.ifsc.size() <= 20
+        && isOptionalString(data, 'branch', 120)
+        && isOptionalString(data, 'upiId', 120)
+        && isOptionalString(data, 'qrCodeUrl', 500)
+        && isOptionalString(data, 'fundScope', 120)
+        && data.openingBalance is number
+        && data.currentBalance is number
+        && isOptionalString(data, 'instructions', 500)
+        && data.isActive is bool
+        && data.isDemo is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantStaff(data, committeeId, salaryId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'name', 'designation', 'institution',
+          'fundId', 'monthlySalary', 'joiningDate', 'status', 'totalPayable',
+          'totalPaid', 'totalPending', 'isDemo', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'name', 'designation', 'institution',
+          'fundId', 'monthlySalary', 'joiningDate', 'status', 'totalPayable',
+          'totalPaid', 'totalPending', 'isDemo', 'updatedAt'
+        ])
+        && data.id == salaryId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.name, 120)
+        && isNonEmptyString(data.designation, 100)
+        && data.institution in ['masjid', 'madrasa']
+        && isNonEmptyString(data.fundId, 80)
+        && data.monthlySalary is number && data.monthlySalary >= 1 && data.monthlySalary <= 1000000
+        && data.joiningDate is string && data.joiningDate.size() == 10
+        && data.status in ['active', 'inactive']
+        && data.totalPayable is number && data.totalPayable >= 0
+        && data.totalPaid is number && data.totalPaid >= 0
+        && data.totalPending is number && data.totalPending >= 0
+        && data.isDemo is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantPosition(data, committeeId, positionId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'roleTitle', 'fullName', 'tenureStart',
+          'isCurrent', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'roleTitle', 'fullName', 'phoneMasked',
+          'tenureStart', 'tenureEnd', 'isCurrent', 'updatedAt'
+        ])
+        && data.id == positionId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.roleTitle, 100)
+        && isNonEmptyString(data.fullName, 120)
+        && isOptionalString(data, 'phoneMasked', 32)
+        && data.tenureStart is string && data.tenureStart.size() == 10
+        && isOptionalString(data, 'tenureEnd', 16)
+        && data.isCurrent is bool
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantMonthlyClosing(data, committeeId, monthKey) {
+      return data.keys().hasAll([
+          'monthKey', 'committeeId', 'ownerUid', 'isLocked', 'totalIncome',
+          'totalExpense', 'outstandingContributions', 'pendingSalaries',
+          'closingBalance', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'monthKey', 'committeeId', 'ownerUid', 'isLocked', 'totalIncome',
+          'totalExpense', 'outstandingContributions', 'pendingSalaries',
+          'closingBalance', 'closedByName', 'reopenReason', 'updatedAt'
+        ])
+        && data.monthKey == monthKey
+        && isValidMonthKey(data.monthKey)
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.isLocked is bool
+        && data.totalIncome is number && data.totalIncome >= 0
+        && data.totalExpense is number && data.totalExpense >= 0
+        && data.outstandingContributions is number && data.outstandingContributions >= 0
+        && data.pendingSalaries is number && data.pendingSalaries >= 0
+        && data.closingBalance is number
+        && isOptionalString(data, 'closedByName', 120)
+        && isOptionalString(data, 'reopenReason', 400)
         && data.updatedAt is timestamp;
     }
 
@@ -1034,15 +1254,15 @@ service cloud.firestore {
     // 17. Isolated Committee Tenant Registry (Strict Owner-Only Isolation)
     match /committees/{committeeId} {
       allow get: if isValidCommitteeId(committeeId)
-        && isVerified()
+        && isTenantAuthenticated()
         && existing().ownerUid == request.auth.uid;
 
       // Pillar 8 Secure List Query: Forces query where('ownerUid', '==', request.auth.uid)
-      allow list: if isVerified() && resource.data.ownerUid == request.auth.uid;
+      allow list: if isTenantAuthenticated() && resource.data.ownerUid == request.auth.uid;
 
       // Atomic creation requires matching immutable owner_lock/primary in the same batch
       allow create: if isValidCommitteeId(committeeId)
-        && isVerified()
+        && isTenantAuthenticated()
         && isValidCommitteeRecord(incoming(), committeeId)
         && incoming().ownerUid == request.auth.uid
         && incoming().createdAt == request.time
@@ -1073,7 +1293,7 @@ service cloud.firestore {
         allow list: if false;
         allow create: if lockId == 'primary'
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && isValidCommitteeOwnerLock(incoming(), committeeId)
           && incoming().ownerUid == request.auth.uid
           && incoming().createdAt == request.time
@@ -1177,13 +1397,14 @@ service cloud.firestore {
       // 17f. Phase 2: Tenant-Isolated Approved Committee Members (Admins create ONLY; Owner updates/removes)
       match /members/{memberId} {
         allow get: if isValidId(memberId) && isCommitteeManager(committeeId);
-        allow list: if isVerified()
+        allow list: if isTenantAuthenticated()
           && resource.data.ownerUid == request.auth.uid
           && resource.data.committeeId == committeeId;
         allow create: if isValidId(memberId)
           && isValidCommitteeId(committeeId)
           && isCommitteeManager(committeeId)
           && isValidCommitteeMemberTenant(incoming(), committeeId, memberId)
+          && incoming().ownerUid == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(memberId)
@@ -1195,7 +1416,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'fullName', 'village', 'phoneMasked', 'monthlyAmount', 'status', 'updatedAt'
+            'fullName', 'village', 'phoneMasked', 'joiningDate', 'monthlyAmount', 'status', 'updatedAt'
           ]);
         allow delete: if isValidId(memberId)
           && isValidCommitteeId(committeeId)
@@ -1369,6 +1590,195 @@ service cloud.firestore {
           && isCommitteeOwner(committeeId)
           && existing().role != 'owner'
           && userId != request.auth.uid;
+      }
+
+      // 17j. Owner-Isolated Virtual Funds (Strict Owner Isolation by ownerUid + committeeId)
+      match /funds/{fundId} {
+        allow get: if isValidId(fundId) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(fundId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantFund(incoming(), committeeId, fundId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(fundId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantFund(incoming(), committeeId, fundId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'code', 'nameEn', 'nameHi', 'nameUr', 'scope', 'isRestricted', 'restrictedRule',
+            'description', 'isActive', 'openingBalance', 'totalIncome', 'totalExpense',
+            'transfersIn', 'transfersOut', 'currentBalance', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17k. Owner-Isolated Financial Transactions (Strict Owner Isolation by ownerUid + committeeId)
+      match /transactions/{transactionId} {
+        allow get: if isValidId(transactionId) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(transactionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantTransaction(incoming(), committeeId, transactionId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(transactionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantTransaction(incoming(), committeeId, transactionId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().txnNumber == existing().txnNumber
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'approvedBy', 'approvedByName', 'description', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17l. Owner-Isolated Monthly Member Contributions
+      match /contributions/{contributionId} {
+        allow get: if isValidId(contributionId) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(contributionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantContribution(incoming(), committeeId, contributionId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(contributionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantContribution(incoming(), committeeId, contributionId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().memberId == existing().memberId
+          && incoming().monthKey == existing().monthKey
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'memberCode', 'memberName', 'expectedAmount', 'paidAmount',
+            'remainingAmount', 'status', 'paidDate', 'txnNumber', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17m. Owner-Isolated Bank & UPI Accounts
+      match /bank_accounts/{bankId} {
+        allow get: if isValidId(bankId) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(bankId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantBankAccount(incoming(), committeeId, bankId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(bankId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantBankAccount(incoming(), committeeId, bankId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'bankName', 'accountName', 'accountNumber', 'ifsc', 'branch', 'upiId',
+            'qrCodeUrl', 'fundScope', 'openingBalance', 'currentBalance',
+            'instructions', 'isActive', 'isDemo', 'updatedAt'
+          ]);
+        allow delete: if isValidId(bankId) && isCommitteeOwner(committeeId);
+      }
+
+      // 17n. Owner-Isolated Staff Salary Ledgers
+      match /salaries/{salaryId} {
+        allow get: if isValidId(salaryId) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(salaryId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantStaff(incoming(), committeeId, salaryId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(salaryId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantStaff(incoming(), committeeId, salaryId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'designation', 'institution', 'fundId', 'monthlySalary',
+            'joiningDate', 'status', 'totalPayable', 'totalPaid',
+            'totalPending', 'isDemo', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17o. Owner-Isolated Committee Office Bearers
+      match /committee_members/{positionId} {
+        allow get: if isValidId(positionId) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(positionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantPosition(incoming(), committeeId, positionId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(positionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantPosition(incoming(), committeeId, positionId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'roleTitle', 'fullName', 'phoneMasked', 'tenureStart',
+            'tenureEnd', 'isCurrent', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      // 17p. Owner-Isolated Monthly Closings
+      match /monthly_closings/{monthKey} {
+        allow get: if isValidMonthKey(monthKey) && isCommitteeOwner(committeeId);
+        allow list: if isTenantAuthenticated()
+          && resource.data.ownerUid == request.auth.uid
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidMonthKey(monthKey)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantMonthlyClosing(incoming(), committeeId, monthKey)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isValidMonthKey(monthKey)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidCommitteeTenantMonthlyClosing(incoming(), committeeId, monthKey)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'isLocked', 'totalIncome', 'totalExpense', 'outstandingContributions',
+            'pendingSalaries', 'closingBalance', 'closedByName', 'reopenReason', 'updatedAt'
+          ]);
+        allow delete: if false;
       }
     }
   }

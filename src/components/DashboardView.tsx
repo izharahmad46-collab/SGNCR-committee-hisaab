@@ -33,8 +33,11 @@ import {
   type TransactionRecord,
 } from '../types';
 import {
+  APP_MAIN_NAME,
+  APP_MAIN_NAME_UR,
   COMMITTEE_TITLE,
   COMMITTEE_ADDRESS,
+  COMMITTEE_LOGO_URL,
   formatINR,
   formatMonthKey,
   t,
@@ -66,6 +69,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onNavigate,
 }) => {
   const isAdmin = isAdminRole(user.role);
+  const displayAppName = settings?.appMainName || APP_MAIN_NAME;
+  const displayLogoUrl = committee?.logoUrl || settings?.appLogoUrl || COMMITTEE_LOGO_URL;
   const displayCommitteeName = committee?.committeeName || settings?.committeeName || COMMITTEE_TITLE;
   const displayCommitteeAddress = committee?.address || settings?.committeeAddress || COMMITTEE_ADDRESS;
 
@@ -166,33 +171,52 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     <div className="space-y-6">
       {/* Institutional Hero Header Card */}
       <section className="rounded-2xl bg-[#0B4F32] text-white p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5">
-        <div className="min-w-0">
-          <p className="text-xs text-emerald-200/90 font-medium">
-            {user.role === 'owner'
-              ? t(lang, 'ownerBadge')
-              : user.role === 'admin_main'
-              ? t(lang, 'adminMainBadge')
-              : user.role === 'admin_secondary'
-              ? t(lang, 'adminSecBadge')
-              : user.role === 'committee_admin'
-              ? t(lang, 'committeeAdminBadge')
-              : t(lang, 'readOnlyBadge')}
-            <span aria-hidden="true"> · </span>
-            <span>{user.fullName}</span>
-            {committee?.committeeId && (
-              <>
-                <span aria-hidden="true"> · </span>
-                <span className="font-data text-amber-200 font-semibold">{committee.committeeId}</span>
-              </>
-            )}
-          </p>
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight mt-1 text-white">
-            {displayCommitteeName}
-          </h1>
-          <p className="text-xs sm:text-sm text-emerald-100/85 mt-1">
-            {committee?.village ? `${committee.village} — ` : ''}
-            {displayCommitteeAddress}
-          </p>
+        <div className="flex items-start gap-4 min-w-0">
+          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl shrink-0 flex items-center justify-center drop-shadow-md">
+            <img
+              src={displayLogoUrl}
+              alt={`${displayAppName} (${APP_MAIN_NAME_UR})`}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-contain rounded-2xl"
+            />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-200/90 font-medium">
+              <span className="font-extrabold tracking-wider text-amber-200 uppercase">
+                {displayAppName}
+              </span>
+              <span className="font-bold text-white/95" dir="rtl">
+                {APP_MAIN_NAME_UR}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {user.role === 'owner'
+                  ? t(lang, 'ownerBadge')
+                  : user.role === 'admin_main'
+                  ? t(lang, 'adminMainBadge')
+                  : user.role === 'admin_secondary'
+                  ? t(lang, 'adminSecBadge')
+                  : user.role === 'committee_admin'
+                  ? t(lang, 'committeeAdminBadge')
+                  : t(lang, 'readOnlyBadge')}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{user.fullName}</span>
+              {committee?.committeeId && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-data text-amber-200 font-semibold">{committee.committeeId}</span>
+                </>
+              )}
+            </div>
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight mt-1 text-white">
+              {displayCommitteeName}
+            </h1>
+            <p className="text-xs sm:text-sm text-emerald-100/85 mt-1">
+              {committee?.village ? `${committee.village} — ` : ''}
+              {displayCommitteeAddress}
+            </p>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">

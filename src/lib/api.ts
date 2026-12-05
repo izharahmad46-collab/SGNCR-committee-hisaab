@@ -17,10 +17,28 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
+export interface ApiMutationEvent {
+  method: string;
+  path: string;
+  body: unknown;
+  response: any;
+}
+
+type ApiMutationListener = (event: ApiMutationEvent) => void;
+const mutationListeners = new Set<ApiMutationListener>();
+
+export function subscribeToApiMutations(listener: ApiMutationListener): () => void {
+  mutationListeners.add(listener);
+  return () => {
+    mutationListeners.delete(listener);
+  };
+}
+
 export async function apiRequest<T = any>(
   path: string,
   options: { method?: string; body?: unknown; skipAuth?: boolean } = {}
 ): Promise<T> {
+  const method = String(options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -30,7 +48,7 @@ export async function apiRequest<T = any>(
   }
 
   const res = await fetch(path, {
-    method: options.method || 'GET',
+    method,
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
@@ -43,6 +61,18 @@ export async function apiRequest<T = any>(
     const err = new Error(message) as Error & { status?: number };
     err.status = res.status;
     throw err;
+  }
+
+  // Notify Cloud-First Firestore listeners immediately on every successful data mutation
+  if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+    const evt: ApiMutationEvent = { method, path, body: options.body, response: data };
+    mutationListeners.forEach((fn) => {
+      try {
+        fn(evt);
+      } catch {
+        // Listener errors must never break the primary UI flow
+      }
+    });
   }
 
   return data as T;

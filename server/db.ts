@@ -71,7 +71,7 @@ export const db: Database.Database = new Proxy(defaultDb, {
 
 export const COMMITTEE_NAME = 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom';
 export const COMMITTEE_ADDRESS = 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand – 825109, India.';
-export const DEFAULT_APP_MAIN_NAME = 'SGN Committee Hisaab';
+export const DEFAULT_APP_MAIN_NAME = 'AMANAT';
 export const PRIMARY_OWNER_EMAIL = String(process.env.OWNER_FIREBASE_EMAIL || 'izharahmad46@gmail.com')
   .trim()
   .toLowerCase();
@@ -1566,7 +1566,7 @@ export function getAppSettings() {
     appMainNameLocked: s.appMainNameLocked !== 'false',
     committeeName: s.committeeName || COMMITTEE_NAME,
     committeeAddress: s.committeeAddress || COMMITTEE_ADDRESS,
-    appLogoUrl: s.appLogoUrl || '/assets/aistudio/1795136479317_b68e267a.png',
+    appLogoUrl: s.appLogoUrl || '/assets/amanat-logo.png',
     defaultLanguage: (s.defaultLanguage === 'hi' || s.defaultLanguage === 'ur' ? s.defaultLanguage : 'en') as 'en' | 'hi' | 'ur',
     memberLoginEnabled: s.memberLoginEnabled !== 'false',
     autoBackupEnabled: s.autoBackupEnabled !== 'false',
@@ -1920,7 +1920,7 @@ export function initializeFreshCommitteeDb(params: {
       ['committeeName', params.committeeName],
       ['committeeVillage', params.village],
       ['committeeAddress', params.address],
-      ['appLogoUrl', params.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png'],
+      ['appLogoUrl', params.logoUrl || '/assets/amanat-logo.png'],
       ['defaultLanguage', 'en'],
       ['memberLoginEnabled', 'true'],
       ['autoBackupEnabled', 'true'],

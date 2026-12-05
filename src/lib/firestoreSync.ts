@@ -29,6 +29,7 @@ import type {
   BankAccountRecord,
   CommitteeMemberRecord,
   CommitteeProfile,
+  DashboardSummary,
   FundSummary,
   MemberSummary,
   MonthlyClosingRecord,
@@ -37,6 +38,57 @@ import type {
   StaffSummary,
   TransactionRecord,
 } from '../types';
+
+export interface FirestoreKnownCounts {
+  funds: number;
+  members: number;
+  transactions: number;
+}
+
+/**
+ * Rule 2 — Block Empty Overwrites:
+ * Never allow an empty local state (0 funds or 0 members when Firestore already has records)
+ * to overwrite or sync over existing Firebase Firestore data.
+ */
+export function shouldBlockEmptyFirestoreOverwrite(
+  payload: CloudSyncPayload,
+  knownCounts?: FirestoreKnownCounts | null
+): { blocked: boolean; reason?: string } {
+  const hasAnyFunds = Array.isArray(payload.funds) && payload.funds.length > 0;
+  const hasAnyMembers = Array.isArray(payload.members) && payload.members.length > 0;
+  const hasAnyTxns = Array.isArray(payload.transactions) && payload.transactions.length > 0;
+  const hasAnyBankOrStaff =
+    (Array.isArray(payload.bankAccounts) && payload.bankAccounts.length > 0) ||
+    (Array.isArray(payload.staff) && payload.staff.length > 0);
+
+  if (!hasAnyFunds && !hasAnyMembers && !hasAnyTxns && !hasAnyBankOrStaff) {
+    return { blocked: true, reason: 'Blocked empty local state from overwriting Firestore (0 funds, 0 members, 0 transactions).' };
+  }
+  if (!hasAnyFunds) {
+    return { blocked: true, reason: 'Blocked empty local funds (0 funds) from overwriting Firestore.' };
+  }
+  if (knownCounts) {
+    if (knownCounts.members > 0 && !hasAnyMembers) {
+      return {
+        blocked: true,
+        reason: `Blocked empty local members (0) from overwriting ${knownCounts.members} saved Firestore members.`,
+      };
+    }
+    if (knownCounts.transactions > 0 && !hasAnyTxns) {
+      return {
+        blocked: true,
+        reason: `Blocked empty local transactions (0) from overwriting ${knownCounts.transactions} saved Firestore transactions.`,
+      };
+    }
+    if (knownCounts.funds > 0 && !hasAnyFunds) {
+      return {
+        blocked: true,
+        reason: `Blocked empty local funds (0) from overwriting ${knownCounts.funds} saved Firestore funds.`,
+      };
+    }
+  }
+  return { blocked: false };
+}
 
 export interface CloudSyncPayload {
   settings: AppSettings | null;
@@ -87,6 +139,16 @@ function isPrimaryFirebaseAdmin(fbUser: FirebaseUser | null): boolean {
       fbUser.emailVerified &&
       fbUser.email?.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase()
   );
+}
+
+/**
+ * Returns true if the Firebase user is authenticated via verified Google
+ * OR via Firebase Email/Password (for private Owner ID + Password accounts).
+ */
+export function isFirebaseTenantAuthenticated(fbUser: FirebaseUser | null): boolean {
+  if (!fbUser) return false;
+  if (fbUser.emailVerified) return true;
+  return Array.isArray(fbUser.providerData) && fbUser.providerData.some((p) => p?.providerId === 'password');
 }
 
 export async function isFirebaseAdminUser(fbUser: FirebaseUser | null): Promise<boolean> {
@@ -282,8 +344,15 @@ export async function assignFirestoreAdminRole(params: {
 
 export async function syncCommitteeLedgerToFirestore(
   payload: CloudSyncPayload,
-  fbUser: FirebaseUser
-): Promise<{ syncedCollections: number; syncedDocuments: number }> {
+  fbUser: FirebaseUser,
+  knownCounts?: FirestoreKnownCounts | null
+): Promise<{ syncedCollections: number; syncedDocuments: number; blockedEmptyOverwrite?: boolean }> {
+  const guard = shouldBlockEmptyFirestoreOverwrite(payload, knownCounts);
+  if (guard.blocked) {
+    console.warn('[FirestoreGuard]', guard.reason);
+    return { syncedCollections: 0, syncedDocuments: 0, blockedEmptyOverwrite: true };
+  }
+
   const allowed = await isFirebaseAdminUser(fbUser);
   if (!allowed) {
     throw new Error('Only authorized Firebase Administrators can push records to Cloud Firestore.');
@@ -340,7 +409,7 @@ export async function syncCommitteeLedgerToFirestore(
       updatedAt: serverTimestamp(),
     };
     if (isOwner) {
-      settingsDoc.appMainName = clip(s.appMainName || 'SGN Committee Hisaab', 100);
+      settingsDoc.appMainName = clip(s.appMainName || 'AMANAT', 100);
       settingsDoc.appMainNameLocked = s.appMainNameLocked !== false;
     }
     if (s.appLogoUrl && s.appLogoUrl.length <= 500 && !s.appLogoUrl.startsWith('data:')) {
@@ -351,7 +420,7 @@ export async function syncCommitteeLedgerToFirestore(
     if (isOwner) {
       await queueSet('protected_branding', 'default', {
         id: 'default',
-        appMainName: clip(s.appMainName || 'SGN Committee Hisaab', 100),
+        appMainName: clip(s.appMainName || 'AMANAT', 100),
         appMainNameLocked: s.appMainNameLocked !== false,
         ownerEmail: clip(PRIMARY_ADMIN_EMAIL, 254),
         updatedBy: clip(fbUser.email || fbUser.uid, 128),
@@ -1058,7 +1127,7 @@ export async function syncSettingsToFirestore(settings: AppSettings): Promise<bo
     updatedAt: serverTimestamp(),
   };
   if (isPrimaryFirebaseAdmin(fbUser)) {
-    payload.appMainName = clip(settings.appMainName || 'SGN Committee Hisaab', 100);
+    payload.appMainName = clip(settings.appMainName || 'AMANAT', 100);
     payload.appMainNameLocked = settings.appMainNameLocked !== false;
   }
   if (settings.appLogoUrl && settings.appLogoUrl.length <= 500 && !settings.appLogoUrl.startsWith('data:')) {
@@ -1069,7 +1138,7 @@ export async function syncSettingsToFirestore(settings: AppSettings): Promise<bo
     if (isPrimaryFirebaseAdmin(fbUser)) {
       await setDoc(doc(db, 'protected_branding', 'default'), {
         id: 'default',
-        appMainName: clip(settings.appMainName || 'SGN Committee Hisaab', 100),
+        appMainName: clip(settings.appMainName || 'AMANAT', 100),
         appMainNameLocked: settings.appMainNameLocked !== false,
         ownerEmail: clip(PRIMARY_ADMIN_EMAIL, 254),
         updatedBy: clip(fbUser.email || fbUser.uid, 128),
@@ -1090,8 +1159,8 @@ export async function registerCommitteeInFirestore(
   committee: CommitteeProfile,
   fbUser: FirebaseUser
 ): Promise<{ synced: boolean; committeeId: string }> {
-  if (!fbUser || !fbUser.emailVerified) {
-    throw new Error('A verified Firebase account is required to register committee records in Cloud Firestore.');
+  if (!isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('An authenticated Firebase account is required to register committee records in Cloud Firestore.');
   }
 
   const cid = clip(committee.committeeId, 48).toUpperCase();
@@ -1193,7 +1262,7 @@ export async function updateCommitteeProfileInFirestore(
   committee: CommitteeProfile,
   fbUser: FirebaseUser
 ): Promise<boolean> {
-  if (!fbUser || !fbUser.emailVerified) {
+  if (!isFirebaseTenantAuthenticated(fbUser)) {
     return false;
   }
 
@@ -1257,7 +1326,7 @@ export async function updateCommitteeProfileInFirestore(
 }
 
 export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): Promise<CommitteeProfile[]> {
-  if (!fbUser || !fbUser.emailVerified) return [];
+  if (!isFirebaseTenantAuthenticated(fbUser)) return [];
   const path = 'committees';
   try {
     // Pillar 8 Secure List Query: strictly filters by ownerUid == current verified user's UID
@@ -1270,7 +1339,7 @@ export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): P
         committeeName: String(data.committeeName || ''),
         village: String(data.village || ''),
         address: String(data.address || ''),
-        logoUrl: String(data.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png'),
+        logoUrl: String(data.logoUrl || '/assets/amanat-logo.png'),
         ownerUniqueId: String(data.ownerUniqueId || ''),
         ownerName: String(data.ownerName || ''),
         ownerMobile: String(data.ownerMobileMasked || ''),
@@ -1485,6 +1554,1158 @@ export async function cleanupEphemeralCallSignalInFirestore(
     return false;
   }
 }
+
+// =========================================================================
+// PER-OWNER ISOLATED CLOUD SYNC & AUTOMATIC STARTUP RESTORE FROM FIRESTORE
+// =========================================================================
+
+export interface FirestoreHydrationSnapshot {
+  hasData: boolean;
+  source: 'legacy_root' | 'tenant_subcollection' | 'none';
+  settings: Record<string, unknown> | null;
+  funds: Array<Record<string, unknown>>;
+  members: Array<Record<string, unknown>>;
+  contributions: Array<Record<string, unknown>>;
+  transactions: Array<Record<string, unknown>>;
+  bankAccounts: Array<Record<string, unknown>>;
+  staff: Array<Record<string, unknown>>;
+  positions: Array<Record<string, unknown>>;
+  closings: Array<Record<string, unknown>>;
+}
+
+/**
+ * Syncs either the Legacy Primary Owner committee (root collections) OR any isolated
+ * private Owner committee (under /committees/{committeeId}/...) strictly tagged with
+ * ownerUid == fbUser.uid and committeeId == cid.
+ */
+export async function syncTenantCommitteeLedgerToFirestore(
+  committee: CommitteeProfile | null,
+  payload: CloudSyncPayload,
+  fbUser: FirebaseUser,
+  knownCounts?: FirestoreKnownCounts | null
+): Promise<{ syncedCollections: number; syncedDocuments: number; blockedEmptyOverwrite?: boolean }> {
+  const guard = shouldBlockEmptyFirestoreOverwrite(payload, knownCounts);
+  if (guard.blocked) {
+    console.warn('[FirestoreGuard]', guard.reason);
+    return { syncedCollections: 0, syncedDocuments: 0, blockedEmptyOverwrite: true };
+  }
+
+  const cid = clip(committee?.committeeId || 'CMT-SGN-0001', 48).toUpperCase();
+  if (!committee || committee.isLegacy || cid === 'CMT-SGN-0001') {
+    return syncCommitteeLedgerToFirestore(payload, fbUser, knownCounts);
+  }
+
+  if (!isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Sign in with Google or a linked Firebase account to sync your isolated committee to Firestore.');
+  }
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) {
+    throw new Error('Invalid Committee ID for Firestore sync.');
+  }
+
+  // Ensure /committees/{cid} and /owner_lock/primary exist first
+  await registerCommitteeInFirestore(committee, fbUser);
+
+  let syncedDocuments = 0;
+  let batch = writeBatch(db);
+  let opsInBatch = 0;
+
+  async function commitCurrentBatch(pathLabel: string) {
+    if (opsInBatch === 0) return;
+    try {
+      await batch.commit();
+      syncedDocuments += opsInBatch;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, pathLabel);
+    }
+    batch = writeBatch(db);
+    opsInBatch = 0;
+  }
+
+  async function queueSubSet(subCol: string, docId: string, data: Record<string, unknown>) {
+    batch.set(doc(db, 'committees', cid, subCol, docId), data);
+    opsInBatch += 1;
+    if (opsInBatch >= 380) {
+      await commitCurrentBatch(`committees/${cid}/${subCol}`);
+    }
+  }
+
+  // 1. Funds (/committees/{cid}/funds/{id})
+  for (const f of payload.funds) {
+    const id = sanitizeId(f.id);
+    await queueSubSet('funds', id, {
+      id,
+      committeeId: cid,
+      ownerUid: fbUser.uid,
+      code: clip(f.code || id, 32),
+      nameEn: clip(f.nameEn || 'Fund', 120),
+      nameHi: clip(f.nameHi, 120),
+      nameUr: clip(f.nameUr, 120),
+      scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(f.scope) ? f.scope : 'general',
+      isRestricted: Boolean(f.isRestricted),
+      restrictedRule: clip(f.restrictedRule, 300),
+      description: clip(f.description || '', 400),
+      isActive: f.isActive !== false,
+      openingBalance: Number(f.openingBalance || 0),
+      totalIncome: Math.max(0, Number(f.totalIncome || 0)),
+      totalExpense: Math.max(0, Number(f.totalExpense || 0)),
+      transfersIn: Math.max(0, Number(f.transfersIn || 0)),
+      transfersOut: Math.max(0, Number(f.transfersOut || 0)),
+      currentBalance: Number(f.currentBalance || 0),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 2. Contributions (/committees/{cid}/contributions/{id})
+  for (const m of payload.members) {
+    const mid = sanitizeId(m.id);
+    for (const mh of (m.monthHistory || []).slice(-12)) {
+      if (!/^[0-9]{4}-[0-9]{2}$/.test(mh.monthKey)) continue;
+      const contribId = sanitizeId(`${mid}_${mh.monthKey}`);
+      const cStatus =
+        mh.dueStatus && ['paid', 'partial', 'unpaid', 'overdue'].includes(mh.dueStatus)
+          ? mh.dueStatus
+          : mh.status;
+      const cDoc: Record<string, unknown> = {
+        id: contribId,
+        committeeId: cid,
+        ownerUid: fbUser.uid,
+        memberId: mid,
+        memberCode: clip(m.memberCode || mid, 32),
+        memberName: clip(m.fullName || 'Member', 120),
+        monthKey: mh.monthKey,
+        expectedAmount: Math.max(1, Math.min(1000000, Number(mh.expected || m.monthlyAmount || 500))),
+        paidAmount: Math.max(0, Math.min(1000000, Number(mh.paid || 0))),
+        remainingAmount: Math.max(0, Math.min(1000000, Number(mh.remaining || 0))),
+        status: ['paid', 'partial', 'unpaid', 'overdue'].includes(cStatus) ? cStatus : 'unpaid',
+        updatedAt: serverTimestamp(),
+      };
+      if (mh.paidDate) cDoc.paidDate = clip(mh.paidDate, 32);
+      if (mh.txnNumber) cDoc.txnNumber = clip(mh.txnNumber, 48);
+      await queueSubSet('contributions', contribId, cDoc);
+    }
+  }
+
+  // 3. Bank Accounts (/committees/{cid}/bank_accounts/{id})
+  for (const b of payload.bankAccounts) {
+    const id = sanitizeId(b.id);
+    const bDoc: Record<string, unknown> = {
+      id,
+      committeeId: cid,
+      ownerUid: fbUser.uid,
+      bankName: clip(b.bankName || 'Bank Account', 120),
+      accountName: clip(b.accountName || 'Committee Account', 160),
+      accountNumber: clip(b.accountNumber, 40).padEnd(4, '0'),
+      ifsc: clip(b.ifsc, 20).padEnd(4, '0'),
+      branch: clip(b.branch, 120),
+      upiId: clip(b.upiId, 120),
+      fundScope: clip(b.fundScope, 120),
+      openingBalance: Number(b.openingBalance || 0),
+      currentBalance: Number(b.currentBalance || 0),
+      instructions: clip(b.instructions, 500),
+      isActive: Boolean(b.isActive),
+      isDemo: Boolean(b.isDemo),
+      updatedAt: serverTimestamp(),
+    };
+    if (b.qrCodeUrl && b.qrCodeUrl.length <= 500 && !b.qrCodeUrl.startsWith('data:')) {
+      bDoc.qrCodeUrl = clip(b.qrCodeUrl, 500);
+    }
+    await queueSubSet('bank_accounts', id, bDoc);
+  }
+
+  // 4. Staff Salaries (/committees/{cid}/salaries/{id})
+  for (const st of payload.staff) {
+    const id = sanitizeId(st.id);
+    const jDate = clip(st.joiningDate, 10).length === 10 ? clip(st.joiningDate, 10) : '2025-01-01';
+    await queueSubSet('salaries', id, {
+      id,
+      committeeId: cid,
+      ownerUid: fbUser.uid,
+      name: clip(st.name || 'Staff Member', 120),
+      designation: clip(st.designation || 'Staff', 100),
+      institution: st.institution === 'madrasa' ? 'madrasa' : 'masjid',
+      fundId: sanitizeId(st.fundId),
+      monthlySalary: Math.max(1, Math.min(1000000, Number(st.monthlySalary || 1000))),
+      joiningDate: jDate,
+      status: st.status === 'inactive' ? 'inactive' : 'active',
+      totalPayable: Math.max(0, Number(st.totalPayable || 0)),
+      totalPaid: Math.max(0, Number(st.totalPaid || 0)),
+      totalPending: Math.max(0, Number(st.totalPending || 0)),
+      isDemo: Boolean(st.isDemo),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  // 5. Committee Positions (/committees/{cid}/committee_members/{id})
+  for (const pos of payload.positions) {
+    const id = sanitizeId(pos.id);
+    const tenureStart =
+      clip(pos.termStart || pos.appointmentDate, 10).length === 10
+        ? clip(pos.termStart || pos.appointmentDate, 10)
+        : '2025-01-01';
+    const posDoc: Record<string, unknown> = {
+      id,
+      committeeId: cid,
+      ownerUid: fbUser.uid,
+      roleTitle: clip(pos.designationEn || pos.roleKey || 'Committee Member', 100),
+      fullName: clip(pos.fullName || 'Committee Member', 120),
+      phoneMasked: maskPhone(pos.phone || ''),
+      tenureStart,
+      isCurrent: Boolean(pos.isActive),
+      updatedAt: serverTimestamp(),
+    };
+    if (pos.termEnd) posDoc.tenureEnd = clip(pos.termEnd, 16);
+    await queueSubSet('committee_members', id, posDoc);
+  }
+
+  // 6. Monthly Closings (/committees/{cid}/monthly_closings/{monthKey})
+  for (const cl of payload.closings) {
+    if (!/^[0-9]{4}-[0-9]{2}$/.test(cl.monthKey)) continue;
+    const clDoc: Record<string, unknown> = {
+      monthKey: cl.monthKey,
+      committeeId: cid,
+      ownerUid: fbUser.uid,
+      isLocked: Boolean(cl.isLocked),
+      totalIncome: Math.max(0, Number(cl.totalIncome || 0)),
+      totalExpense: Math.max(0, Number(cl.totalExpense || 0)),
+      outstandingContributions: Math.max(0, Number(cl.outstandingContributions || 0)),
+      pendingSalaries: Math.max(0, Number(cl.pendingSalaries || 0)),
+      closingBalance: Number(cl.closingBalance || 0),
+      updatedAt: serverTimestamp(),
+    };
+    if (cl.closedByName) clDoc.closedByName = clip(cl.closedByName, 120);
+    if (cl.reopenReason) clDoc.reopenReason = clip(cl.reopenReason, 400);
+    await queueSubSet('monthly_closings', cl.monthKey, clDoc);
+  }
+
+  await commitCurrentBatch(`committees/${cid}/tenant_ledgers`);
+
+  // 7. Members (/committees/{cid}/members/{id}) — preserve immutable createdAt on updates
+  for (const m of payload.members) {
+    const id = sanitizeId(m.id);
+    const ref = doc(db, 'committees', cid, 'members', id);
+    const path = `committees/${cid}/members/${id}`;
+    try {
+      const snap = await getDoc(ref);
+      const joiningDate = clip(m.joiningDate, 10).length === 10 ? clip(m.joiningDate, 10) : '2025-01-01';
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          id,
+          committeeId: cid,
+          ownerUid: fbUser.uid,
+          memberCode: clip(m.memberCode || id, 32),
+          fullName: clip(m.fullName || 'Member', 120).padEnd(2, ' '),
+          village: clip(m.village || '', 160),
+          phoneMasked: maskPhone(m.phone),
+          joiningDate,
+          monthlyAmount: Math.max(0, Math.min(1000000, Number(m.monthlyAmount || 500))),
+          status: m.status === 'inactive' ? 'inactive' : 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        syncedDocuments += 1;
+      } else {
+        await updateDoc(ref, {
+          fullName: clip(m.fullName || 'Member', 120).padEnd(2, ' '),
+          village: clip(m.village || '', 160),
+          phoneMasked: maskPhone(m.phone),
+          joiningDate,
+          monthlyAmount: Math.max(0, Math.min(1000000, Number(m.monthlyAmount || 500))),
+          status: m.status === 'inactive' ? 'inactive' : 'active',
+          updatedAt: serverTimestamp(),
+        });
+        syncedDocuments += 1;
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+
+  // 8. Transactions (/committees/{cid}/transactions/{id}) — preserve immutable createdAt & txnNumber
+  for (const txn of payload.transactions.slice(0, 150)) {
+    const id = sanitizeId(txn.id);
+    const ref = doc(db, 'committees', cid, 'transactions', id);
+    const path = `committees/${cid}/transactions/${id}`;
+    try {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        const tDate = clip(txn.date, 10).length === 10 ? clip(txn.date, 10) : '2026-01-01';
+        const mKey = /^[0-9]{4}-[0-9]{2}$/.test(txn.monthKey) ? txn.monthKey : tDate.slice(0, 7);
+        const tDoc: Record<string, unknown> = {
+          id,
+          committeeId: cid,
+          ownerUid: fbUser.uid,
+          txnNumber: clip(txn.txnNumber || id, 48),
+          date: tDate,
+          monthKey: mKey,
+          type: ['income', 'expense', 'transfer', 'reversal'].includes(txn.type) ? txn.type : 'income',
+          category: clip(txn.category || 'General', 80),
+          fundId: sanitizeId(txn.fundId),
+          paymentMethod: ['Cash', 'UPI', 'Bank'].includes(txn.paymentMethod) ? txn.paymentMethod : 'Cash',
+          amount: Math.max(0.01, Math.min(100000000, Number(txn.amount || 1))),
+          partyName: clip(txn.partyName || 'Committee Member', 160),
+          description: clip(txn.description || '', 500),
+          status: ['approved', 'pending_approval', 'rejected', 'reversed'].includes(txn.status)
+            ? txn.status
+            : 'approved',
+          createdBy: clip(txn.createdBy || fbUser.uid, 128),
+          createdByName: clip(txn.createdByName || 'Owner', 120),
+          isDemo: Boolean(txn.isDemo),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (txn.targetFundId) tDoc.targetFundId = sanitizeId(txn.targetFundId);
+        if (txn.bankAccountId) tDoc.bankAccountId = sanitizeId(txn.bankAccountId);
+        if (txn.approvedBy) tDoc.approvedBy = clip(txn.approvedBy, 128);
+        if (txn.approvedByName) tDoc.approvedByName = clip(txn.approvedByName, 120);
+        await setDoc(ref, tDoc);
+        syncedDocuments += 1;
+      } else if (snap.data()?.status !== txn.status) {
+        const upd: Record<string, unknown> = {
+          status: ['approved', 'pending_approval', 'rejected', 'reversed'].includes(txn.status)
+            ? txn.status
+            : 'approved',
+          description: clip(txn.description || '', 500),
+          updatedAt: serverTimestamp(),
+        };
+        if (txn.approvedBy) upd.approvedBy = clip(txn.approvedBy, 128);
+        if (txn.approvedByName) upd.approvedByName = clip(txn.approvedByName, 120);
+        await updateDoc(ref, upd);
+        syncedDocuments += 1;
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+
+  return { syncedCollections: 9, syncedDocuments };
+}
+
+/**
+ * Loads the latest saved committee snapshot from Firebase Firestore on app startup
+ * so users always recover their latest cloud records instead of seeing empty 0 values.
+ * Strictly isolated by ownerUid + committeeId for multi-tenant committees.
+ */
+export async function loadLatestCommitteeSnapshotFromFirestore(
+  fbUser: FirebaseUser | null,
+  committee: CommitteeProfile | null
+): Promise<FirestoreHydrationSnapshot> {
+  const empty: FirestoreHydrationSnapshot = {
+    hasData: false,
+    source: 'none',
+    settings: null,
+    funds: [],
+    members: [],
+    contributions: [],
+    transactions: [],
+    bankAccounts: [],
+    staff: [],
+    positions: [],
+    closings: [],
+  };
+
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    return empty;
+  }
+
+  const cid = clip(committee?.committeeId || 'CMT-SGN-0001', 48).toUpperCase();
+  const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
+
+  if (isLegacy) {
+    if (!fbUser.emailVerified) return empty;
+    try {
+      const [
+        settingsSnap,
+        fundsSnap,
+        membersSnap,
+        contribSnap,
+        txnsSnap,
+        banksSnap,
+        staffSnap,
+        posSnap,
+        closingsSnap,
+      ] = await Promise.all([
+        getDoc(doc(db, 'app_settings', 'default')).catch(() => null),
+        getDocs(collection(db, 'funds')).catch(() => null),
+        getDocs(collection(db, 'members')).catch(() => null),
+        getDocs(collection(db, 'contributions')).catch(() => null),
+        getDocs(collection(db, 'transactions')).catch(() => null),
+        getDocs(collection(db, 'bank_accounts')).catch(() => null),
+        getDocs(collection(db, 'salaries')).catch(() => null),
+        getDocs(collection(db, 'committee_members')).catch(() => null),
+        getDocs(collection(db, 'monthly_closings')).catch(() => null),
+      ]);
+
+      const settings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
+      const funds = fundsSnap ? fundsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const members = membersSnap ? membersSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const contributions = contribSnap ? contribSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const transactions = txnsSnap ? txnsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const bankAccounts = banksSnap ? banksSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const staff = staffSnap ? staffSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const positions = posSnap ? posSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
+
+      const hasData =
+        members.length > 0 ||
+        transactions.length > 0 ||
+        contributions.length > 0 ||
+        staff.length > 0 ||
+        positions.length > 0 ||
+        bankAccounts.length > 0 ||
+        funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
+
+      return {
+        hasData,
+        source: 'legacy_root',
+        settings,
+        funds,
+        members,
+        contributions,
+        transactions,
+        bankAccounts,
+        staff,
+        positions,
+        closings,
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  // Isolated private committee under /committees/{cid}/... with Pillar-8 ownerUid + committeeId queries
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return empty;
+  const tenantQuery = (subCol: string) =>
+    query(
+      collection(db, 'committees', cid, subCol),
+      where('ownerUid', '==', fbUser.uid),
+      where('committeeId', '==', cid)
+    );
+
+  try {
+    const [
+      settingsSnap,
+      fundsSnap,
+      membersSnap,
+      contribSnap,
+      txnsSnap,
+      banksSnap,
+      staffSnap,
+      posSnap,
+      closingsSnap,
+    ] = await Promise.all([
+      getDoc(doc(db, 'committees', cid, 'settings', 'default')).catch(() => null),
+      getDocs(tenantQuery('funds')).catch(() => null),
+      getDocs(tenantQuery('members')).catch(() => null),
+      getDocs(tenantQuery('contributions')).catch(() => null),
+      getDocs(tenantQuery('transactions')).catch(() => null),
+      getDocs(tenantQuery('bank_accounts')).catch(() => null),
+      getDocs(tenantQuery('salaries')).catch(() => null),
+      getDocs(tenantQuery('committee_members')).catch(() => null),
+      getDocs(tenantQuery('monthly_closings')).catch(() => null),
+    ]);
+
+    const rawSettings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
+    const settings = rawSettings
+      ? {
+          committeeName: rawSettings.committeeName,
+          committeeAddress: rawSettings.address,
+          village: rawSettings.village,
+          defaultLanguage: rawSettings.defaultLanguage,
+        }
+      : null;
+
+    const funds = fundsSnap ? fundsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const members = membersSnap ? membersSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const contributions = contribSnap ? contribSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const transactions = txnsSnap ? txnsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const bankAccounts = banksSnap ? banksSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const staff = staffSnap ? staffSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const positions = posSnap
+      ? posSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            roleKey: 'member',
+            designationEn: String(data.roleTitle || 'Committee Member'),
+            designationHi: String(data.roleTitle || 'Committee Member'),
+            designationUr: String(data.roleTitle || 'Committee Member'),
+            fullName: String(data.fullName || 'Committee Member'),
+            phone: String(data.phoneMasked || ''),
+            appointmentDate: String(data.tenureStart || ''),
+            termStart: String(data.tenureStart || ''),
+            termEnd: String(data.tenureEnd || ''),
+            isActive: data.isCurrent !== false,
+            isDemo: false,
+          };
+        })
+      : [];
+    const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
+
+    const hasData =
+      members.length > 0 ||
+      transactions.length > 0 ||
+      contributions.length > 0 ||
+      staff.length > 0 ||
+      positions.length > 0 ||
+      bankAccounts.length > 0 ||
+      funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
+
+    return {
+      hasData,
+      source: 'tenant_subcollection',
+      settings,
+      funds,
+      members,
+      contributions,
+      transactions,
+      bankAccounts,
+      staff,
+      positions,
+      closings,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+// =========================================================================
+// RULE 1: CLOUD-FIRST IMMEDIATE DIRECT FIRESTORE MUTATIONS (ADD/EDIT/DELETE)
+// =========================================================================
+
+function resolveCommitteeScope(committee: CommitteeProfile | null): { cid: string; isLegacy: boolean } {
+  const cid = clip(committee?.committeeId || 'CMT-SGN-0001', 48).toUpperCase();
+  const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
+  return { cid, isLegacy };
+}
+
+/**
+ * Immediately writes a created or edited Fund directly to Firebase Firestore under the user's ownerId.
+ */
+export async function writeDirectFundToFirestore(
+  committee: CommitteeProfile | null,
+  fund: Partial<FundSummary> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(fund.id);
+
+  if (isLegacy) {
+    if (!(await isFirebaseAdminUser(fbUser))) return false;
+    try {
+      await setDoc(doc(db, 'funds', id), {
+        id,
+        code: clip(fund.code || id, 32),
+        nameEn: clip(fund.nameEn || 'Fund', 120),
+        nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
+        nameUr: clip(fund.nameUr || fund.nameEn || 'Fund', 120),
+        scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(String(fund.scope)) ? fund.scope : 'general',
+        isRestricted: Boolean(fund.isRestricted),
+        restrictedRule: clip(fund.restrictedRule || '', 300),
+        description: clip(fund.description || '', 400),
+        isActive: fund.isActive !== false,
+        openingBalance: Number(fund.openingBalance || 0),
+        totalIncome: Math.max(0, Number(fund.totalIncome || 0)),
+        totalExpense: Math.max(0, Number(fund.totalExpense || 0)),
+        transfersIn: Math.max(0, Number(fund.transfersIn || 0)),
+        transfersOut: Math.max(0, Number(fund.transfersOut || 0)),
+        currentBalance: Number(fund.currentBalance ?? fund.openingBalance ?? 0),
+        updatedAt: serverTimestamp(),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  try {
+    if (committee) {
+      await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+    }
+    await setDoc(doc(db, 'committees', cid, 'funds', id), {
+      id,
+      committeeId: cid,
+      ownerUid: fbUser.uid,
+      code: clip(fund.code || id, 32),
+      nameEn: clip(fund.nameEn || 'Fund', 120),
+      nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
+      nameUr: clip(fund.nameUr || fund.nameEn || 'Fund', 120),
+      scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(String(fund.scope)) ? fund.scope : 'general',
+      isRestricted: Boolean(fund.isRestricted),
+      restrictedRule: clip(fund.restrictedRule || '', 300),
+      description: clip(fund.description || '', 400),
+      isActive: fund.isActive !== false,
+      openingBalance: Number(fund.openingBalance || 0),
+      totalIncome: Math.max(0, Number(fund.totalIncome || 0)),
+      totalExpense: Math.max(0, Number(fund.totalExpense || 0)),
+      transfersIn: Math.max(0, Number(fund.transfersIn || 0)),
+      transfersOut: Math.max(0, Number(fund.transfersOut || 0)),
+      currentBalance: Number(fund.currentBalance ?? fund.openingBalance ?? 0),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Immediately writes a created or edited Member directly to Firebase Firestore under the user's ownerId.
+ */
+export async function writeDirectMemberToFirestore(
+  committee: CommitteeProfile | null,
+  member: Partial<MemberSummary> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(member.id);
+  const joiningDate =
+    clip(member.joiningDate, 10).length === 10
+      ? clip(member.joiningDate, 10)
+      : new Date().toISOString().slice(0, 10);
+
+  if (isLegacy) {
+    if (!(await isFirebaseAdminUser(fbUser))) return false;
+    try {
+      const payload: Record<string, unknown> = {
+        id,
+        memberCode: clip(member.memberCode || id, 32),
+        fullName: clip(member.fullName || 'Member', 120),
+        phoneMasked: maskPhone(member.phone || ''),
+        village: clip(member.village || '', 160),
+        monthlyAmount: Math.max(1, Math.min(1000000, Number(member.monthlyAmount || 500))),
+        joiningDate,
+        status: member.status === 'inactive' ? 'inactive' : 'active',
+        totalExpected: Math.max(0, Number(member.totalExpected || 0)),
+        totalPaid: Math.max(0, Number(member.totalPaid || 0)),
+        outstandingAmount: Math.max(0, Number(member.outstandingAmount || 0)),
+        pendingMonthsCount: Math.max(0, Math.min(600, Math.round(Number(member.pendingMonthsCount || 0)))),
+        isDemo: Boolean(member.isDemo),
+        updatedAt: serverTimestamp(),
+      };
+      if (member.pendingSince) payload.pendingSince = clip(member.pendingSince, 16);
+      await setDoc(doc(db, 'members', id), payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  try {
+    if (committee) {
+      await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+    }
+    const ref = doc(db, 'committees', cid, 'members', id);
+    const snap = await getDoc(ref).catch(() => null);
+    if (!snap || !snap.exists()) {
+      await setDoc(ref, {
+        id,
+        committeeId: cid,
+        ownerUid: fbUser.uid,
+        memberCode: clip(member.memberCode || id, 32),
+        fullName: clip(member.fullName || 'Member', 120).padEnd(2, ' '),
+        village: clip(member.village || '', 160),
+        phoneMasked: maskPhone(member.phone || ''),
+        joiningDate,
+        monthlyAmount: Math.max(0, Math.min(1000000, Number(member.monthlyAmount || 500))),
+        status: member.status === 'inactive' ? 'inactive' : 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        fullName: clip(member.fullName || 'Member', 120).padEnd(2, ' '),
+        village: clip(member.village || '', 160),
+        phoneMasked: maskPhone(member.phone || ''),
+        joiningDate,
+        monthlyAmount: Math.max(0, Math.min(1000000, Number(member.monthlyAmount || 500))),
+        status: member.status === 'inactive' ? 'inactive' : 'active',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Immediately deletes a Member document directly in Firebase Firestore so deleted members
+ * never reappear on page reload or Render server restart.
+ */
+export async function deleteDirectMemberInFirestore(
+  committee: CommitteeProfile | null,
+  memberId: string,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(memberId);
+  if (!id) return false;
+
+  try {
+    if (isLegacy) {
+      if (!isPrimaryFirebaseAdmin(fbUser)) return false;
+      await deleteDoc(doc(db, 'members', id));
+      return true;
+    }
+    if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+    await deleteDoc(doc(db, 'committees', cid, 'members', id));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Immediately writes a created or updated Transaction directly to Firebase Firestore under the user's ownerId.
+ */
+export async function writeDirectTransactionToFirestore(
+  committee: CommitteeProfile | null,
+  txn: Partial<TransactionRecord> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(txn.id);
+  const tDate =
+    clip(txn.date, 10).length === 10 ? clip(txn.date, 10) : new Date().toISOString().slice(0, 10);
+  const mKey = /^[0-9]{4}-[0-9]{2}$/.test(String(txn.monthKey || '')) ? String(txn.monthKey) : tDate.slice(0, 7);
+
+  if (isLegacy) {
+    if (!(await isFirebaseAdminUser(fbUser))) return false;
+    const ref = doc(db, 'transactions', id);
+    try {
+      const snap = await getDoc(ref).catch(() => null);
+      if (!snap || !snap.exists()) {
+        const tDoc: Record<string, unknown> = {
+          id,
+          txnNumber: clip(txn.txnNumber || id, 48),
+          date: tDate,
+          monthKey: mKey,
+          type: ['income', 'expense', 'transfer', 'reversal'].includes(String(txn.type)) ? txn.type : 'income',
+          category: clip(txn.category || 'General', 80),
+          fundId: sanitizeId(txn.fundId || 'masjid_general'),
+          paymentMethod: ['Cash', 'UPI', 'Bank'].includes(String(txn.paymentMethod)) ? txn.paymentMethod : 'Cash',
+          amount: Math.max(0.01, Math.min(100000000, Number(txn.amount || 1))),
+          partyName: clip(txn.partyName || 'Committee Member', 160),
+          description: clip(txn.description || '', 500),
+          status: ['approved', 'pending_approval', 'rejected', 'reversed'].includes(String(txn.status))
+            ? txn.status
+            : 'approved',
+          createdBy: clip(txn.createdBy || fbUser.uid, 128),
+          createdByName: clip(txn.createdByName || fbUser.displayName || 'Administrator', 120),
+          isDemo: Boolean(txn.isDemo),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (txn.targetFundId) tDoc.targetFundId = sanitizeId(txn.targetFundId);
+        if (txn.bankAccountId) tDoc.bankAccountId = sanitizeId(txn.bankAccountId);
+        if (txn.approvedBy) tDoc.approvedBy = clip(txn.approvedBy, 128);
+        if (txn.approvedByName) tDoc.approvedByName = clip(txn.approvedByName, 120);
+        await setDoc(ref, tDoc);
+      } else {
+        const upd: Record<string, unknown> = {
+          status: ['approved', 'pending_approval', 'rejected', 'reversed'].includes(String(txn.status))
+            ? txn.status
+            : snap.data()?.status || 'approved',
+          updatedAt: serverTimestamp(),
+        };
+        if (txn.category) upd.category = clip(txn.category, 80);
+        if (txn.partyName) upd.partyName = clip(txn.partyName, 160);
+        if (txn.description !== undefined) upd.description = clip(txn.description, 500);
+        if (txn.approvedBy) upd.approvedBy = clip(txn.approvedBy, 128);
+        if (txn.approvedByName) upd.approvedByName = clip(txn.approvedByName, 120);
+        await updateDoc(ref, upd);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  try {
+    if (committee) {
+      await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+    }
+    const ref = doc(db, 'committees', cid, 'transactions', id);
+    const snap = await getDoc(ref).catch(() => null);
+    if (!snap || !snap.exists()) {
+      const tDoc: Record<string, unknown> = {
+        id,
+        committeeId: cid,
+        ownerUid: fbUser.uid,
+        txnNumber: clip(txn.txnNumber || id, 48),
+        date: tDate,
+        monthKey: mKey,
+        type: ['income', 'expense', 'transfer', 'reversal'].includes(String(txn.type)) ? txn.type : 'income',
+        category: clip(txn.category || 'General', 80),
+        fundId: sanitizeId(txn.fundId || 'masjid_general'),
+        paymentMethod: ['Cash', 'UPI', 'Bank'].includes(String(txn.paymentMethod)) ? txn.paymentMethod : 'Cash',
+        amount: Math.max(0.01, Math.min(100000000, Number(txn.amount || 1))),
+        partyName: clip(txn.partyName || 'Committee Member', 160),
+        description: clip(txn.description || '', 500),
+        status: ['approved', 'pending_approval', 'rejected', 'reversed'].includes(String(txn.status))
+          ? txn.status
+          : 'approved',
+        createdBy: clip(txn.createdBy || fbUser.uid, 128),
+        createdByName: clip(txn.createdByName || fbUser.displayName || 'Owner', 120),
+        isDemo: Boolean(txn.isDemo),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (txn.targetFundId) tDoc.targetFundId = sanitizeId(txn.targetFundId);
+      if (txn.bankAccountId) tDoc.bankAccountId = sanitizeId(txn.bankAccountId);
+      if (txn.approvedBy) tDoc.approvedBy = clip(txn.approvedBy, 128);
+      if (txn.approvedByName) tDoc.approvedByName = clip(txn.approvedByName, 120);
+      await setDoc(ref, tDoc);
+    } else {
+      const upd: Record<string, unknown> = {
+        status: ['approved', 'pending_approval', 'rejected', 'reversed'].includes(String(txn.status))
+          ? txn.status
+          : snap.data()?.status || 'approved',
+        description: clip(txn.description ?? snap.data()?.description ?? '', 500),
+        updatedAt: serverTimestamp(),
+      };
+      if (txn.approvedBy) upd.approvedBy = clip(txn.approvedBy, 128);
+      if (txn.approvedByName) upd.approvedByName = clip(txn.approvedByName, 120);
+      await updateDoc(ref, upd);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Immediately writes updated Settings directly to Firebase Firestore under the user's committee/ownerId.
+ */
+export async function writeDirectSettingsToFirestore(
+  committee: CommitteeProfile | null,
+  settings: AppSettings,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  if (isLegacy) {
+    return syncSettingsToFirestore(settings).catch(() => false);
+  }
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  try {
+    const settingsPayload: Record<string, unknown> = {
+      committeeId: cid,
+      committeeName: clip(settings.committeeName || committee?.committeeName || 'Committee', 200),
+      village: clip(committee?.village || 'Committee Village', 160),
+      address: clip(settings.committeeAddress || committee?.address || 'Committee Address', 300),
+      defaultLanguage:
+        settings.defaultLanguage === 'hi' || settings.defaultLanguage === 'ur' ? settings.defaultLanguage : 'en',
+      updatedAt: serverTimestamp(),
+    };
+    const safeLogo = settings.appLogoUrl || committee?.logoUrl || '';
+    if (safeLogo && safeLogo.length <= 500 && !safeLogo.startsWith('data:')) {
+      settingsPayload.logoUrl = clip(safeLogo, 500);
+    }
+    await setDoc(doc(db, 'committees', cid, 'settings', 'default'), settingsPayload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rule 2 — Direct Cloud-First UI State Builder:
+ * Converts a raw Firebase Firestore snapshot directly into ready-to-render UI state
+ * so the app immediately displays real Firestore data on load (and offline via persistentLocalCache)
+ * without ever flashing empty 0 values.
+ */
+export function buildUiStateFromFirestoreSnapshot(
+  snapshot: FirestoreHydrationSnapshot,
+  committee: CommitteeProfile | null
+): {
+  summary: DashboardSummary;
+  funds: FundSummary[];
+  members: MemberSummary[];
+  transactions: TransactionRecord[];
+  staff: StaffSummary[];
+  bankAccounts: BankAccountRecord[];
+  positions: CommitteeMemberRecord[];
+  closings: MonthlyClosingRecord[];
+  settings: AppSettings | null;
+} {
+  const nowMonthKey = new Date().toISOString().slice(0, 7);
+
+  const funds: FundSummary[] = snapshot.funds.map((f: any) => ({
+    id: String(f.id || ''),
+    code: String(f.code || f.id || ''),
+    nameEn: String(f.nameEn || 'Fund'),
+    nameHi: String(f.nameHi || f.nameEn || 'Fund'),
+    nameUr: String(f.nameUr || f.nameEn || 'Fund'),
+    scope: (['masjid', 'madrasa', 'restricted', 'general'].includes(f.scope) ? f.scope : 'general') as FundSummary['scope'],
+    isRestricted: Boolean(f.isRestricted),
+    restrictedRule: String(f.restrictedRule || ''),
+    description: String(f.description || ''),
+    isActive: f.isActive !== false,
+    openingBalance: Number(f.openingBalance || 0),
+    totalIncome: Number(f.totalIncome || 0),
+    totalExpense: Number(f.totalExpense || 0),
+    transfersIn: Number(f.transfersIn || 0),
+    transfersOut: Number(f.transfersOut || 0),
+    currentBalance: Number(f.currentBalance ?? f.openingBalance ?? 0),
+    pendingCount: 0,
+    transactionCount: 0,
+  }));
+
+  const contribByMember = new Map<string, Array<Record<string, unknown>>>();
+  for (const c of snapshot.contributions) {
+    const mid = String(c.memberId || '');
+    if (!mid) continue;
+    const arr = contribByMember.get(mid) || [];
+    arr.push(c);
+    contribByMember.set(mid, arr);
+  }
+
+  const members: MemberSummary[] = snapshot.members.map((m: any) => {
+    const id = String(m.id || '');
+    const mContribs = (contribByMember.get(id) || []).sort((a, b) =>
+      String(a.monthKey || '').localeCompare(String(b.monthKey || ''))
+    );
+    const monthHistory = mContribs.map((c: any) => {
+      const expected = Number(c.expectedAmount || m.monthlyAmount || 500);
+      const paid = Number(c.paidAmount || 0);
+      const remaining = Number(c.remainingAmount ?? Math.max(0, expected - paid));
+      const rawStatus = String(c.status || 'unpaid');
+      const status: 'paid' | 'partial' | 'unpaid' =
+        rawStatus === 'paid' ? 'paid' : rawStatus === 'partial' ? 'partial' : 'unpaid';
+      return {
+        monthKey: String(c.monthKey || nowMonthKey),
+        expected,
+        paid,
+        remaining,
+        status,
+        dueStatus: (['paid', 'partial', 'unpaid', 'overdue'].includes(rawStatus) ? rawStatus : status) as
+          | 'paid'
+          | 'partial'
+          | 'unpaid'
+          | 'overdue',
+        paidDate: c.paidDate ? String(c.paidDate) : undefined,
+        txnNumber: c.txnNumber ? String(c.txnNumber) : undefined,
+      };
+    });
+    const pendingMonths = monthHistory.filter((h) => h.remaining > 0).map((h) => h.monthKey);
+    const totalExpected = Number(
+      m.totalExpected ?? monthHistory.reduce((s, h) => s + h.expected, 0)
+    );
+    const totalPaid = Number(m.totalPaid ?? monthHistory.reduce((s, h) => s + h.paid, 0));
+    const outstandingAmount = Number(
+      m.outstandingAmount ?? monthHistory.reduce((s, h) => s + h.remaining, 0)
+    );
+    return {
+      id,
+      memberCode: String(m.memberCode || id),
+      fullName: String(m.fullName || 'Member'),
+      phone: String(m.phone || m.phoneMasked || ''),
+      village: String(m.village || ''),
+      monthlyAmount: Number(m.monthlyAmount || 500),
+      joiningDate: String(m.joiningDate || '2025-01-01'),
+      status: m.status === 'inactive' ? 'inactive' : 'active',
+      totalExpected,
+      totalPaid,
+      outstandingAmount,
+      pendingMonthsCount: Number(m.pendingMonthsCount ?? pendingMonths.length),
+      pendingMonths,
+      pendingSince: m.pendingSince ? String(m.pendingSince) : pendingMonths[0] || null,
+      monthHistory,
+      isDemo: Boolean(m.isDemo),
+    };
+  });
+
+  const transactions: TransactionRecord[] = snapshot.transactions
+    .map((tx: any) => ({
+      id: String(tx.id || ''),
+      txnNumber: String(tx.txnNumber || tx.id || ''),
+      date: String(tx.date || new Date().toISOString().slice(0, 10)),
+      createdAt:
+        tx.createdAt && typeof tx.createdAt?.toDate === 'function'
+          ? tx.createdAt.toDate().toISOString()
+          : String(tx.date || new Date().toISOString()),
+      monthKey: String(tx.monthKey || String(tx.date || nowMonthKey).slice(0, 7)),
+      type: (['income', 'expense', 'transfer', 'reversal'].includes(tx.type) ? tx.type : 'income') as TransactionRecord['type'],
+      category: String(tx.category || 'General'),
+      fundId: String(tx.fundId || 'masjid_general'),
+      targetFundId: tx.targetFundId ? String(tx.targetFundId) : null,
+      bankAccountId: tx.bankAccountId ? String(tx.bankAccountId) : null,
+      paymentMethod: (['Cash', 'UPI', 'Bank'].includes(tx.paymentMethod) ? tx.paymentMethod : 'Cash') as TransactionRecord['paymentMethod'],
+      amount: Number(tx.amount || 0),
+      partyName: String(tx.partyName || 'Committee Member'),
+      memberId: tx.memberId ? String(tx.memberId) : null,
+      description: String(tx.description || ''),
+      receiptUrl: null,
+      status: (['approved', 'pending_approval', 'rejected', 'reversed'].includes(tx.status) ? tx.status : 'approved') as TransactionRecord['status'],
+      createdBy: String(tx.createdBy || ''),
+      createdByName: String(tx.createdByName || 'Owner'),
+      approvedBy: tx.approvedBy ? String(tx.approvedBy) : null,
+      approvedByName: tx.approvedByName ? String(tx.approvedByName) : null,
+      approvedAt: null,
+      rejectionReason: null,
+      reversedTxnId: null,
+      isDemo: Boolean(tx.isDemo),
+    }))
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  const bankAccounts: BankAccountRecord[] = snapshot.bankAccounts.map((b: any) => ({
+    id: String(b.id || ''),
+    bankName: String(b.bankName || 'Bank Account'),
+    accountName: String(b.accountName || 'Committee Account'),
+    accountNumber: String(b.accountNumber || ''),
+    ifsc: String(b.ifsc || ''),
+    branch: String(b.branch || ''),
+    upiId: String(b.upiId || ''),
+    qrCodeUrl: b.qrCodeUrl ? String(b.qrCodeUrl) : undefined,
+    fundScope: String(b.fundScope || 'All Funds'),
+    openingBalance: Number(b.openingBalance || 0),
+    currentBalance: Number(b.currentBalance ?? b.openingBalance ?? 0),
+    instructions: String(b.instructions || ''),
+    isActive: b.isActive !== false,
+    isDemo: Boolean(b.isDemo),
+  }));
+
+  const staff: StaffSummary[] = snapshot.staff.map((st: any) => ({
+    id: String(st.id || ''),
+    name: String(st.name || 'Staff Member'),
+    designation: String(st.designation || 'Staff'),
+    institution: st.institution === 'madrasa' ? 'madrasa' : 'masjid',
+    fundId: String(st.fundId || 'masjid_general'),
+    monthlySalary: Number(st.monthlySalary || 0),
+    joiningDate: String(st.joiningDate || '2025-01-01'),
+    phone: String(st.phone || ''),
+    status: st.status === 'inactive' ? 'inactive' : 'active',
+    totalPayable: Number(st.totalPayable || 0),
+    totalPaid: Number(st.totalPaid || 0),
+    totalPending: Number(st.totalPending || 0),
+    pendingMonths: [],
+    maxPendingDays: Number(st.maxPendingDays || 0),
+    monthlyHistory: [],
+    isDemo: Boolean(st.isDemo),
+  }));
+
+  const positions: CommitteeMemberRecord[] = snapshot.positions.map((p: any) => ({
+    id: String(p.id || ''),
+    roleKey: (['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(p.roleKey)
+      ? p.roleKey
+      : 'member') as CommitteeMemberRecord['roleKey'],
+    designationEn: String(p.designationEn || p.roleTitle || 'Committee Member'),
+    designationHi: String(p.designationHi || p.designationEn || ''),
+    designationUr: String(p.designationUr || p.designationEn || ''),
+    fullName: String(p.fullName || 'Committee Member'),
+    phone: String(p.phone || p.phoneMasked || ''),
+    appointmentDate: String(p.appointmentDate || p.termStart || ''),
+    termStart: String(p.termStart || p.tenureStart || ''),
+    termEnd: String(p.termEnd || p.tenureEnd || ''),
+    isActive: p.isActive !== false,
+    updatedByName: String(p.updatedByName || 'Firebase Cloud'),
+    updatedAt: new Date().toISOString(),
+    isDemo: Boolean(p.isDemo),
+  }));
+
+  const closings: MonthlyClosingRecord[] = snapshot.closings.map((cl: any) => ({
+    monthKey: String(cl.monthKey || nowMonthKey),
+    isLocked: cl.isLocked !== false,
+    totalIncome: Number(cl.totalIncome || 0),
+    totalExpense: Number(cl.totalExpense || 0),
+    outstandingContributions: Number(cl.outstandingContributions || 0),
+    pendingSalaries: Number(cl.pendingSalaries || 0),
+    closingBalance: Number(cl.closingBalance || 0),
+    closedAt: null,
+    closedByName: cl.closedByName ? String(cl.closedByName) : null,
+    reopenedAt: null,
+    reopenedByName: null,
+    reopenReason: cl.reopenReason ? String(cl.reopenReason) : null,
+  }));
+
+  const totalBalance = funds.reduce((s, f) => s + f.currentBalance, 0);
+  const totalBankBalance = bankAccounts.reduce((s, b) => s + b.currentBalance, 0);
+  const totalCashBalance = Math.max(0, totalBalance - totalBankBalance);
+  const findFundBal = (id: string) => funds.find((f) => f.id === id)?.currentBalance || 0;
+
+  const approvedTxns = transactions.filter((tx) => tx.status === 'approved');
+  const monthlyIncome = approvedTxns
+    .filter((tx) => tx.monthKey === nowMonthKey && tx.type === 'income')
+    .reduce((s, tx) => s + tx.amount, 0);
+  const monthlyExpense = approvedTxns
+    .filter((tx) => tx.monthKey === nowMonthKey && tx.type === 'expense')
+    .reduce((s, tx) => s + tx.amount, 0);
+
+  const summary: DashboardSummary = {
+    totalBankBalance,
+    totalCashBalance,
+    totalBalance,
+    monthlyIncome,
+    monthlyExpense,
+    monthlyContributionsReceived: members.reduce(
+      (s, m) => s + (m.monthHistory.find((h) => h.monthKey === nowMonthKey)?.paid || 0),
+      0
+    ),
+    totalContributionsReceived: members.reduce((s, m) => s + m.totalPaid, 0),
+    totalOutstandingContributions: members.reduce((s, m) => s + m.outstandingAmount, 0),
+    outstandingMemberCount: members.filter((m) => m.outstandingAmount > 0).length,
+    totalPendingSalaries: staff.reduce((s, st) => s + st.totalPending, 0),
+    masjidBalance: findFundBal('masjid_general'),
+    madrasaBalance: findFundBal('madrasa_general'),
+    ramadanBalance: findFundBal('ramadan_fund'),
+    zakatBalance: findFundBal('zakat_fund'),
+    fitraBalance: findFundBal('fitra_fund'),
+    sadqaBalance: findFundBal('sadqa_fund'),
+    rabiUlAwwalBalance: findFundBal('rabi_ul_awwal'),
+    jumaBalance: findFundBal('juma_collection'),
+    pendingApprovalsCount: transactions.filter((tx) => tx.status === 'pending_approval').length,
+    pendingVerificationsCount: 0,
+    monthlyChart: [{ monthKey: nowMonthKey, label: nowMonthKey, income: monthlyIncome, expense: monthlyExpense }],
+    currentMonthKey: nowMonthKey,
+  };
+
+  const sRaw = snapshot.settings as Record<string, any> | null;
+  const settings: AppSettings | null = sRaw
+    ? {
+        appMainName: 'AMANAT',
+        appMainNameLocked: true,
+        committeeName: String(sRaw.committeeName || committee?.committeeName || 'AMANAT Committee'),
+        committeeAddress: String(sRaw.committeeAddress || sRaw.address || committee?.address || ''),
+        appLogoUrl: committee?.logoUrl || '/assets/amanat-logo.png',
+        defaultLanguage: (sRaw.defaultLanguage === 'hi' || sRaw.defaultLanguage === 'ur' ? sRaw.defaultLanguage : 'en'),
+        memberLoginEnabled: sRaw.memberLoginEnabled !== false,
+        autoBackupEnabled: sRaw.autoBackupEnabled !== false,
+        dualApprovalEnabled: Boolean(sRaw.dualApprovalEnabled),
+        dualApprovalLimit: Number(sRaw.dualApprovalLimit || 5000),
+        reminderDayOfMonth: Number(sRaw.reminderDayOfMonth || 5),
+        reminderFrequency:
+          sRaw.reminderFrequency === 'weekly' || sRaw.reminderFrequency === 'biweekly'
+            ? sRaw.reminderFrequency
+            : 'monthly',
+        defaultMonthlyContribution: Number(sRaw.defaultMonthlyContribution || 500),
+        hideMemberPhonesForMembers: Boolean(sRaw.hideMemberPhonesForMembers),
+        isDemoDataActive: Boolean(sRaw.isDemoDataActive),
+        lastBackupAt: null,
+      }
+    : null;
+
+  return {
+    summary,
+    funds,
+    members,
+    transactions,
+    staff,
+    bankAccounts,
+    positions,
+    closings,
+    settings,
+  };
+}
+
+
 
 
 

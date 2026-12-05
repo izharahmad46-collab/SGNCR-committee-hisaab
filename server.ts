@@ -147,7 +147,7 @@ function serializeCommitteePublic(c: CommitteeRegistryRecord) {
     committeeName: c.committeeName,
     village: c.village,
     address: c.address,
-    logoUrl: c.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png',
+    logoUrl: c.logoUrl || '/assets/amanat-logo.png',
     ownerUniqueId: c.ownerUniqueId,
     ownerName: c.ownerName,
     ownerMobile: c.ownerMobile,
@@ -232,8 +232,15 @@ ensurePrimaryOwnerRow();
 initCommitteeRegistry();
 
 async function verifyFirebaseIdToken(
-  idToken: string
-): Promise<{ localId: string; email: string; emailVerified: boolean; displayName: string }> {
+  idToken: string,
+  opts?: { allowPasswordProvider?: boolean }
+): Promise<{
+  localId: string;
+  email: string;
+  emailVerified: boolean;
+  displayName: string;
+  isPasswordProvider: boolean;
+}> {
   let firebaseApiKey = '';
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
@@ -269,8 +276,20 @@ async function verifyFirebaseIdToken(
   const acct = lookupJson.users[0];
   const email = String(acct?.email || '').trim().toLowerCase();
   const emailVerified = Boolean(acct?.emailVerified);
-  if (!email || !emailVerified) {
-    throw Object.assign(new Error('A verified Google email address is required.'), { status: 403 });
+  const providerList: Array<{ providerId?: string }> = Array.isArray(acct?.providerUserInfo)
+    ? acct.providerUserInfo
+    : [];
+  const isPasswordProvider = providerList.some((p) => p?.providerId === 'password');
+
+  if (!email) {
+    throw Object.assign(new Error('Firebase account email is required.'), { status: 403 });
+  }
+  if (!emailVerified) {
+    const allowedUnverifiedPassword =
+      Boolean(opts?.allowPasswordProvider) && isPasswordProvider && email !== PRIMARY_OWNER_EMAIL;
+    if (!allowedUnverifiedPassword) {
+      throw Object.assign(new Error('A verified Google email address is required.'), { status: 403 });
+    }
   }
 
   return {
@@ -278,6 +297,7 @@ async function verifyFirebaseIdToken(
     email,
     emailVerified,
     displayName: String(acct.displayName || email.split('@')[0]).slice(0, 100),
+    isPasswordProvider,
   };
 }
 
@@ -546,11 +566,13 @@ app.post('/api/committees/register-owner', async (req, res) => {
 
   if (firebaseIdToken && typeof firebaseIdToken === 'string') {
     try {
-      const verified = await verifyFirebaseIdToken(firebaseIdToken);
+      const verified = await verifyFirebaseIdToken(firebaseIdToken, { allowPasswordProvider: true });
       verifiedUid = verified.localId;
-      cleanEmail = verified.email;
+      if (!verified.isPasswordProvider || !verified.email.endsWith('.amanat.local') || !cleanEmail) {
+        cleanEmail = verified.email;
+      }
     } catch (err: any) {
-      res.status(err?.status || 401).json({ error: err?.message || 'Firebase Google verification failed.' });
+      res.status(err?.status || 401).json({ error: err?.message || 'Firebase authentication verification failed.' });
       return;
     }
   } else if (cleanEmail) {
@@ -567,7 +589,7 @@ app.post('/api/committees/register-owner', async (req, res) => {
   }
 
   // Handle safe logo upload or validated URL
-  let finalLogoUrl = '/assets/aistudio/1795136479317_b68e267a.png';
+  let finalLogoUrl = '/assets/amanat-logo.png';
   try {
     if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
       finalLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
@@ -620,7 +642,7 @@ app.post('/api/committees/register-owner', async (req, res) => {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
   const now = new Date();
-  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   const token = crypto.randomBytes(32).toString('hex');
 
   const ownerUser = runWithCommitteeDb(committee.committeeId, () => {
@@ -1004,7 +1026,7 @@ app.post('/api/auth/login', (req, res) => {
 
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date();
-    const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
 
     db.prepare(
       `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
@@ -1033,17 +1055,23 @@ app.post('/api/auth/login', (req, res) => {
   });
 });
 
-// ---------- FIREBASE GOOGLE AUTHENTICATION (MULTI-COMMITTEE VERIFIED VIA IDENTITY TOOLKIT) ----------
+// ---------- FIREBASE AUTHENTICATION (MULTI-COMMITTEE ISOLATED + COLD-START RESTORE) ----------
 app.post('/api/auth/firebase-login', async (req, res) => {
-  const { idToken, committeeId: requestedCommitteeIdRaw } = req.body || {};
+  const { idToken, committeeId: requestedCommitteeIdRaw, committeeBootstrap } = req.body || {};
   if (!idToken || typeof idToken !== 'string') {
     res.status(400).json({ error: 'Firebase ID token is required.' });
     return;
   }
 
-  let verifiedAccount: { localId: string; email: string; emailVerified: boolean; displayName: string };
+  let verifiedAccount: {
+    localId: string;
+    email: string;
+    emailVerified: boolean;
+    displayName: string;
+    isPasswordProvider: boolean;
+  };
   try {
-    verifiedAccount = await verifyFirebaseIdToken(idToken);
+    verifiedAccount = await verifyFirebaseIdToken(idToken, { allowPasswordProvider: true });
   } catch (err: any) {
     res.status(err?.status || 401).json({ error: err?.message || 'Firebase authentication failed.' });
     return;
@@ -1054,35 +1082,110 @@ app.post('/api/auth/firebase-login', async (req, res) => {
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
   const requestedCommitteeId = String(requestedCommitteeIdRaw || '').trim().toUpperCase();
 
-  // Route verified Firebase users strictly to their owned committee (if any), else legacy committee
+  // Helper to safely restore an owner's existing Firestore committee into local SQLite after cold start
+  function tryBootstrapCommitteeFromFirestoreMeta(boot: any): CommitteeRegistryRecord | null {
+    if (!boot || typeof boot !== 'object') return null;
+    const bootCid = String(boot.committeeId || '').trim().toUpperCase();
+    const bootOwnerUid = String(boot.ownerUid || '').trim();
+    if (!COMMITTEE_ID_REGEX.test(bootCid) || bootCid === LEGACY_COMMITTEE_ID) return null;
+    if (bootOwnerUid !== verifiedAccount.localId) return null;
+
+    const existing = getCommitteeById(bootCid);
+    if (existing) return existing;
+
+    const cleanName = String(boot.committeeName || `${verifiedAccount.displayName}'s Committee`).trim().slice(0, 200);
+    const cleanVillage = String(boot.village || 'Committee Workspace').trim().slice(0, 160);
+    const cleanAddress = String(boot.address || 'Synced from Firebase Cloud Firestore').trim().slice(0, 300);
+    const cleanLogo =
+      typeof boot.logoUrl === 'string' &&
+      (boot.logoUrl.startsWith('/assets/') ||
+        boot.logoUrl.startsWith('/api/uploads/') ||
+        boot.logoUrl.startsWith('https://firebasestorage.googleapis.com/'))
+        ? boot.logoUrl.slice(0, 500)
+        : '/assets/amanat-logo.png';
+    const rawOwnerUniqueId = String(boot.ownerUniqueId || '').trim().toUpperCase();
+    const candidateOwnerId =
+      OWNER_UNIQUE_ID_REGEX.test(rawOwnerUniqueId) && isOwnerUniqueIdAvailable(rawOwnerUniqueId)
+        ? rawOwnerUniqueId
+        : generateSuggestedOwnerId(verifiedAccount.displayName);
+
+    const restored = registerNewCommitteeOwner({
+      requestedCommitteeId: bootCid,
+      committeeName: cleanName,
+      village: cleanVillage,
+      address: cleanAddress,
+      logoUrl: cleanLogo,
+      ownerName: String(boot.ownerName || verifiedAccount.displayName).trim().slice(0, 120),
+      ownerMobile: String(boot.ownerMobile || '').trim().slice(0, 24),
+      ownerUniqueId: candidateOwnerId,
+      ownerEmail: email,
+      ownerUid: verifiedAccount.localId,
+      passwordHash: bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10),
+    });
+    return restored.committee;
+  }
+
+  // Route verified Firebase users strictly to their own isolated committee workspace
   let targetCommitteeId = LEGACY_COMMITTEE_ID;
+  let isNewOwnerCommittee = false;
+
   if (requestedCommitteeId) {
-    const c = getCommitteeById(requestedCommitteeId);
+    let c = getCommitteeById(requestedCommitteeId);
+    if (!c && committeeBootstrap && String(committeeBootstrap.committeeId || '').toUpperCase() === requestedCommitteeId) {
+      c = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
+    }
     if (!c) {
       res.status(404).json({ error: `Committee ID "${requestedCommitteeId}" not found.` });
       return;
     }
-    // Prevent another Google user from logging into someone else's newly created committee as Owner
+    // Prevent another user from logging into someone else's private committee as Owner
     if (!c.isLegacy && c.ownerUid && c.ownerUid !== verifiedAccount.localId && c.ownerEmail.toLowerCase() !== email) {
       res.status(403).json({
-        error: 'Forbidden: This Google account does not match the registered Owner of that committee.',
+        error: 'Forbidden: This Firebase account does not match the registered Owner of that committee.',
       });
       return;
     }
     targetCommitteeId = c.committeeId;
-  } else if (email === PRIMARY_OWNER_EMAIL) {
+  } else if (email === PRIMARY_OWNER_EMAIL && verifiedAccount.emailVerified) {
     targetCommitteeId = LEGACY_COMMITTEE_ID;
   } else {
     const ownedByUid = getCommitteeByOwnerUid(verifiedAccount.localId);
     const ownedByEmail = ownedByUid || getCommitteeByOwnerEmail(email);
     if (ownedByEmail) {
       targetCommitteeId = ownedByEmail.committeeId;
+    } else {
+      const bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
+      if (bootstrapped) {
+        targetCommitteeId = bootstrapped.committeeId;
+      } else {
+        const existingMemberCommittees = findLoginCommitteeIds(email);
+        if (existingMemberCommittees.length > 0) {
+          targetCommitteeId = existingMemberCommittees[0];
+        } else {
+          // Brand-new Firebase user -> provision their own private isolated Owner committee workspace
+          const ownerUniqueId = generateSuggestedOwnerId(verifiedAccount.displayName);
+          const provisioned = registerNewCommitteeOwner({
+            committeeName: `${verifiedAccount.displayName}'s Committee`,
+            village: 'My Village / Town',
+            address: 'Update committee address in Owner Control Panel',
+            logoUrl: '/assets/amanat-logo.png',
+            ownerName: verifiedAccount.displayName,
+            ownerMobile: '',
+            ownerUniqueId,
+            ownerEmail: email,
+            ownerUid: verifiedAccount.localId,
+            passwordHash: bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10),
+          });
+          targetCommitteeId = provisioned.committee.committeeId;
+          isNewOwnerCommittee = true;
+        }
+      }
     }
   }
 
   runWithCommitteeDb(targetCommitteeId, () => {
     let user: any = null;
-    if (targetCommitteeId === LEGACY_COMMITTEE_ID && email === PRIMARY_OWNER_EMAIL) {
+    if (targetCommitteeId === LEGACY_COMMITTEE_ID && email === PRIMARY_OWNER_EMAIL && verifiedAccount.emailVerified) {
       user = ensurePrimaryOwnerRow(verifiedAccount.displayName);
     } else {
       user = db.prepare(`SELECT * FROM users WHERE LOWER(firebase_email) = LOWER(?) LIMIT 1`).get(email);
@@ -1092,7 +1195,7 @@ app.post('/api/auth/firebase-login', async (req, res) => {
           user = db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get();
         }
       }
-      if (!user && targetCommitteeId === LEGACY_COMMITTEE_ID) {
+      if (!user && targetCommitteeId === LEGACY_COMMITTEE_ID && requestedCommitteeId === LEGACY_COMMITTEE_ID) {
         const fbUsername = `G-${verifiedAccount.localId.slice(0, 10).toUpperCase()}`;
         user = db.prepare(`SELECT * FROM users WHERE username = ?`).get(fbUsername);
         if (!user) {
@@ -1127,7 +1230,7 @@ app.post('/api/auth/firebase-login', async (req, res) => {
 
     const token = crypto.randomBytes(32).toString('hex');
     const now = new Date();
-    const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
 
     db.prepare(
       `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
@@ -1152,6 +1255,7 @@ app.post('/api/auth/firebase-login', async (req, res) => {
       token,
       user: serializeUserRow(user, targetCommitteeId),
       committee: committee ? serializeCommitteePublic(committee) : undefined,
+      isNewOwnerCommittee,
     });
   });
 });
@@ -1231,7 +1335,7 @@ app.post('/api/owner/claim-or-reset-password', async (req, res) => {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
   const now = new Date();
-  const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   const token = crypto.randomBytes(32).toString('hex');
 
   db.prepare(
@@ -4267,7 +4371,7 @@ app.put('/api/settings', requireAuth, requirePermission('canManageSettings'), (r
   if ('appMainName' in body || 'appMainNameLocked' in body) {
     res.status(403).json({
       error:
-        'Protected Branding Lock: Main App Name ("SGN Committee Hisaab") cannot be modified from general settings. Only the App Owner can change it via Special Owner Verification.',
+        'Protected Branding Lock: Main App Name ("AMANAT") cannot be modified from general settings. Only the App Owner can change it via Special Owner Verification.',
     });
     return;
   }
@@ -5552,6 +5656,357 @@ app.post('/api/owner/branding/app-name', requireAuth, requireOwner, async (req, 
 
   broadcastUpdate('settings');
   res.json({ ok: true, settings: after, verifiedMethod });
+});
+
+// ---------- STARTUP NON-DESTRUCTIVE FIRESTORE -> ISOLATED SQLITE HYDRATION ----------
+app.post('/api/sync/hydrate-from-firestore', requireAuth, requireAdmin, (req, res) => {
+  const body = req.body || {};
+  const settingsIn = body.settings && typeof body.settings === 'object' ? body.settings : null;
+  const fundsIn = Array.isArray(body.funds) ? body.funds.slice(0, 100) : [];
+  const membersIn = Array.isArray(body.members) ? body.members.slice(0, 2000) : [];
+  const contributionsIn = Array.isArray(body.contributions) ? body.contributions.slice(0, 8000) : [];
+  const transactionsIn = Array.isArray(body.transactions) ? body.transactions.slice(0, 3000) : [];
+  const bankAccountsIn = Array.isArray(body.bankAccounts) ? body.bankAccounts.slice(0, 50) : [];
+  const staffIn = Array.isArray(body.staff) ? body.staff.slice(0, 200) : [];
+  const positionsIn = Array.isArray(body.positions) ? body.positions.slice(0, 100) : [];
+  const closingsIn = Array.isArray(body.closings) ? body.closings.slice(0, 240) : [];
+
+  const restored = {
+    settings: 0,
+    funds: 0,
+    members: 0,
+    contributions: 0,
+    transactions: 0,
+    bankAccounts: 0,
+    staff: 0,
+    positions: 0,
+    closings: 0,
+  };
+
+  const todayISO = getTodayISO();
+  const nowISO = new Date().toISOString();
+
+  const runHydrate = db.transaction(() => {
+    // 1. Settings (preserve AMANAT branding; never revert to old legacy name)
+    if (settingsIn) {
+      const upsertSetting = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
+      const allowedKeys: Array<[string, (v: any) => string | null]> = [
+        ['committeeName', (v) => (typeof v === 'string' && v.trim().length >= 2 ? v.trim().slice(0, 200) : null)],
+        ['committeeAddress', (v) => (typeof v === 'string' && v.trim().length >= 3 ? v.trim().slice(0, 300) : null)],
+        ['defaultLanguage', (v) => (v === 'en' || v === 'hi' || v === 'ur' ? v : null)],
+        ['memberLoginEnabled', (v) => (typeof v === 'boolean' ? String(v) : null)],
+        ['autoBackupEnabled', (v) => (typeof v === 'boolean' ? String(v) : null)],
+        ['dualApprovalEnabled', (v) => (typeof v === 'boolean' ? String(v) : null)],
+        ['dualApprovalLimit', (v) => (Number.isFinite(Number(v)) && Number(v) >= 500 ? String(Number(v)) : null)],
+        ['reminderDayOfMonth', (v) => (Number.isFinite(Number(v)) ? String(Math.max(1, Math.min(28, Math.round(Number(v))))) : null)],
+        ['reminderFrequency', (v) => (v === 'monthly' || v === 'weekly' || v === 'biweekly' ? v : null)],
+        ['defaultMonthlyContribution', (v) => (Number.isFinite(Number(v)) && Number(v) >= 10 ? String(Number(v)) : null)],
+        ['hideMemberPhonesForMembers', (v) => (typeof v === 'boolean' ? String(v) : null)],
+      ];
+      for (const [k, normalize] of allowedKeys) {
+        const val = normalize(settingsIn[k]);
+        if (val !== null) {
+          upsertSetting.run(k, val);
+          restored.settings += 1;
+        }
+      }
+      if (settingsIn.committeeName || settingsIn.committeeAddress) {
+        updateCommitteeProfileInRegistry(req.user!.committeeId, {
+          committeeName: typeof settingsIn.committeeName === 'string' ? settingsIn.committeeName.trim().slice(0, 200) : undefined,
+          address: typeof settingsIn.committeeAddress === 'string' ? settingsIn.committeeAddress.trim().slice(0, 300) : undefined,
+          village: typeof settingsIn.village === 'string' ? settingsIn.village.trim().slice(0, 160) : undefined,
+        });
+      }
+    }
+
+    // 2. Funds (non-destructive insert; update opening balance only if currently 0)
+    const selectFund = db.prepare(`SELECT id, opening_balance FROM funds WHERE id = ?`);
+    const insertFund = db.prepare(
+      `INSERT OR IGNORE INTO funds (id, code, name_en, name_hi, name_ur, scope, is_restricted, restricted_rule, opening_balance, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateFundOpening = db.prepare(`UPDATE funds SET opening_balance = ? WHERE id = ?`);
+
+    fundsIn.forEach((f: any, idx: number) => {
+      const id = String(f?.id || '').trim().slice(0, 80);
+      if (!id) return;
+      const openingBal = Number.isFinite(Number(f.openingBalance)) ? Number(f.openingBalance) : 0;
+      const existing = selectFund.get(id) as { id: string; opening_balance: number } | undefined;
+      if (!existing) {
+        const code = String(f.code || id).trim().slice(0, 32) || id;
+        const scope = ['masjid', 'madrasa', 'restricted', 'general'].includes(f.scope) ? f.scope : 'general';
+        const info = insertFund.run(
+          id,
+          code,
+          String(f.nameEn || 'Fund').trim().slice(0, 120),
+          String(f.nameHi || f.nameEn || 'Fund').trim().slice(0, 120),
+          String(f.nameUr || f.nameEn || 'Fund').trim().slice(0, 120),
+          scope,
+          f.isRestricted ? 1 : 0,
+          String(f.restrictedRule || '').trim().slice(0, 300),
+          openingBal,
+          100 + idx
+        );
+        if (info.changes > 0) restored.funds += 1;
+      } else if (Number(existing.opening_balance || 0) === 0 && openingBal !== 0) {
+        updateFundOpening.run(openingBal, id);
+        restored.funds += 1;
+      }
+    });
+
+    // Ensure we know valid fund IDs for transaction FK integrity
+    const validFunds = new Set<string>(
+      (db.prepare(`SELECT id FROM funds`).all() as Array<{ id: string }>).map((r) => r.id)
+    );
+    const fallbackFundId = validFunds.has('masjid_general')
+      ? 'masjid_general'
+      : Array.from(validFunds)[0] || 'masjid_general';
+
+    // 3. Bank Accounts
+    const insertBank = db.prepare(
+      `INSERT OR IGNORE INTO bank_accounts (id, bank_name, account_name, account_number, ifsc, branch, upi_id, qr_code_url, fund_scope, opening_balance, instructions, is_active, is_demo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const b of bankAccountsIn) {
+      const id = String(b?.id || '').trim().slice(0, 80);
+      if (!id) continue;
+      const info = insertBank.run(
+        id,
+        String(b.bankName || 'Committee Bank').trim().slice(0, 120),
+        String(b.accountName || 'Committee Account').trim().slice(0, 160),
+        String(b.accountNumber || '0000').trim().slice(0, 40),
+        String(b.ifsc || '0000').trim().slice(0, 20),
+        String(b.branch || '').trim().slice(0, 120),
+        String(b.upiId || '').trim().slice(0, 120),
+        typeof b.qrCodeUrl === 'string' && !b.qrCodeUrl.startsWith('data:') ? b.qrCodeUrl.slice(0, 500) : '',
+        String(b.fundScope || 'All Funds').trim().slice(0, 120),
+        Number.isFinite(Number(b.openingBalance)) ? Number(b.openingBalance) : 0,
+        String(b.instructions || '').trim().slice(0, 500),
+        b.isActive === false ? 0 : 1,
+        b.isDemo ? 1 : 0
+      );
+      if (info.changes > 0) restored.bankAccounts += 1;
+    }
+
+    // 4. Members
+    const insertMember = db.prepare(
+      `INSERT OR IGNORE INTO members (id, member_code, full_name, phone, village, monthly_amount, joining_date, status, is_demo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    let hasNonDemoData = false;
+    for (const m of membersIn) {
+      const id = String(m?.id || '').trim().slice(0, 80);
+      if (!id) continue;
+      const isDemo = Boolean(m.isDemo);
+      if (!isDemo) hasNonDemoData = true;
+      const jDate = typeof m.joiningDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.joiningDate)
+        ? m.joiningDate
+        : todayISO;
+      const info = insertMember.run(
+        id,
+        String(m.memberCode || id).trim().slice(0, 32),
+        String(m.fullName || 'Member').trim().slice(0, 120),
+        String(m.phone || m.phoneMasked || '').trim().slice(0, 24),
+        String(m.village || '').trim().slice(0, 160),
+        Math.max(1, Number(m.monthlyAmount || 500)),
+        jDate,
+        m.status === 'inactive' ? 'inactive' : 'active',
+        isDemo ? 1 : 0
+      );
+      if (info.changes > 0) restored.members += 1;
+    }
+
+    // 5. Staff
+    const insertStaff = db.prepare(
+      `INSERT OR IGNORE INTO staff (id, name, designation, institution, fund_id, monthly_salary, joining_date, phone, status, is_demo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const st of staffIn) {
+      const id = String(st?.id || '').trim().slice(0, 80);
+      if (!id) continue;
+      const fid = validFunds.has(String(st.fundId || '')) ? String(st.fundId) : fallbackFundId;
+      const jDate = typeof st.joiningDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(st.joiningDate)
+        ? st.joiningDate
+        : todayISO;
+      const info = insertStaff.run(
+        id,
+        String(st.name || 'Staff Member').trim().slice(0, 120),
+        String(st.designation || 'Staff').trim().slice(0, 100),
+        st.institution === 'madrasa' ? 'madrasa' : 'masjid',
+        fid,
+        Math.max(1, Number(st.monthlySalary || 1000)),
+        jDate,
+        String(st.phone || '').trim().slice(0, 24),
+        st.status === 'inactive' ? 'inactive' : 'active',
+        st.isDemo ? 1 : 0
+      );
+      if (info.changes > 0) restored.staff += 1;
+    }
+
+    // 6. Committee Positions
+    const insertPos = db.prepare(
+      `INSERT OR IGNORE INTO committee_members (id, role_key, designation_en, designation_hi, designation_ur, full_name, phone, appointment_date, term_start, term_end, is_active, updated_by_name, updated_at, is_demo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const p of positionsIn) {
+      const id = String(p?.id || '').trim().slice(0, 80);
+      if (!id) continue;
+      const roleKey = ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(p.roleKey)
+        ? p.roleKey
+        : 'member';
+      const info = insertPos.run(
+        id,
+        roleKey,
+        String(p.designationEn || 'Committee Member').trim().slice(0, 120),
+        String(p.designationHi || p.designationEn || '').trim().slice(0, 120),
+        String(p.designationUr || p.designationEn || '').trim().slice(0, 120),
+        String(p.fullName || 'Committee Member').trim().slice(0, 120),
+        String(p.phone || '').trim().slice(0, 24),
+        String(p.appointmentDate || todayISO).trim().slice(0, 32),
+        String(p.termStart || todayISO).trim().slice(0, 32),
+        String(p.termEnd || todayISO).trim().slice(0, 32),
+        p.isActive === false ? 0 : 1,
+        String(p.updatedByName || 'Firebase Sync').trim().slice(0, 120),
+        nowISO,
+        p.isDemo ? 1 : 0
+      );
+      if (info.changes > 0) restored.positions += 1;
+    }
+
+    // 7. Monthly Closings
+    const insertClosing = db.prepare(
+      `INSERT OR IGNORE INTO monthly_closings (month_key, is_locked, total_income, total_expense, outstanding_contributions, pending_salaries, closing_balance, closed_at, closed_by_name, reopen_reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const cl of closingsIn) {
+      const mk = String(cl?.monthKey || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(mk)) continue;
+      const info = insertClosing.run(
+        mk,
+        cl.isLocked === false ? 0 : 1,
+        Math.max(0, Number(cl.totalIncome || 0)),
+        Math.max(0, Number(cl.totalExpense || 0)),
+        Math.max(0, Number(cl.outstandingContributions || 0)),
+        Math.max(0, Number(cl.pendingSalaries || 0)),
+        Number(cl.closingBalance || 0),
+        nowISO,
+        String(cl.closedByName || 'Firebase Sync').trim().slice(0, 120),
+        cl.reopenReason ? String(cl.reopenReason).trim().slice(0, 400) : null
+      );
+      if (info.changes > 0) restored.closings += 1;
+    }
+
+    // 8. Transactions (+ Double-Entry Ledger lines for restored approved txns)
+    const selectTxnById = db.prepare(`SELECT id FROM transactions WHERE id = ? OR txn_number = ? LIMIT 1`);
+    const insertTxn = db.prepare(
+      `INSERT OR IGNORE INTO transactions (id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id, bank_account_id, payment_method, amount, party_name, description, status, created_by, created_by_name, approved_by, approved_by_name, is_demo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const tx of transactionsIn) {
+      const id = String(tx?.id || '').trim().slice(0, 80);
+      const txnNumber = String(tx?.txnNumber || id).trim().slice(0, 48);
+      if (!id || !txnNumber) continue;
+      if (selectTxnById.get(id, txnNumber)) continue;
+
+      const amount = Number(tx.amount || 0);
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+      const isDemo = Boolean(tx.isDemo);
+      if (!isDemo) hasNonDemoData = true;
+
+      const tDate = typeof tx.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : todayISO;
+      const mKey = typeof tx.monthKey === 'string' && /^\d{4}-\d{2}$/.test(tx.monthKey) ? tx.monthKey : tDate.slice(0, 7);
+      const type = ['income', 'expense', 'transfer', 'reversal'].includes(tx.type) ? tx.type : 'income';
+      const method = ['Cash', 'UPI', 'Bank'].includes(tx.paymentMethod) ? tx.paymentMethod : 'Cash';
+      const status = ['approved', 'pending_approval', 'rejected', 'reversed'].includes(tx.status) ? tx.status : 'approved';
+      const fid = validFunds.has(String(tx.fundId || '')) ? String(tx.fundId) : fallbackFundId;
+      const targetFid = tx.targetFundId && validFunds.has(String(tx.targetFundId)) ? String(tx.targetFundId) : null;
+      const bankAccountId = tx.bankAccountId ? String(tx.bankAccountId).slice(0, 80) : null;
+
+      const info = insertTxn.run(
+        id,
+        txnNumber,
+        tDate,
+        nowISO,
+        mKey,
+        type,
+        String(tx.category || 'General').trim().slice(0, 80),
+        fid,
+        targetFid,
+        bankAccountId,
+        method,
+        amount,
+        String(tx.partyName || 'Committee Member').trim().slice(0, 160),
+        String(tx.description || '').trim().slice(0, 500),
+        status,
+        String(tx.createdBy || req.user!.id).trim().slice(0, 128),
+        String(tx.createdByName || 'Firebase Sync').trim().slice(0, 120),
+        tx.approvedBy ? String(tx.approvedBy).trim().slice(0, 128) : null,
+        tx.approvedByName ? String(tx.approvedByName).trim().slice(0, 120) : null,
+        isDemo ? 1 : 0
+      );
+      if (info.changes > 0) {
+        restored.transactions += 1;
+        if (status === 'approved') {
+          try {
+            postDoubleEntryForTransaction({
+              transactionId: id,
+              txnNumber,
+              date: tDate,
+              type: type as 'income' | 'expense' | 'transfer' | 'reversal',
+              fundId: fid,
+              targetFundId: targetFid,
+              paymentMethod: method as 'Cash' | 'UPI' | 'Bank',
+              amount,
+              memo: `${String(tx.category || 'General').trim().slice(0, 80)} - ${String(tx.partyName || 'Committee Member').trim().slice(0, 160)}`,
+            });
+          } catch {
+            // Double-entry line creation is best-effort for legacy/edge transactions
+          }
+        }
+      }
+    }
+
+    // 9. Member Contributions -> restore verified member_payments where missing
+    const memberExists = db.prepare(`SELECT id FROM members WHERE id = ?`);
+    const existingPayment = db.prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM member_payments WHERE member_id = ? AND month_key = ? AND status = 'verified'`
+    );
+    const insertMemberPayment = db.prepare(
+      `INSERT OR IGNORE INTO member_payments (id, member_id, month_key, amount, paid_date, payment_method, txn_number, status, is_demo)
+       VALUES (?, ?, ?, ?, ?, 'Cash', ?, 'verified', 0)`
+    );
+    for (const c of contributionsIn) {
+      const mId = String(c?.memberId || '').trim().slice(0, 80);
+      const mKey = String(c?.monthKey || '').trim();
+      const paidAmt = Number(c?.paidAmount || 0);
+      if (!mId || !/^\d{4}-\d{2}$/.test(mKey) || !Number.isFinite(paidAmt) || paidAmt <= 0) continue;
+      if (!memberExists.get(mId)) continue;
+      const curPaid = Number((existingPayment.get(mId, mKey) as { total: number } | undefined)?.total || 0);
+      const diff = Number((paidAmt - curPaid).toFixed(2));
+      if (diff > 0.01) {
+        const payId = `mp_fb_${mId}_${mKey}`.slice(0, 100);
+        const info = insertMemberPayment.run(
+          payId,
+          mId,
+          mKey,
+          diff,
+          typeof c.paidDate === 'string' && c.paidDate.length >= 10 ? c.paidDate.slice(0, 10) : `${mKey}-01`,
+          c.txnNumber ? String(c.txnNumber).slice(0, 48) : null
+        );
+        if (info.changes > 0) restored.contributions += 1;
+      }
+    }
+
+    if (hasNonDemoData && (restored.members > 0 || restored.transactions > 0)) {
+      db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES ('isDemoDataActive', 'false')`).run();
+    }
+
+    syncContributionsDuesForAllMembers();
+  });
+
+  runHydrate();
+  broadcastUpdate('hydrate');
+  res.json({ ok: true, restored });
 });
 
 // ---------- PHASES 2–4: MEMBER SIGNUP APPROVAL, MARRIAGE FUND & COMMITTEE CALLING ----------

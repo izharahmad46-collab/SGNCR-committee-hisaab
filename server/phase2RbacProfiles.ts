@@ -222,7 +222,7 @@ function buildUserProfilePayload(targetUser: any, viewerRole: string) {
       committeeName: settings.committeeName || committee?.committeeName || '',
       village: committee?.village || '',
       address: settings.committeeAddress || committee?.address || '',
-      logoUrl: settings.appLogoUrl || committee?.logoUrl || '/assets/aistudio/1795136479317_b68e267a.png',
+      logoUrl: settings.appLogoUrl || committee?.logoUrl || '/assets/amanat-logo.png',
     },
     allowMemberPhotoChange: Boolean(settings.allowMemberPhotoChange),
     canEditPhoto: isOwnerRole(viewerRole) || Boolean(settings.allowMemberPhotoChange),

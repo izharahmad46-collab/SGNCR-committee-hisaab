@@ -713,6 +713,173 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "CommitteeTenantFund": {
+      "title": "CommitteeTenantFund",
+      "description": "Owner-isolated virtual fund ledger scoped strictly to a specific committee and ownerUid.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameHi": { "type": "string", "maxLength": 120 },
+        "nameUr": { "type": "string", "maxLength": 120 },
+        "scope": { "type": "string", "enum": ["masjid", "madrasa", "restricted", "general"] },
+        "isRestricted": { "type": "boolean" },
+        "restrictedRule": { "type": "string", "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 400 },
+        "isActive": { "type": "boolean" },
+        "openingBalance": { "type": "number" },
+        "totalIncome": { "type": "number", "minimum": 0 },
+        "totalExpense": { "type": "number", "minimum": 0 },
+        "transfersIn": { "type": "number", "minimum": 0 },
+        "transfersOut": { "type": "number", "minimum": 0 },
+        "currentBalance": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "code", "nameEn", "scope", "isRestricted", "openingBalance", "totalIncome", "totalExpense", "transfersIn", "transfersOut", "currentBalance", "updatedAt"]
+    },
+    "CommitteeTenantTransaction": {
+      "title": "CommitteeTenantTransaction",
+      "description": "Owner-isolated financial transaction record scoped strictly to a specific committee and ownerUid.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "txnNumber": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "monthKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "type": { "type": "string", "enum": ["income", "expense", "transfer", "reversal"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "fundId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetFundId": { "type": "string", "maxLength": 80 },
+        "bankAccountId": { "type": "string", "maxLength": 80 },
+        "memberId": { "type": "string", "maxLength": 80 },
+        "paymentMethod": { "type": "string", "enum": ["Cash", "UPI", "Bank"] },
+        "amount": { "type": "number", "minimum": 0.01, "maximum": 100000000 },
+        "partyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["approved", "pending_approval", "rejected", "reversed"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "approvedByName": { "type": "string", "maxLength": 120 },
+        "isDemo": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "txnNumber", "date", "monthKey", "type", "category", "fundId", "paymentMethod", "amount", "partyName", "status", "createdBy", "createdByName", "isDemo", "createdAt", "updatedAt"]
+    },
+    "CommitteeTenantContribution": {
+      "title": "CommitteeTenantContribution",
+      "description": "Owner-isolated monthly member contribution ledger record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "memberCode": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "memberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "monthKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "expectedAmount": { "type": "number", "minimum": 1, "maximum": 1000000 },
+        "paidAmount": { "type": "number", "minimum": 0, "maximum": 1000000 },
+        "remainingAmount": { "type": "number", "minimum": 0, "maximum": 1000000 },
+        "status": { "type": "string", "enum": ["paid", "partial", "unpaid", "overdue"] },
+        "paidDate": { "type": "string", "maxLength": 32 },
+        "txnNumber": { "type": "string", "maxLength": 48 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "memberId", "memberCode", "memberName", "monthKey", "expectedAmount", "paidAmount", "remainingAmount", "status", "updatedAt"]
+    },
+    "CommitteeTenantBankAccount": {
+      "title": "CommitteeTenantBankAccount",
+      "description": "Owner-isolated committee bank account and UPI details.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bankName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "accountName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "accountNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "ifsc": { "type": "string", "minLength": 4, "maxLength": 20 },
+        "branch": { "type": "string", "maxLength": 120 },
+        "upiId": { "type": "string", "maxLength": 120 },
+        "qrCodeUrl": { "type": "string", "maxLength": 500 },
+        "fundScope": { "type": "string", "maxLength": 120 },
+        "openingBalance": { "type": "number" },
+        "currentBalance": { "type": "number" },
+        "instructions": { "type": "string", "maxLength": 500 },
+        "isActive": { "type": "boolean" },
+        "isDemo": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "bankName", "accountName", "accountNumber", "ifsc", "openingBalance", "currentBalance", "isActive", "isDemo", "updatedAt"]
+    },
+    "CommitteeTenantStaff": {
+      "title": "CommitteeTenantStaff",
+      "description": "Owner-isolated Imam and teacher staff salary record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "designation": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "institution": { "type": "string", "enum": ["masjid", "madrasa"] },
+        "fundId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "monthlySalary": { "type": "number", "minimum": 1, "maximum": 1000000 },
+        "joiningDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "totalPayable": { "type": "number", "minimum": 0 },
+        "totalPaid": { "type": "number", "minimum": 0 },
+        "totalPending": { "type": "number", "minimum": 0 },
+        "isDemo": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "name", "designation", "institution", "fundId", "monthlySalary", "joiningDate", "status", "totalPayable", "totalPaid", "totalPending", "isDemo", "updatedAt"]
+    },
+    "CommitteeTenantPosition": {
+      "title": "CommitteeTenantPosition",
+      "description": "Owner-isolated committee office bearer record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "roleTitle": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phoneMasked": { "type": "string", "maxLength": 32 },
+        "tenureStart": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "tenureEnd": { "type": "string", "maxLength": 16 },
+        "isCurrent": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "committeeId", "ownerUid", "roleTitle", "fullName", "tenureStart", "isCurrent", "updatedAt"]
+    },
+    "CommitteeTenantMonthlyClosing": {
+      "title": "CommitteeTenantMonthlyClosing",
+      "description": "Owner-isolated monthly closing ledger lock record.",
+      "type": "object",
+      "properties": {
+        "monthKey": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "isLocked": { "type": "boolean" },
+        "totalIncome": { "type": "number", "minimum": 0 },
+        "totalExpense": { "type": "number", "minimum": 0 },
+        "outstandingContributions": { "type": "number", "minimum": 0 },
+        "pendingSalaries": { "type": "number", "minimum": 0 },
+        "closingBalance": { "type": "number" },
+        "closedByName": { "type": "string", "maxLength": 120 },
+        "reopenReason": { "type": "string", "maxLength": 400 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["monthKey", "committeeId", "ownerUid", "isLocked", "totalIncome", "totalExpense", "outstandingContributions", "pendingSalaries", "closingBalance", "updatedAt"]
     }
   },
   "firestore": {
@@ -823,6 +990,34 @@
     "/committees/{committeeId}/user_profiles/{userId}": {
       "schema": { "$ref": "#/entities/CommitteeUserProfile" },
       "description": "Phase 2 private Individual User Profiles with strict Member privacy isolation and Owner-controlled role & status governance."
+    },
+    "/committees/{committeeId}/funds/{fundId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantFund" },
+      "description": "Owner-isolated virtual fund ledgers for a specific committee."
+    },
+    "/committees/{committeeId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantTransaction" },
+      "description": "Owner-isolated financial transactions for a specific committee."
+    },
+    "/committees/{committeeId}/contributions/{contributionId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantContribution" },
+      "description": "Owner-isolated monthly member contributions for a specific committee."
+    },
+    "/committees/{committeeId}/bank_accounts/{bankId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantBankAccount" },
+      "description": "Owner-isolated bank & UPI accounts for a specific committee."
+    },
+    "/committees/{committeeId}/salaries/{salaryId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantStaff" },
+      "description": "Owner-isolated staff salary ledgers for a specific committee."
+    },
+    "/committees/{committeeId}/committee_members/{positionId}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantPosition" },
+      "description": "Owner-isolated committee office bearers for a specific committee."
+    },
+    "/committees/{committeeId}/monthly_closings/{monthKey}": {
+      "schema": { "$ref": "#/entities/CommitteeTenantMonthlyClosing" },
+      "description": "Owner-isolated monthly accounting closings for a specific committee."
     }
   }
 }

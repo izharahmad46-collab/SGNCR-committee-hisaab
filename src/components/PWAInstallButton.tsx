@@ -55,7 +55,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         disabled={installing}
         onClick={handleClick}
         className={buttonClasses}
-        title="Install S.G.N Committee Hisaab on your device"
+        title="Install AMANAT on your device"
       >
         <Download className="w-3.5 h-3.5 shrink-0" />
         <span>{installing ? 'Installing...' : label}</span>
@@ -71,7 +71,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 </div>
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                    {lang === 'hi' ? 'S.G.N Committee Hisaab इंस्टॉल करें' : 'Install S.G.N Committee Hisaab'}
+                    {lang === 'hi'
+                      ? 'AMANAT (अमानत) इंस्टॉल करें'
+                      : lang === 'ur'
+                      ? 'امانت (AMANAT) انسٹال کریں'
+                      : 'Install AMANAT'}
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
                     {isIOS ? 'iPhone / iPad (Safari)' : isAndroid ? 'Android (Google Chrome)' : 'Chrome / Edge App'}

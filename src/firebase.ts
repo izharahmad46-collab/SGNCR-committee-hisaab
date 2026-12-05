@@ -1,18 +1,30 @@
 import { deleteApp, initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
   inMemoryPersistence,
   onAuthStateChanged,
   sendPasswordResetEmail,
   setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   updateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -24,12 +36,105 @@ const configuredFirestoreDatabaseId =
   (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
   DEFAULT_FIRESTORE_DATABASE_ID;
 
-export const db = getFirestore(app, configuredFirestoreDatabaseId);
+// Enable Firestore Offline Persistence (IndexedDB persistentLocalCache + multi-tab sync)
+// so data stays saved locally during temporary internet drops and syncs automatically to Cloud Firestore.
+function initPersistentFirestore(): { db: Firestore; offlinePersistenceEnabled: boolean } {
+  try {
+    const instance = initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      configuredFirestoreDatabaseId
+    );
+    return { db: instance, offlinePersistenceEnabled: true };
+  } catch {
+    try {
+      const singleTabInstance = initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache(),
+        },
+        configuredFirestoreDatabaseId
+      );
+      return { db: singleTabInstance, offlinePersistenceEnabled: true };
+    } catch {
+      try {
+        const memInstance = initializeFirestore(
+          app,
+          { localCache: memoryLocalCache() },
+          configuredFirestoreDatabaseId
+        );
+        return { db: memInstance, offlinePersistenceEnabled: false };
+      } catch {
+        return {
+          db: getFirestore(app, configuredFirestoreDatabaseId),
+          offlinePersistenceEnabled: false,
+        };
+      }
+    }
+  }
+}
+
+const firestoreInit = initPersistentFirestore();
+export const db: Firestore = firestoreInit.db;
+export const FIRESTORE_OFFLINE_PERSISTENCE_ENABLED = firestoreInit.offlinePersistenceEnabled;
 export const auth = getAuth(app);
 export const functions = getFunctions(app, 'us-central1');
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+// Permanently enable browserLocalPersistence so Firebase Auth survives page reloads,
+// tab restarts, PWA relaunches, and Render/container server restarts.
+export const firebasePersistenceReady: Promise<void> = setPersistence(auth, browserLocalPersistence).catch(
+  async () => {
+    try {
+      await setPersistence(auth, indexedDBLocalPersistence);
+    } catch {
+      // Restricted browser storage fallback — default SDK persistence remains active
+    }
+  }
+);
+
+/**
+ * Waits until Firebase Auth has finished restoring any persisted session from
+ * browserLocalPersistence / IndexedDB before the app decides whether the user is signed out.
+ */
+export async function waitForInitialFirebaseAuth(timeoutMs = 6000): Promise<FirebaseUser | null> {
+  await firebasePersistenceReady;
+  if (typeof (auth as any).authStateReady === 'function') {
+    try {
+      await Promise.race([
+        (auth as any).authStateReady(),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
+      return auth.currentUser;
+    } catch {
+      // Fall through to onAuthStateChanged listener
+    }
+  }
+  return new Promise<FirebaseUser | null>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        unsub();
+        resolve(auth.currentUser);
+      }
+    }, timeoutMs);
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        unsub();
+        resolve(fbUser);
+      }
+    });
+  });
+}
 
 // Configured Google Chat Workspace OAuth scopes (user-delegated scopes registered on the OAuth brand)
 export const GOOGLE_CHAT_SCOPES: string[] = [
@@ -164,8 +269,85 @@ export function handleFirestoreError(
 }
 
 export async function signInWithGoogle(): Promise<FirebaseUser> {
+  await firebasePersistenceReady;
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
+}
+
+/**
+ * Deterministic synthetic email for custom Owner IDs when an owner registers
+ * without a personal email address (used ONLY if Email/Password Auth is enabled).
+ */
+export function buildOwnerAuthEmail(ownerUniqueId: string, providedEmail?: string): string {
+  const cleanEmail = String(providedEmail || '').trim().toLowerCase();
+  if (cleanEmail && /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(cleanEmail)) {
+    return cleanEmail;
+  }
+  const slug = String(ownerUniqueId || 'owner')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return `${slug || 'owner'}@owners.amanat.app`;
+}
+
+/**
+ * Optionally registers a new Owner's credentials in Firebase Authentication
+ * under browserLocalPersistence. Returns null cleanly if Email/Password auth
+ * is not enabled in Firebase Console (never blocks local Owner registration).
+ */
+export async function tryRegisterOwnerFirebaseEmailPassword(params: {
+  ownerUniqueId: string;
+  password: string;
+  fullName: string;
+  email?: string;
+}): Promise<{ user: FirebaseUser; idToken: string } | null> {
+  const authEmail = buildOwnerAuthEmail(params.ownerUniqueId, params.email);
+  try {
+    await firebasePersistenceReady;
+    const cred = await createUserWithEmailAndPassword(auth, authEmail, params.password);
+    try {
+      await updateProfile(cred.user, { displayName: params.fullName.trim().slice(0, 120) });
+    } catch {
+      // Non-fatal
+    }
+    const idToken = await cred.user.getIdToken(true);
+    return { user: cred.user, idToken };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'auth/email-already-in-use') {
+      try {
+        const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
+        const idToken = await cred.user.getIdToken(true);
+        return { user: cred.user, idToken };
+      } catch {
+        return null;
+      }
+    }
+    // Gracefully fall back if Email/Password provider is disabled in Firebase Console
+    return null;
+  }
+}
+
+/**
+ * Optionally signs an existing Owner into Firebase Authentication using their
+ * Owner ID / email + password so browserLocalPersistence keeps them signed in.
+ */
+export async function trySignInOwnerFirebaseEmailPassword(params: {
+  loginId: string;
+  password: string;
+  email?: string;
+}): Promise<{ user: FirebaseUser; idToken: string } | null> {
+  const authEmail = buildOwnerAuthEmail(params.loginId, params.email);
+  try {
+    await firebasePersistenceReady;
+    const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
+    const idToken = await cred.user.getIdToken(true);
+    return { user: cred.user, idToken };
+  } catch {
+    return null;
+  }
 }
 
 export const GOOGLE_CHAT_CONSOLE_URL = `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${FIREBASE_PROJECT_ID}`;
@@ -191,6 +373,7 @@ export function initGoogleChatAuth(
 
 export async function signInWithGoogleChat(): Promise<{ user: FirebaseUser; accessToken: string }> {
   try {
+    await firebasePersistenceReady;
     isSigningInGoogleChat = true;
     const result = await signInWithPopup(auth, googleChatProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);

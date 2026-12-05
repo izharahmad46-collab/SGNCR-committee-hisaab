@@ -1,9 +1,10 @@
 import type { Language, NumeralSystem } from '../types';
 
-export const APP_MAIN_NAME = 'SGN Committee Hisaab';
+export const APP_MAIN_NAME = 'AMANAT';
+export const APP_MAIN_NAME_UR = 'امانت';
 export const COMMITTEE_TITLE = 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom';
 export const COMMITTEE_ADDRESS = 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand – 825109, India.';
-export const COMMITTEE_LOGO_URL = '/assets/aistudio/1795136479317_b68e267a.png';
+export const COMMITTEE_LOGO_URL = '/assets/amanat-logo.png';
 
 const DEVANAGARI_DIGITS = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
 
@@ -36,7 +37,7 @@ export function formatMonthKey(monthKey: string, lang: Language = 'en', numeralS
 
 export const TRANSLATIONS: Record<Language, Record<string, string>> = {
   en: {
-    appNameShort: 'S.G.N Committee',
+    appNameShort: 'AMANAT',
     tagline: 'Transparent Accounting · Strong Community',
     demoBanner: 'DEMO DATA MODE — Balances shown below are sample demonstration records, not real committee funds.',
     memberLogin: 'Member Login',
@@ -159,7 +160,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     uploadOfficialQrLabel: 'Upload Official Bank UPI QR Code Image',
   },
   hi: {
-    appNameShort: 'एस.जी.एन कमेटी',
+    appNameShort: 'अमानत (AMANAT)',
     tagline: 'पारदर्शी हिसाब · मज़बूत कमेटी',
     demoBanner: 'डेमो डेटा मोड — नीचे दिखाए गए बैलेंस केवल उदाहरण हैं, वास्तविक कमेटी खाता नहीं हैं।',
     memberLogin: 'सदस्य लॉगिन',
@@ -279,7 +280,7 @@ export const TRANSLATIONS: Record<Language, Record<string, string>> = {
     uploadOfficialQrLabel: 'आधिकारिक बैंक UPI QR कोड अपलोड/बदलें',
   },
   ur: {
-    appNameShort: 'ایس جی این کمیٹی',
+    appNameShort: 'امانت',
     tagline: 'شفاف حساب کتاب · مضبوط کمیٹی',
     demoBanner: 'ڈیمو ڈیٹا موڈ — نیچے دکھائے گئے بیلنس صرف نمونے کے طور پر ہیں، اصل کمیٹی اکاؤنٹ نہیں۔',
     memberLogin: 'ممبر لاگ ان',

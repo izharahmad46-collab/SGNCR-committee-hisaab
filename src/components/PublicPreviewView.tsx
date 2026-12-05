@@ -151,14 +151,14 @@ export const PublicPreviewView: React.FC<PublicPreviewViewProps> = ({
         <div className="max-w-6xl mx-auto px-4 sm:px-6 min-h-[64px] py-2.5 flex items-center justify-between gap-3">
           {/* Zone 1: Generic Platform Brand + DEMO mark */}
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-full bg-white p-0.5 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+            <div className="w-11 h-11 rounded-xl flex items-center justify-center shrink-0">
               {!logoError ? (
                 <img
                   src={COMMITTEE_LOGO_URL}
-                  alt={APP_MAIN_NAME}
+                  alt={`${APP_MAIN_NAME} (امانت)`}
                   referrerPolicy="no-referrer"
                   onError={() => setLogoError(true)}
-                  className="w-full h-full object-contain rounded-full"
+                  className="w-full h-full object-contain rounded-xl"
                 />
               ) : (
                 <ShieldCheck className="w-6 h-6 text-[#0B4F32]" />
@@ -166,8 +166,11 @@ export const PublicPreviewView: React.FC<PublicPreviewViewProps> = ({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="text-sm sm:text-base font-bold text-[#0B4F32] dark:text-emerald-400 truncate">
+                <span className="text-sm sm:text-base font-extrabold tracking-wide text-[#0B4F32] dark:text-emerald-400 truncate">
                   {APP_MAIN_NAME}
+                </span>
+                <span className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 shrink-0" dir="rtl">
+                  امانت
                 </span>
                 <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 shrink-0">
                   DEMO
@@ -429,7 +432,7 @@ export const PublicPreviewView: React.FC<PublicPreviewViewProps> = ({
                 ? 'आपकी कमिटी के लिए यह ऐप क्यों उपयोगी है?'
                 : lang === 'ur'
                 ? 'یہ ایپ آپ کی کمیٹی کے لیے کیوں مفید ہے؟'
-                : 'Why Committees Trust SGN Committee Hisaab'}
+                : 'Why Committees Trust AMANAT'}
             </h2>
             <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
               {lang === 'hi'

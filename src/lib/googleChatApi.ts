@@ -336,7 +336,7 @@ export function buildCommitteeDigestText(params: {
     `• Pending Approvals: ${summary.pendingApprovalsCount} | Pending UPI Verifications: ${summary.pendingVerificationsCount}`,
     topFunds ? `\n*Key Fund Balances:*\n${topFunds}` : '',
     '',
-    `Shared from S.G.N Committee Hisaab by ${senderName}`,
+    `Shared from AMANAT (امانت) by ${senderName}`,
   ]
     .filter((line) => line !== undefined)
     .join('\n')

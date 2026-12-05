@@ -18,9 +18,18 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
-import { signInWithGoogle, triggerFirebasePasswordResetEmail } from '../firebase';
-import { ensureFirebaseUserProfile } from '../lib/firestoreSync';
-import type { AuthUser, CommitteeProfile, Language } from '../types';
+import {
+  auth,
+  signInWithGoogle,
+  triggerFirebasePasswordResetEmail,
+  trySignInOwnerFirebaseEmailPassword,
+} from '../firebase';
+import {
+  ensureFirebaseUserProfile,
+  fetchOwnedCommitteesFromFirestore,
+  registerCommitteeInFirestore,
+} from '../lib/firestoreSync';
+import { isOwnerRole, type AuthUser, type CommitteeProfile, type Language } from '../types';
 import { APP_MAIN_NAME, COMMITTEE_TITLE, COMMITTEE_ADDRESS, COMMITTEE_LOGO_URL, t } from '../i18n/translations';
 import { PWAInstallButton } from './PWAInstallButton';
 import { OwnerRegistrationWizard } from './OwnerRegistrationWizard';
@@ -127,6 +136,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       if (res.token && res.user) {
         setAuthToken(res.token);
+        if (isOwnerRole(res.user.role) && !auth.currentUser) {
+          void trySignInOwnerFirebaseEmailPassword({
+            loginId: username,
+            password,
+            email: res.user.firebaseEmail || undefined,
+          });
+        }
         onLoginSuccess(res.user, res.committee);
       }
     } catch (err: any) {
@@ -154,20 +170,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const fbUser = await signInWithGoogle();
       await ensureFirebaseUserProfile(fbUser);
-      const idToken = await fbUser.getIdToken();
-      const res = await apiRequest<{ token?: string; user?: AuthUser; committee?: CommitteeProfile }>(
-        '/api/auth/firebase-login',
-        {
-          method: 'POST',
-          skipAuth: true,
-          body: {
-            idToken,
-            committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
-          },
-        }
-      );
+      const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser).catch(() => []);
+      const idToken = await fbUser.getIdToken(true);
+      const res = await apiRequest<{
+        token?: string;
+        user?: AuthUser;
+        committee?: CommitteeProfile;
+        isNewOwnerCommittee?: boolean;
+      }>('/api/auth/firebase-login', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          idToken,
+          committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
+          committeeBootstrap: ownedCommittees[0] || undefined,
+        },
+      });
       if (res.token && res.user) {
         setAuthToken(res.token);
+        if (res.isNewOwnerCommittee && res.committee) {
+          await registerCommitteeInFirestore(res.committee, fbUser).catch(() => {});
+        }
         onLoginSuccess(res.user, res.committee);
       }
     } catch (err: any) {
@@ -308,24 +331,29 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
             <div className="relative z-10">
               <div className="flex items-center gap-4 mb-6">
-                <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-white p-1.5 shadow-md flex items-center justify-center shrink-0">
+                <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl flex items-center justify-center shrink-0 drop-shadow-lg">
                   {!logoError ? (
                     <img
                       src={effectiveLogoUrl}
-                      alt={effectiveCommitteeTitle}
+                      alt={`${effectiveAppMainName} (امانت)`}
                       referrerPolicy="no-referrer"
                       onError={() => setLogoError(true)}
-                      className="w-full h-full object-contain rounded-full"
+                      className="w-full h-full object-contain rounded-2xl"
                     />
                   ) : (
-                    <ShieldCheck className="w-12 h-12 text-[#0B4F32]" />
+                    <ShieldCheck className="w-12 h-12 text-amber-200" />
                   )}
                 </div>
                 <div>
-                  <div className="text-xs font-bold uppercase tracking-widest text-amber-200">
-                    {effectiveAppMainName}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-lg sm:text-xl font-extrabold uppercase tracking-wider text-amber-200">
+                      {effectiveAppMainName}
+                    </span>
+                    <span className="text-base sm:text-lg font-bold text-white/95" dir="rtl">
+                      امانت
+                    </span>
                   </div>
-                  <div className="text-[11px] text-emerald-100/80 mt-0.5">
+                  <div className="text-[11px] text-emerald-100/85 mt-0.5">
                     Protected Committee Accounting System
                   </div>
                 </div>

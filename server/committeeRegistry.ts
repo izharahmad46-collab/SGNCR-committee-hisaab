@@ -143,7 +143,7 @@ export function initCommitteeRegistry(): void {
   const legacyName = legacySettings.committeeName || COMMITTEE_NAME;
   const legacyAddress = legacySettings.committeeAddress || COMMITTEE_ADDRESS;
   const legacyVillage = legacySettings.committeeVillage || 'Ragdih, Chalkusha, Hazaribagh';
-  const legacyLogo = legacySettings.appLogoUrl || '/assets/aistudio/1795136479317_b68e267a.png';
+  const legacyLogo = legacySettings.appLogoUrl || '/assets/amanat-logo.png';
   const legacyOwnerId = legacyOwner?.id || 'usr_owner_primary';
   const legacyOwnerUniqueId = legacyOwner?.username || PRIMARY_OWNER_EMAIL;
   const legacyOwnerName = legacyOwner?.full_name || 'App Owner / Super Admin';
@@ -428,6 +428,7 @@ export function findLoginCommitteeIds(loginKey: string, explicitCommitteeId?: st
 }
 
 export function registerNewCommitteeOwner(params: {
+  requestedCommitteeId?: string;
   committeeName: string;
   village: string;
   address: string;
@@ -439,7 +440,16 @@ export function registerNewCommitteeOwner(params: {
   ownerUid: string | null;
   passwordHash: string;
 }): { committee: CommitteeRegistryRecord; ownerUserId: string } {
-  const committeeId = generateUniqueCommitteeId(params.village);
+  const cleanRequested = String(params.requestedCommitteeId || '')
+    .trim()
+    .toUpperCase();
+  const committeeId =
+    cleanRequested &&
+    cleanRequested !== LEGACY_COMMITTEE_ID &&
+    /^CMT-[A-Z0-9-]{4,42}$/.test(cleanRequested) &&
+    !getCommitteeById(cleanRequested)
+      ? cleanRequested
+      : generateUniqueCommitteeId(params.village);
   const dbFile = `${committeeId}.db`;
   const dbPath = path.resolve(COMMITTEES_DIR, dbFile);
   if (!dbPath.startsWith(COMMITTEES_DIR + path.sep)) {
