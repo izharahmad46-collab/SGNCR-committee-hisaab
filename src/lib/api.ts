@@ -27,6 +27,13 @@ export interface ApiMutationEvent {
 type ApiMutationListener = (event: ApiMutationEvent) => void;
 const mutationListeners = new Set<ApiMutationListener>();
 
+type CloudCommitHook = (event: ApiMutationEvent) => Promise<void>;
+let activeCloudCommitHook: CloudCommitHook | null = null;
+
+type ServerRestartListener = (prevBootId: string, nextBootId: string) => void;
+const serverRestartListeners = new Set<ServerRestartListener>();
+let lastKnownServerBootId: string | null = null;
+
 export function subscribeToApiMutations(listener: ApiMutationListener): () => void {
   mutationListeners.add(listener);
   return () => {
@@ -34,9 +41,38 @@ export function subscribeToApiMutations(listener: ApiMutationListener): () => vo
   };
 }
 
+/**
+ * Registers an AWAITED Cloud-First persistence hook invoked before apiRequest()
+ * resolves on every successful data mutation. If this hook throws, apiRequest()
+ * rejects so the UI NEVER displays a false "Saved Successfully" message.
+ */
+export function registerCloudCommitHook(hook: CloudCommitHook | null): () => void {
+  activeCloudCommitHook = hook;
+  return () => {
+    if (activeCloudCommitHook === hook) {
+      activeCloudCommitHook = null;
+    }
+  };
+}
+
+/**
+ * Subscribes to mid-session server restarts detected via the X-Server-Boot-Id header
+ * (e.g. Render container recycle/redeploy while the app tab stays open).
+ */
+export function subscribeToServerRestart(listener: ServerRestartListener): () => void {
+  serverRestartListeners.add(listener);
+  return () => {
+    serverRestartListeners.delete(listener);
+  };
+}
+
+export function getLastKnownServerBootId(): string | null {
+  return lastKnownServerBootId;
+}
+
 export async function apiRequest<T = any>(
   path: string,
-  options: { method?: string; body?: unknown; skipAuth?: boolean } = {}
+  options: { method?: string; body?: unknown; skipAuth?: boolean; skipCloudCommit?: boolean } = {}
 ): Promise<T> {
   const method = String(options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
@@ -53,6 +89,24 @@ export async function apiRequest<T = any>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  // Detect server restart / Render redeploy mid-session immediately
+  const bootId = res.headers.get('x-server-boot-id');
+  if (bootId) {
+    if (lastKnownServerBootId && lastKnownServerBootId !== bootId) {
+      const prev = lastKnownServerBootId;
+      lastKnownServerBootId = bootId;
+      serverRestartListeners.forEach((fn) => {
+        try {
+          fn(prev, bootId);
+        } catch {
+          // Listener errors must never break request handling
+        }
+      });
+    } else if (!lastKnownServerBootId) {
+      lastKnownServerBootId = bootId;
+    }
+  }
+
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : await res.text();
 
@@ -63,9 +117,13 @@ export async function apiRequest<T = any>(
     throw err;
   }
 
-  // Notify Cloud-First Firestore listeners immediately on every successful data mutation
+  // Await Cloud-First Firestore commit BEFORE resolving data mutations so UI only confirms
+  // success after persistent cloud database storage succeeds!
   if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
     const evt: ApiMutationEvent = { method, path, body: options.body, response: data };
+    if (!options.skipCloudCommit && activeCloudCommitHook) {
+      await activeCloudCommitHook(evt);
+    }
     mutationListeners.forEach((fn) => {
       try {
         fn(evt);

@@ -5,7 +5,9 @@ import fs from 'fs';
 import path from 'path';
 import { AsyncLocalStorage } from 'async_hooks';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 export const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 export const COMMITTEES_DIR = path.resolve(DATA_DIR, 'committees');
@@ -998,9 +1000,16 @@ export function syncContributionsDuesForAllMembers(upToMonthKey?: string): { gen
 }
 
 export function seedInitialDemoData(forceReset = false): void {
-  // Check if DB has migrated schema version; if old 2-bank/₹10k schema existed, migrate cleanly once
+  // Check if DB is completely uninitialized; NEVER wipe or overwrite real committee data unless forceReset=true
   const settingsCount = (db.prepare(`SELECT COUNT(*) as c FROM app_settings`).get() as { c: number }).c;
-  const shouldBootstrap = settingsCount === 0 || forceReset;
+  const isDemoRow = db
+    .prepare(`SELECT value FROM app_settings WHERE key = 'isDemoDataActive'`)
+    .get() as { value: string } | undefined;
+  const realMembersCount = (db.prepare(`SELECT COUNT(*) as c FROM members WHERE is_demo = 0`).get() as { c: number }).c;
+  const realTxnsCount = (db.prepare(`SELECT COUNT(*) as c FROM transactions WHERE is_demo = 0`).get() as { c: number }).c;
+  const realMeetingsCount = (db.prepare(`SELECT COUNT(*) as c FROM committee_meetings`).get() as { c: number }).c;
+  const hasRealData = realMembersCount > 0 || realTxnsCount > 0 || realMeetingsCount > 0 || isDemoRow?.value === 'false';
+  const shouldBootstrap = forceReset || (settingsCount === 0 && !hasRealData);
 
   if (!shouldBootstrap) {
     // Always make sure monthly dues exist for current month without duplicates
@@ -2055,6 +2064,40 @@ export function ensurePhase2to4Tables(targetDb: Database.Database = getActiveDb(
 
     CREATE INDEX IF NOT EXISTS idx_call_logs_started
       ON call_logs(started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS committee_meetings (
+      id TEXT PRIMARY KEY,
+      committee_id TEXT NOT NULL,
+      village TEXT NOT NULL DEFAULT '',
+      meeting_date TEXT NOT NULL,
+      location TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      decisions TEXT NOT NULL DEFAULT '',
+      resolutions_passed TEXT NOT NULL DEFAULT '',
+      rules_passed TEXT NOT NULL DEFAULT '',
+      next_meeting_date TEXT NOT NULL DEFAULT '',
+      details TEXT NOT NULL DEFAULT '',
+      photo_url TEXT NOT NULL DEFAULT '',
+      is_important INTEGER NOT NULL DEFAULT 1,
+      posted_by_id TEXT NOT NULL,
+      posted_by_name TEXT NOT NULL,
+      posted_by_role TEXT NOT NULL DEFAULT 'admin_main',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_committee_meetings_date
+      ON committee_meetings(committee_id, meeting_date DESC, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS meeting_notice_dismissals (
+      user_id TEXT NOT NULL,
+      meeting_id TEXT NOT NULL,
+      dismissed_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, meeting_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_meeting_dismissals_user
+      ON meeting_notice_dismissals(user_id);
   `);
 
   // Phase 2 RBAC & Individual Profile columns on users (strictly additive & idempotent)

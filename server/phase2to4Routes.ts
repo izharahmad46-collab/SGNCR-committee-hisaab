@@ -520,19 +520,8 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
   // PHASE 3: DEDICATED MARRIAGE FUND (COLLECTION & PAYOUT LEDGER)
   // ===========================================================================
 
-  app.get('/api/marriage-fund', requireAuth, (req: any, res) => {
-    const settings = getAppSettings();
-    const isMemberViewer = !isAdminRole(req.user.role);
-    const hidePhones = isMemberViewer && Boolean(settings.hideMemberPhonesForMembers);
-
-    const rows = db
-      .prepare(
-        `SELECT * FROM marriage_fund_entries
-         ORDER BY date DESC, created_at DESC`
-      )
-      .all() as any[];
-
-    const entries = rows.map((r) => ({
+  function serializeMarriageFundRow(r: any, hidePhones = false) {
+    return {
       id: r.id,
       receiptNo: r.receipt_no,
       entryType: r.entry_type as 'collection' | 'payout',
@@ -555,7 +544,22 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
       approvedAt: r.approved_at || null,
       rejectionReason: r.rejection_reason || '',
       createdAt: r.created_at,
-    }));
+    };
+  }
+
+  app.get('/api/marriage-fund', requireAuth, (req: any, res) => {
+    const settings = getAppSettings();
+    const isMemberViewer = !isAdminRole(req.user.role);
+    const hidePhones = isMemberViewer && Boolean(settings.hideMemberPhonesForMembers);
+
+    const rows = db
+      .prepare(
+        `SELECT * FROM marriage_fund_entries
+         ORDER BY date DESC, created_at DESC`
+      )
+      .all() as any[];
+
+    const entries = rows.map((r) => serializeMarriageFundRow(r, hidePhones));
 
     const summary = computeMarriageFundSummary();
     res.json({ summary, entries });
@@ -631,11 +635,13 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
     });
 
     broadcastUpdate('marriage_fund', getActiveCommitteeId());
+    const savedRow = db.prepare(`SELECT * FROM marriage_fund_entries WHERE id = ?`).get(id);
     res.status(201).json({
       ok: true,
       id,
       receiptNo,
       status: 'approved',
+      entry: savedRow ? serializeMarriageFundRow(savedRow, false) : undefined,
       summary: computeMarriageFundSummary(),
     });
   });
@@ -736,12 +742,14 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
     });
 
     broadcastUpdate('marriage_fund', getActiveCommitteeId());
+    const savedRow = db.prepare(`SELECT * FROM marriage_fund_entries WHERE id = ?`).get(id);
     res.status(201).json({
       ok: true,
       id,
       receiptNo,
       status,
       requiresDualApproval,
+      entry: savedRow ? serializeMarriageFundRow(savedRow, false) : undefined,
       summary: computeMarriageFundSummary(),
     });
   });
@@ -791,7 +799,14 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
     });
 
     broadcastUpdate('marriage_fund', getActiveCommitteeId());
-    res.json({ ok: true, id: entryId, status: 'approved', summary: computeMarriageFundSummary() });
+    const savedRow = db.prepare(`SELECT * FROM marriage_fund_entries WHERE id = ?`).get(entryId);
+    res.json({
+      ok: true,
+      id: entryId,
+      status: 'approved',
+      entry: savedRow ? serializeMarriageFundRow(savedRow, false) : undefined,
+      summary: computeMarriageFundSummary(),
+    });
   });
 
   app.post('/api/marriage-fund/:entryId/reject', requireAuth, (req: any, res) => {
@@ -830,7 +845,14 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
     });
 
     broadcastUpdate('marriage_fund', getActiveCommitteeId());
-    res.json({ ok: true, id: entryId, status: 'rejected', summary: computeMarriageFundSummary() });
+    const savedRow = db.prepare(`SELECT * FROM marriage_fund_entries WHERE id = ?`).get(entryId);
+    res.json({
+      ok: true,
+      id: entryId,
+      status: 'rejected',
+      entry: savedRow ? serializeMarriageFundRow(savedRow, false) : undefined,
+      summary: computeMarriageFundSummary(),
+    });
   });
 
   // ===========================================================================

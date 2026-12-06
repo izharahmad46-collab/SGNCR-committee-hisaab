@@ -64,13 +64,19 @@ import { runMonthlyAutomationJob, startMonthlyScheduler } from './server/schedul
 import { buildCleanSourceZip } from './server/sourceZip.ts';
 import { registerPhase2to4Routes } from './server/phase2to4Routes.ts';
 import { registerPhase2ProfileRoutes } from './server/phase2RbacProfiles.ts';
+import { registerMeetingsRoutes } from './server/meetingsRoutes.ts';
 import { attachCallingSignalingServer } from './server/callingSignaling.ts';
 
 initSchema();
 seedInitialDemoData(false);
 
 const app = express();
+const SERVER_BOOT_ID = crypto.randomUUID();
 app.use(express.json({ limit: '8mb' }));
+app.use('/api', (_req, res, next) => {
+  res.setHeader('X-Server-Boot-Id', SERVER_BOOT_ID);
+  next();
+});
 
 // ---------- REAL-TIME SSE BROADCAST (STRICTLY SCOPED PER COMMITTEE) ----------
 const sseClients = new Map<express.Response, string>();
@@ -466,6 +472,7 @@ app.get('/api/public/info', (_req, res) => {
     ownerCredentialsClaimed: Boolean(ownerRow && ownerRow.credentials_claimed && ownerRow.password_hash),
     multiCommitteeEnabled: true,
     registeredCommitteesCount: getRegisteredCommitteesCount(),
+    serverBootId: SERVER_BOOT_ID,
   });
 });
 
@@ -1680,7 +1687,14 @@ app.post('/api/funds', requireAuth, requireAdmin, (req, res) => {
   });
 
   broadcastUpdate('funds');
-  res.status(201).json({ ok: true, id, code: cleanCode, funds: computeFunds() });
+  const allFunds = computeFunds();
+  res.status(201).json({
+    ok: true,
+    id,
+    code: cleanCode,
+    fund: allFunds.find((f) => f.id === id) || null,
+    funds: allFunds,
+  });
 });
 
 app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
@@ -1732,7 +1746,12 @@ app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
   });
 
   broadcastUpdate('funds');
-  res.json({ ok: true, funds: computeFunds() });
+  const allFunds = computeFunds();
+  res.json({
+    ok: true,
+    fund: allFunds.find((f) => f.id === id) || null,
+    funds: allFunds,
+  });
 });
 
 app.get('/api/accounting/reconciliation', requireAuth, (_req, res) => {
@@ -2166,12 +2185,14 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
   });
 
   broadcastUpdate('members');
+  const savedMember = computeMembers(false).find((m) => m.id === id) || null;
   res.status(201).json({
     id,
     userId,
     memberCode,
     temporaryPassword: cleanPassword,
     defaultPassword: cleanPassword,
+    member: savedMember,
   });
 });
 
@@ -2262,7 +2283,8 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   });
 
   broadcastUpdate('members');
-  res.json({ ok: true });
+  const updatedMember = computeMembers(false).find((m) => m.id === id) || null;
+  res.json({ ok: true, member: updatedMember });
 });
 
 // Phase 2 RBAC: Strictly Owner-only for suspending/activating member accounts or resetting passwords
@@ -2511,10 +2533,66 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
 
   recordTx();
   broadcastUpdate('contributions');
-  res.status(201).json({ txnId, txnNumber, totalAmount, allocations });
+  const updatedMember = computeMembers(false).find((m) => m.id === member.id) || null;
+  const savedTxn = fetchCanonicalTransactionById(txnId);
+  res.status(201).json({
+    txnId,
+    txnNumber,
+    totalAmount,
+    allocations,
+    member: updatedMember,
+    transaction: savedTxn,
+  });
 });
 
 // ---------- TRANSACTIONS, DOUBLE-ENTRY, ₹5,000 APPROVALS & REVERSALS ----------
+function serializeTransactionRow(t: any) {
+  return {
+    id: t.id,
+    txnNumber: t.txn_number,
+    date: t.date,
+    createdAt: t.created_at,
+    monthKey: t.month_key,
+    type: t.type,
+    category: t.category,
+    fundId: t.fund_id,
+    fundName: t.fund_name,
+    targetFundId: t.target_fund_id,
+    targetFundName: t.target_fund_name,
+    bankAccountId: t.bank_account_id,
+    bankAccountName: t.bank_name,
+    paymentMethod: t.payment_method,
+    amount: Number(t.amount),
+    partyName: t.party_name,
+    memberId: t.member_id,
+    description: t.description,
+    receiptUrl: t.receipt_url,
+    status: t.status,
+    createdBy: t.created_by,
+    createdByName: t.created_by_name,
+    approvedBy: t.approved_by,
+    approvedByName: t.approved_by_name,
+    approvedAt: t.approved_at,
+    rejectionReason: t.rejection_reason,
+    reversedTxnId: t.reversed_txn_id,
+    isDemo: Boolean(t.is_demo),
+  };
+}
+
+function fetchCanonicalTransactionById(txnId: string) {
+  const row = db
+    .prepare(
+      `SELECT t.*, f.name_en as fund_name, tf.name_en as target_fund_name, b.bank_name
+       FROM transactions t
+       LEFT JOIN funds f ON f.id = t.fund_id
+       LEFT JOIN funds tf ON tf.id = t.target_fund_id
+       LEFT JOIN bank_accounts b ON b.id = t.bank_account_id
+       WHERE t.id = ?`
+    )
+    .get(txnId) as any;
+  return row ? serializeTransactionRow(row) : null;
+}
+
 app.get('/api/transactions', requireAuth, (req, res) => {
   const { fundId, type, status, search, monthKey } = req.query;
   const rows = db
@@ -2779,7 +2857,13 @@ app.post('/api/transactions', requireAuth, requirePermission('canManageAccountin
 
   createTx();
   broadcastUpdate('transactions');
-  res.status(201).json({ id, txnNumber, status, needsDualApproval });
+  res.status(201).json({
+    id,
+    txnNumber,
+    status,
+    needsDualApproval,
+    transaction: fetchCanonicalTransactionById(id),
+  });
 });
 
 app.post('/api/transactions/:id/approve', requireAuth, requirePermission('canApproveTransactions'), (req, res) => {
@@ -2849,7 +2933,11 @@ app.post('/api/transactions/:id/approve', requireAuth, requirePermission('canApp
 
   approveTx();
   broadcastUpdate('transactions');
-  res.json({ ok: true, status: nextStatus });
+  res.json({
+    ok: true,
+    status: nextStatus,
+    transaction: fetchCanonicalTransactionById(id),
+  });
 });
 
 // Phase 2 Financial Record Protection: Strictly Owner-only reversal (Admins/Members can NEVER alter or delete saved transactions)
@@ -2941,7 +3029,12 @@ app.post('/api/transactions/:id/reverse', requireAuth, requireOwner, (req, res) 
 
   doReversal();
   broadcastUpdate('transactions');
-  res.json({ ok: true, reversalTxnNumber: revNum });
+  res.json({
+    ok: true,
+    reversalTxnNumber: revNum,
+    transaction: fetchCanonicalTransactionById(id),
+    reversalTransaction: fetchCanonicalTransactionById(revId),
+  });
 });
 
 // Phase 2 Financial Record Protection: Owner-Only Authorized Correction Entry (Reversal + Replacement Entry with immutable Audit Log)
@@ -3122,7 +3215,15 @@ app.post('/api/transactions/:id/correct', requireAuth, requireOwner, (req, res) 
 
   doCorrection();
   broadcastUpdate('transactions');
-  res.json({ ok: true, reversalTxnNumber: revNum, correctedTxnId: corrId, correctedTxnNumber: corrNum });
+  res.json({
+    ok: true,
+    reversalTxnNumber: revNum,
+    correctedTxnId: corrId,
+    correctedTxnNumber: corrNum,
+    transaction: fetchCanonicalTransactionById(id),
+    reversalTransaction: fetchCanonicalTransactionById(revId),
+    correctedTransaction: fetchCanonicalTransactionById(corrId),
+  });
 });
 
 // Phase 2 Financial Record Protection: Strictly Owner-only — Admins can NEVER modify saved financial records
@@ -3193,7 +3294,7 @@ app.put('/api/transactions/:id', requireAuth, requireOwner, (req, res) => {
   });
 
   broadcastUpdate('transactions');
-  res.json({ ok: true });
+  res.json({ ok: true, transaction: fetchCanonicalTransactionById(id) });
 });
 
 // ---------- IMAM & TEACHERS SALARIES ----------
@@ -3227,7 +3328,8 @@ app.post('/api/salaries/staff', requireAuth, requireAdmin, (req, res) => {
   });
 
   broadcastUpdate('salaries');
-  res.status(201).json({ id });
+  const savedStaff = computeStaffSalaries().find((s) => s.id === id) || null;
+  res.status(201).json({ id, staffMember: savedStaff });
 });
 
 app.post('/api/salaries/pay', requireAuth, requirePermission('canManageSalaries'), (req, res) => {
@@ -3323,7 +3425,12 @@ app.post('/api/salaries/pay', requireAuth, requirePermission('canManageSalaries'
 
   payTx();
   broadcastUpdate('salaries');
-  res.status(201).json({ txnNumber });
+  const savedStaff = computeStaffSalaries().find((s) => s.id === staff.id) || null;
+  res.status(201).json({
+    txnNumber,
+    staffMember: savedStaff,
+    transaction: fetchCanonicalTransactionById(txnId),
+  });
 });
 
 // ---------- SECURE IMAGE UPLOADS (UPI QR & PAYMENT RECEIPTS) ----------
@@ -3343,10 +3450,20 @@ function isSafeMediaUrl(url: string): boolean {
 
 app.post('/api/uploads/image', requireAuth, (req, res) => {
   const { dataUrl, purpose } = req.body || {};
-  const uploadPurpose = purpose === 'upi_qr' ? 'upi_qr' : purpose === 'app_logo' ? 'app_logo' : 'payment_receipt';
+  const uploadPurpose =
+    purpose === 'upi_qr'
+      ? 'upi_qr'
+      : purpose === 'app_logo'
+      ? 'app_logo'
+      : purpose === 'meeting_photo'
+      ? 'meeting_photo'
+      : 'payment_receipt';
 
-  if ((uploadPurpose === 'upi_qr' || uploadPurpose === 'app_logo') && !isAdminRole(req.user!.role)) {
-    res.status(403).json({ error: 'Only authorized administrators can upload official committee QR codes or logos.' });
+  if (
+    (uploadPurpose === 'upi_qr' || uploadPurpose === 'app_logo' || uploadPurpose === 'meeting_photo') &&
+    !isAdminRole(req.user!.role)
+  ) {
+    res.status(403).json({ error: 'Only authorized administrators can upload official committee images.' });
     return;
   }
 
@@ -3469,7 +3586,8 @@ app.put('/api/banks/:id', requireAuth, requirePermission('canManageBankQr'), (re
   });
 
   broadcastUpdate('banks');
-  res.json({ ok: true, qrCodeUrl: nextQrUrl });
+  const savedBank = computeBankAccounts().find((b) => b.id === id) || null;
+  res.json({ ok: true, qrCodeUrl: nextQrUrl, bankAccount: savedBank });
 });
 
 app.get('/api/submissions', requireAuth, (req, res) => {
@@ -3649,6 +3767,26 @@ app.post('/api/submissions', requireAuth, (req, res) => {
     fundName: fundRow.name_en,
     utrReference: cleanUtr,
     submittedAt: now,
+    submission: {
+      id,
+      memberId: targetMemberId,
+      memberCode: member.member_code || 'DONOR',
+      memberName: member.full_name,
+      donorName: member.full_name,
+      paymentCategory: category,
+      amount: numAmount,
+      months: finalMonths,
+      bankAccountId: SINGLE_BANK_ID,
+      fundId: fundRow.id,
+      fundName: fundRow.name_en,
+      utrReference: cleanUtr,
+      screenshotUrl: String(screenshotUrl).trim(),
+      notes: String(notes || '').trim().slice(0, 400),
+      status: 'pending_verification',
+      submittedAt: now,
+      bankVerifiedConfirmed: false,
+      isDemo: false,
+    },
   });
 });
 
@@ -3828,7 +3966,15 @@ app.post('/api/submissions/:id/verify', requireAuth, requireAdmin, (req, res) =>
 
   verifyTx();
   broadcastUpdate('submissions');
-  res.json({ ok: true, status: 'verified', txnNumber, receiptNumber });
+  const updatedMember = member ? computeMembers(false).find((m) => m.id === member.id) || null : null;
+  res.json({
+    ok: true,
+    status: 'verified',
+    txnNumber,
+    receiptNumber,
+    transaction: fetchCanonicalTransactionById(txnId),
+    member: updatedMember,
+  });
 });
 
 // ---------- COMMITTEE MEMBERS ----------
@@ -3927,9 +4073,43 @@ app.post('/api/committee', requireAuth, requireAdmin, (req, res) => {
     });
   });
 
-  changeTx();
+  let previousId: string | null = null;
+  const changeTxWithMeta = () => {
+    const prevRow =
+      roleKey !== 'member'
+        ? (db.prepare(`SELECT id FROM committee_members WHERE role_key = ? AND is_active = 1`).get(roleKey) as any)
+        : null;
+    previousId = prevRow?.id || null;
+    changeTx();
+  };
+  changeTxWithMeta();
   broadcastUpdate('committee');
-  res.status(201).json({ id });
+  const fetchPos = (posId: string | null) => {
+    if (!posId) return null;
+    const r = db.prepare(`SELECT * FROM committee_members WHERE id = ?`).get(posId) as any;
+    if (!r) return null;
+    return {
+      id: r.id,
+      roleKey: r.role_key,
+      designationEn: r.designation_en,
+      designationHi: r.designation_hi,
+      designationUr: r.designation_ur,
+      fullName: r.full_name,
+      phone: r.phone,
+      appointmentDate: r.appointment_date,
+      termStart: r.term_start,
+      termEnd: r.term_end,
+      isActive: Boolean(r.is_active),
+      updatedByName: r.updated_by_name,
+      updatedAt: r.updated_at,
+      isDemo: Boolean(r.is_demo),
+    };
+  };
+  res.status(201).json({
+    id,
+    position: fetchPos(id),
+    previousPosition: fetchPos(previousId),
+  });
 });
 
 // ---------- MONTHLY ACCOUNT CLOSING ----------
@@ -4008,7 +4188,23 @@ app.post('/api/closings/close', requireAuth, requireAdmin, (req, res) => {
   });
 
   broadcastUpdate('closings');
-  res.json({ ok: true });
+  res.json({
+    ok: true,
+    closing: {
+      monthKey,
+      isLocked: true,
+      totalIncome,
+      totalExpense,
+      outstandingContributions,
+      pendingSalaries,
+      closingBalance,
+      closedAt: now,
+      closedByName: req.user!.fullName,
+      reopenedAt: null,
+      reopenedByName: null,
+      reopenReason: null,
+    },
+  });
 });
 
 app.post('/api/closings/reopen', requireAuth, requireAdmin, (req, res) => {
@@ -4047,7 +4243,26 @@ app.post('/api/closings/reopen', requireAuth, requireAdmin, (req, res) => {
   });
 
   broadcastUpdate('closings');
-  res.json({ ok: true });
+  const updatedClosing = db.prepare(`SELECT * FROM monthly_closings WHERE month_key = ?`).get(monthKey) as any;
+  res.json({
+    ok: true,
+    closing: updatedClosing
+      ? {
+          monthKey: updatedClosing.month_key,
+          isLocked: Boolean(updatedClosing.is_locked),
+          totalIncome: Number(updatedClosing.total_income),
+          totalExpense: Number(updatedClosing.total_expense),
+          outstandingContributions: Number(updatedClosing.outstanding_contributions),
+          pendingSalaries: Number(updatedClosing.pending_salaries),
+          closingBalance: Number(updatedClosing.closing_balance),
+          closedAt: updatedClosing.closed_at,
+          closedByName: updatedClosing.closed_by_name,
+          reopenedAt: updatedClosing.reopened_at,
+          reopenedByName: updatedClosing.reopened_by_name,
+          reopenReason: updatedClosing.reopen_reason,
+        }
+      : null,
+  });
 });
 
 // ---------- REPORTS & ANNUAL AUDIT ----------
@@ -5659,17 +5874,23 @@ app.post('/api/owner/branding/app-name', requireAuth, requireOwner, async (req, 
 });
 
 // ---------- STARTUP NON-DESTRUCTIVE FIRESTORE -> ISOLATED SQLITE HYDRATION ----------
-app.post('/api/sync/hydrate-from-firestore', requireAuth, requireAdmin, (req, res) => {
+// Any authenticated user of this committee can trigger non-destructive INSERT OR IGNORE hydration
+// after a cold-start/redeploy so Members never see an empty 0-record dashboard after server restarts.
+// Settings mutations inside hydration remain strictly Admin-only.
+app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
+  const isAdminActor = isAdminRole(req.user?.role);
   const body = req.body || {};
-  const settingsIn = body.settings && typeof body.settings === 'object' ? body.settings : null;
-  const fundsIn = Array.isArray(body.funds) ? body.funds.slice(0, 100) : [];
-  const membersIn = Array.isArray(body.members) ? body.members.slice(0, 2000) : [];
-  const contributionsIn = Array.isArray(body.contributions) ? body.contributions.slice(0, 8000) : [];
-  const transactionsIn = Array.isArray(body.transactions) ? body.transactions.slice(0, 3000) : [];
+  const settingsIn = isAdminActor && body.settings && typeof body.settings === 'object' ? body.settings : null;
+  const fundsIn = Array.isArray(body.funds) ? body.funds.slice(0, 200) : [];
+  const membersIn = Array.isArray(body.members) ? body.members.slice(0, 5000) : [];
+  const contributionsIn = Array.isArray(body.contributions) ? body.contributions.slice(0, 20000) : [];
+  const transactionsIn = Array.isArray(body.transactions) ? body.transactions.slice(0, 10000) : [];
   const bankAccountsIn = Array.isArray(body.bankAccounts) ? body.bankAccounts.slice(0, 50) : [];
-  const staffIn = Array.isArray(body.staff) ? body.staff.slice(0, 200) : [];
-  const positionsIn = Array.isArray(body.positions) ? body.positions.slice(0, 100) : [];
-  const closingsIn = Array.isArray(body.closings) ? body.closings.slice(0, 240) : [];
+  const staffIn = Array.isArray(body.staff) ? body.staff.slice(0, 500) : [];
+  const positionsIn = Array.isArray(body.positions) ? body.positions.slice(0, 200) : [];
+  const closingsIn = Array.isArray(body.closings) ? body.closings.slice(0, 360) : [];
+  const meetingsIn = Array.isArray(body.meetings) ? body.meetings.slice(0, 1000) : [];
+  const marriageFundIn = Array.isArray(body.marriageFund) ? body.marriageFund.slice(0, 5000) : [];
 
   const restored = {
     settings: 0,
@@ -5681,13 +5902,15 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, requireAdmin, (req, re
     staff: 0,
     positions: 0,
     closings: 0,
+    meetings: 0,
+    marriageFund: 0,
   };
 
   const todayISO = getTodayISO();
   const nowISO = new Date().toISOString();
 
   const runHydrate = db.transaction(() => {
-    // 1. Settings (preserve AMANAT branding; never revert to old legacy name)
+    // 1. Settings (preserve AMANAT branding; Admin-only)
     if (settingsIn) {
       const upsertSetting = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
       const allowedKeys: Array<[string, (v: any) => string | null]> = [
@@ -5997,7 +6220,106 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, requireAdmin, (req, re
       }
     }
 
-    if (hasNonDemoData && (restored.members > 0 || restored.transactions > 0)) {
+    if (meetingsIn.length > 0) {
+      const activeCid = getActiveCommitteeId();
+      const insertMeeting = db.prepare(
+        `INSERT OR IGNORE INTO committee_meetings (
+          id, committee_id, village, meeting_date, location, subject,
+          decisions, resolutions_passed, rules_passed, next_meeting_date,
+          details, photo_url, is_important, posted_by_id, posted_by_name,
+          posted_by_role, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const mtg of meetingsIn) {
+        const id = String(mtg?.id || '').trim().slice(0, 80);
+        if (!id) continue;
+        // Strict cross-village safety: only hydrate meetings belonging to this active committee
+        const mtgCid = String(mtg.committeeId || activeCid).trim().toUpperCase();
+        if (mtgCid !== activeCid) continue;
+        const mDate = typeof mtg.meetingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(mtg.meetingDate)
+          ? mtg.meetingDate
+          : todayISO;
+        const nDate = typeof mtg.nextMeetingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(mtg.nextMeetingDate)
+          ? mtg.nextMeetingDate
+          : '';
+        const info = insertMeeting.run(
+          id,
+          activeCid,
+          String(mtg.village || '').trim().slice(0, 160),
+          mDate,
+          String(mtg.location || 'Committee Hall').trim().slice(0, 200),
+          String(mtg.subject || 'Committee Meeting').trim().slice(0, 240),
+          String(mtg.decisions || '').trim().slice(0, 4000),
+          String(mtg.resolutionsPassed || '').trim().slice(0, 4000),
+          String(mtg.rulesPassed || '').trim().slice(0, 4000),
+          nDate,
+          String(mtg.details || '').trim().slice(0, 12000),
+          typeof mtg.photoUrl === 'string' && !mtg.photoUrl.startsWith('data:') ? mtg.photoUrl.slice(0, 500) : '',
+          mtg.isImportant === false ? 0 : 1,
+          String(mtg.postedById || req.user!.id).trim().slice(0, 128),
+          String(mtg.postedByName || 'Committee Admin').trim().slice(0, 120),
+          String(mtg.postedByRole || 'admin_main').trim().slice(0, 40),
+          typeof mtg.createdAt === 'string' && mtg.createdAt ? mtg.createdAt : nowISO,
+          typeof mtg.updatedAt === 'string' && mtg.updatedAt ? mtg.updatedAt : nowISO
+        );
+        if (info.changes > 0) restored.meetings += 1;
+      }
+    }
+
+    if (marriageFundIn.length > 0) {
+      const activeCid = getActiveCommitteeId();
+      const insertMarriage = db.prepare(
+        `INSERT OR IGNORE INTO marriage_fund_entries (
+           id, receipt_no, entry_type, date, month_key, amount, payment_method,
+           member_id, party_name, guardian_name, party_mobile, marriage_date,
+           reference_no, notes, status, created_by, created_by_name,
+           approved_by, approved_by_name, approved_at, rejection_reason, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const mf of marriageFundIn) {
+        const id = String(mf?.id || '').trim().slice(0, 80);
+        const receiptNo = String(mf?.receiptNo || '').trim().slice(0, 64);
+        const amount = Number(mf?.amount || 0);
+        if (!id || !receiptNo || !Number.isFinite(amount) || amount <= 0) continue;
+        // Cross-committee isolation check
+        if (mf.committeeId && String(mf.committeeId).trim().toUpperCase() !== activeCid) continue;
+        const entryType = mf.entryType === 'payout' ? 'payout' : 'collection';
+        const mDate = typeof mf.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(mf.date) ? mf.date : todayISO;
+        const monthKey = typeof mf.monthKey === 'string' && /^\d{4}-\d{2}$/.test(mf.monthKey) ? mf.monthKey : mDate.slice(0, 7);
+        const method = ['Cash', 'UPI', 'Bank'].includes(mf.paymentMethod) ? mf.paymentMethod : 'Cash';
+        const status = ['approved', 'pending_approval', 'rejected'].includes(mf.status) ? mf.status : 'approved';
+        const info = insertMarriage.run(
+          id,
+          receiptNo,
+          entryType,
+          mDate,
+          monthKey,
+          amount,
+          method,
+          mf.memberId ? String(mf.memberId).slice(0, 80) : null,
+          String(mf.partyName || 'Committee Member').trim().slice(0, 160),
+          String(mf.guardianName || '').trim().slice(0, 160),
+          String(mf.partyMobile || '').trim().slice(0, 20),
+          String(mf.marriageDate || '').trim().slice(0, 16),
+          String(mf.referenceNo || '').trim().slice(0, 80),
+          String(mf.notes || '').trim().slice(0, 500),
+          status,
+          String(mf.createdBy || req.user!.id).trim().slice(0, 128),
+          String(mf.createdByName || 'Firebase Sync').trim().slice(0, 120),
+          mf.approvedBy ? String(mf.approvedBy).trim().slice(0, 128) : null,
+          mf.approvedByName ? String(mf.approvedByName).trim().slice(0, 120) : null,
+          typeof mf.approvedAt === 'string' && mf.approvedAt ? mf.approvedAt : null,
+          String(mf.rejectionReason || '').trim().slice(0, 300),
+          typeof mf.createdAt === 'string' && mf.createdAt ? mf.createdAt : nowISO
+        );
+        if (info.changes > 0) {
+          restored.marriageFund += 1;
+          hasNonDemoData = true;
+        }
+      }
+    }
+
+    if (hasNonDemoData && (restored.members > 0 || restored.transactions > 0 || restored.marriageFund > 0 || restored.meetings > 0)) {
       db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES ('isDemoDataActive', 'false')`).run();
     }
 
@@ -6012,6 +6334,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, requireAdmin, (req, re
 // ---------- PHASES 2–4: MEMBER SIGNUP APPROVAL, MARRIAGE FUND & COMMITTEE CALLING ----------
 registerPhase2to4Routes(app, { requireAuth, broadcastUpdate, hasPermission });
 registerPhase2ProfileRoutes(app, { requireAuth, requireOwner, broadcastUpdate });
+registerMeetingsRoutes(app, { requireAuth, broadcastUpdate });
 
 // ---------- VITE / STATIC SERVING ----------
 async function startServer() {

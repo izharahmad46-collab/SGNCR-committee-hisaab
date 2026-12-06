@@ -22,34 +22,49 @@ import {
   HeartHandshake,
   PhoneCall,
   UserCircle2,
+  Megaphone,
+  AlertTriangle,
+  CloudOff,
+  CloudUpload,
 } from 'lucide-react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   apiRequest,
   getAuthToken,
+  registerCloudCommitHook,
   setAuthToken,
-  subscribeToApiMutations,
   subscribeToLiveUpdates,
+  subscribeToServerRestart,
 } from './lib/api';
 import { callingClient, type CallingClientState } from './lib/callingClient';
 import { auth, signInWithGoogle, signOutFirebase, waitForInitialFirebaseAuth } from './firebase';
 import {
   buildUiStateFromFirestoreSnapshot,
-  deleteDirectMemberInFirestore,
+  commitApiMutationToFirestore,
   ensureFirebaseUserProfile,
   fetchOwnedCommitteesFromFirestore,
+  isCloudDataMutationPath,
   isFirebaseTenantAuthenticated,
   loadLatestCommitteeSnapshotFromFirestore,
   registerCommitteeInFirestore,
   subscribeToFirestoreUpdates,
+  syncMeetingDismissalToFirestore,
   syncTenantCommitteeLedgerToFirestore,
-  writeDirectFundToFirestore,
-  writeDirectMemberToFirestore,
-  writeDirectSettingsToFirestore,
-  writeDirectTransactionToFirestore,
   type FirestoreHydrationSnapshot,
   type FirestoreKnownCounts,
 } from './lib/firestoreSync';
+import {
+  countPendingCloudMutations,
+  enqueuePendingCloudMutation,
+  listPendingCloudMutations,
+  markPendingCloudMutationError,
+  removePendingCloudMutation,
+} from './lib/cloudOutbox';
+import {
+  performConfirmedAppExit,
+  useGlobalFormDirtyTracker,
+  useMobileBackButton,
+} from './lib/backButtonGuard';
 import { LoginScreen } from './components/LoginScreen';
 import { PublicPreviewView } from './components/PublicPreviewView';
 import { DashboardView } from './components/DashboardView';
@@ -66,6 +81,8 @@ import { GoogleChatView } from './components/GoogleChatView';
 import { MarriageFundView } from './components/MarriageFundView';
 import { CallingHubView } from './components/CallingHubView';
 import { UserProfileView } from './components/UserProfileView';
+import { MeetingsView } from './components/MeetingsView';
+import { MeetingNoticeBoardModal } from './components/MeetingNoticeBoardModal';
 import { WebRTCCallOverlay } from './components/WebRTCCallOverlay';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 import {
@@ -76,11 +93,13 @@ import {
   type AuditLogRecord,
   type AuthUser,
   type BankAccountRecord,
+  type CommitteeMeetingRecord,
   type CommitteeMemberRecord,
   type CommitteeProfile,
   type DashboardSummary,
   type FundSummary,
   type Language,
+  type MeetingsFeedResponse,
   type MemberSummary,
   type MonthlyClosingRecord,
   type NotificationRecord,
@@ -104,6 +123,7 @@ type NavKey =
   | 'bank'
   | 'approvals'
   | 'committee'
+  | 'meetings'
   | 'marriage_fund'
   | 'calling'
   | 'reminders'
@@ -164,6 +184,22 @@ export default function App() {
   const [pendingSignupsCount, setPendingSignupsCount] = useState<number>(0);
   const [callingState, setCallingState] = useState<CallingClientState>(() => callingClient.getSnapshot());
   const [initialDataLoaded, setInitialDataLoaded] = useState<boolean>(false);
+  const [pendingCloudOutboxCount, setPendingCloudOutboxCount] = useState<number>(0);
+  const [cloudOutboxSyncing, setCloudOutboxSyncing] = useState<boolean>(false);
+
+  // Feature 1: Committee Meetings & Notice Board State (strictly isolated per committee & per member)
+  const [meetings, setMeetings] = useState<CommitteeMeetingRecord[]>([]);
+  const [dismissedMeetingIds, setDismissedMeetingIds] = useState<string[]>([]);
+  const [noticeBoardOpen, setNoticeBoardOpen] = useState<boolean>(false);
+  const seenNoticeIdsRef = useRef<Set<string>>(new Set());
+
+  // Feature 2: Mobile/Android/PWA Back Button Navigation & Unsaved Form Guard State
+  const navHistoryRef = useRef<Array<{ tab: NavKey; subContext?: string }>>([]);
+  const [hasExplicitDirtyForm, setHasExplicitDirtyForm] = useState<boolean>(false);
+  const [exitModalOpen, setExitModalOpen] = useState<boolean>(false);
+  const [exitBrowserHint, setExitBrowserHint] = useState<boolean>(false);
+  const [unsavedConfirmOpen, setUnsavedConfirmOpen] = useState<boolean>(false);
+  const pendingBackActionRef = useRef<(() => void) | null>(null);
 
   // Refs for persistent session recovery, Cloud-First Firestore source of truth, and Empty-Overwrite Blocker
   const hydratedCommitteeRef = useRef<string | null>(null);
@@ -171,6 +207,7 @@ export default function App() {
   const autoSyncTimerRef = useRef<number | null>(null);
   const lastSyncedDigestRef = useRef<string>('');
   const recoveringSessionRef = useRef<boolean>(false);
+  const flushingOutboxRef = useRef<boolean>(false);
   const firestoreKnownCountsRef = useRef<FirestoreKnownCounts | null>(null);
   const lastFirestoreSnapshotRef = useRef<FirestoreHydrationSnapshot | null>(null);
   const isHydratingBackendRef = useRef<boolean>(false);
@@ -230,6 +267,9 @@ export default function App() {
       setCashBalance(ui.summary.totalCashBalance);
       setPositions(ui.positions);
       setClosings(ui.closings);
+      if (snapshot.meetings && snapshot.meetings.length > 0) {
+        setMeetings(snapshot.meetings as unknown as CommitteeMeetingRecord[]);
+      }
       if (ui.settings) setSettings(ui.settings);
       setInitialDataLoaded(true);
     },
@@ -282,6 +322,7 @@ export default function App() {
         notRes,
         audRes,
         curCommitteeRes,
+        meetingsRes,
       ] = await Promise.all([
         apiRequest<{ summary: DashboardSummary; funds: FundSummary[]; settings: AppSettings }>('/api/dashboard'),
         apiRequest<{ members: MemberSummary[] }>('/api/members'),
@@ -295,6 +336,7 @@ export default function App() {
         apiRequest<{ notifications: NotificationRecord[] }>('/api/notifications'),
         apiRequest<{ logs: AuditLogRecord[] }>('/api/audit-logs'),
         apiRequest<{ committee: CommitteeProfile }>('/api/committees/current').catch(() => null),
+        apiRequest<MeetingsFeedResponse>('/api/meetings').catch(() => null),
       ]);
 
       // Rule 2 — Block Empty Overwrites on UI:
@@ -325,6 +367,7 @@ export default function App() {
             await apiRequest('/api/sync/hydrate-from-firestore', {
               method: 'POST',
               body: freshSnap,
+              skipCloudCommit: true,
             }).catch(() => {});
           }
         } finally {
@@ -348,6 +391,10 @@ export default function App() {
       setReminders(remRes.reminders);
       setNotifications(notRes.notifications);
       setAuditLogs(audRes.logs);
+      if (meetingsRes) {
+        setMeetings(Array.isArray(meetingsRes.meetings) ? meetingsRes.meetings : []);
+        setDismissedMeetingIds(Array.isArray(meetingsRes.dismissedMeetingIds) ? meetingsRes.dismissedMeetingIds : []);
+      }
       if (curCommitteeRes?.committee) {
         setCommittee(curCommitteeRes.committee);
       }
@@ -383,6 +430,115 @@ export default function App() {
       }
     }
   }, [applyFirestoreSnapshotToUi, recoverSessionFromFirebase]);
+
+  const loadMeetings = useCallback(async () => {
+    try {
+      const res = await apiRequest<MeetingsFeedResponse>('/api/meetings');
+      setMeetings(Array.isArray(res.meetings) ? res.meetings : []);
+      setDismissedMeetingIds(Array.isArray(res.dismissedMeetingIds) ? res.dismissedMeetingIds : []);
+    } catch {
+      // Non-blocking: preserve existing UI state
+    }
+  }, []);
+
+  const undismissedImportantMeetings = React.useMemo(
+    () => meetings.filter((m) => m.isImportant !== false && !dismissedMeetingIds.includes(m.id)),
+    [meetings, dismissedMeetingIds]
+  );
+
+  // Feature 1: Open Meeting & Notice Board FIRST on login (and auto-reopen whenever a NEW important meeting is posted)
+  useEffect(() => {
+    if (!user) {
+      seenNoticeIdsRef.current.clear();
+      setNoticeBoardOpen(false);
+      return;
+    }
+    if (undismissedImportantMeetings.length === 0) return;
+
+    const hasUnseenNotice = undismissedImportantMeetings.some(
+      (m) => !seenNoticeIdsRef.current.has(`${user.id}:${m.id}`)
+    );
+    if (hasUnseenNotice) {
+      undismissedImportantMeetings.forEach((m) => {
+        seenNoticeIdsRef.current.add(`${user.id}:${m.id}`);
+      });
+      setNoticeBoardOpen(true);
+    }
+  }, [user, undismissedImportantMeetings]);
+
+  const handleDismissSingleMeeting = useCallback(
+    async (meetingId: string) => {
+      const res = await apiRequest<{ ok: boolean; dismissedMeetingIds: string[] }>('/api/meetings/dismiss', {
+        method: 'POST',
+        body: { meetingIds: [meetingId] },
+      });
+      const nextDismissed = Array.isArray(res.dismissedMeetingIds)
+        ? res.dismissedMeetingIds
+        : Array.from(new Set([...dismissedMeetingIds, meetingId]));
+      setDismissedMeetingIds(nextDismissed);
+      const activeFbUser = firebaseUserRef.current || auth.currentUser;
+      if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+        void syncMeetingDismissalToFirestore(committeeRef.current, nextDismissed, activeFbUser).catch(() => {});
+      }
+      showToast(
+        lang === 'en'
+          ? 'Hidden from your Home Notice Board. Always available in Meetings & Decisions.'
+          : lang === 'ur'
+          ? 'آپ کے ہوم نوٹس بورڈ سے چھپا دیا گیا۔ مکمل تاریخ مینو میں محفوظ ہے۔'
+          : 'आपके होम नोटिस बोर्ड से छिपा दिया गया। पूरा रिकॉर्ड "कमिटी बैठक एवं फैसले" में सुरक्षित है।',
+        'success'
+      );
+    },
+    [dismissedMeetingIds, lang, showToast]
+  );
+
+  const handleDismissAllFromHome = useCallback(async () => {
+    const res = await apiRequest<{ ok: boolean; dismissedMeetingIds: string[] }>('/api/meetings/dismiss', {
+      method: 'POST',
+      body: { dismissAll: true },
+    });
+    const nextDismissed = Array.isArray(res.dismissedMeetingIds)
+      ? res.dismissedMeetingIds
+      : Array.from(new Set([...dismissedMeetingIds, ...meetings.map((m) => m.id)]));
+    setDismissedMeetingIds(nextDismissed);
+    setNoticeBoardOpen(false);
+    const activeFbUser = firebaseUserRef.current || auth.currentUser;
+    if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+      void syncMeetingDismissalToFirestore(committeeRef.current, nextDismissed, activeFbUser).catch(() => {});
+    }
+    showToast(
+      lang === 'en'
+        ? 'Notices hidden from your Home screen. New meetings will appear automatically.'
+        : lang === 'ur'
+        ? 'نوٹس آپ کے ہوم اسکرین سے چھپا دیے گئے۔ نیا اجلاس خود بخود دکھے گا۔'
+        : 'नोटिस केवल आपके होम स्क्रीन से छिपा दिए गए। नई महत्वपूर्ण बैठक पोस्ट होने पर दोबारा दिखेगी।',
+      'success'
+    );
+  }, [dismissedMeetingIds, meetings, lang, showToast]);
+
+  const handleRestoreNotice = useCallback(
+    async (meetingId?: string) => {
+      const res = await apiRequest<{ ok: boolean; dismissedMeetingIds: string[] }>('/api/meetings/restore-notice', {
+        method: 'POST',
+        body: meetingId ? { meetingIds: [meetingId] } : { restoreAll: true },
+      });
+      const nextDismissed = Array.isArray(res.dismissedMeetingIds) ? res.dismissedMeetingIds : [];
+      setDismissedMeetingIds(nextDismissed);
+      const activeFbUser = firebaseUserRef.current || auth.currentUser;
+      if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+        void syncMeetingDismissalToFirestore(committeeRef.current, nextDismissed, activeFbUser).catch(() => {});
+      }
+      showToast(
+        lang === 'en'
+          ? 'Restored to your Home Notice Board.'
+          : lang === 'ur'
+          ? 'ہوم نوٹس بورڈ پر دوبارہ فعال کر دیا گیا۔'
+          : 'आपके होम नोटिस बोर्ड पर दोबारा दिखाया जाएगा।',
+        'success'
+      );
+    },
+    [lang, showToast]
+  );
 
   // Connect persistent committee-scoped WebSocket calling client when authenticated
   useEffect(() => {
@@ -451,12 +607,9 @@ export default function App() {
       if (!active) return;
 
       // 3. Rule 1 & Rule 2 — Cloud-First Startup Fetch directly from Firebase Firestore
-      if (
-        resolvedUser &&
-        isAdminRole(resolvedUser.role) &&
-        initialFbUser &&
-        isFirebaseTenantAuthenticated(initialFbUser)
-      ) {
+      // Runs for ANY authenticated user with an active Firebase session (Admin, Owner, or Member)
+      // so a freshly restarted Render server immediately hydrates before rendering data.
+      if (resolvedUser && initialFbUser && isFirebaseTenantAuthenticated(initialFbUser)) {
         const activeCid = resolvedCommittee?.committeeId || resolvedUser.committeeId || 'CMT-SGN-0001';
         const hydrateKey = `${activeCid}:${initialFbUser.uid}`;
         try {
@@ -476,6 +629,7 @@ export default function App() {
               await apiRequest('/api/sync/hydrate-from-firestore', {
                 method: 'POST',
                 body: snapshot,
+                skipCloudCommit: true,
               }).catch(() => {});
               isHydratingBackendRef.current = false;
             }
@@ -543,8 +697,8 @@ export default function App() {
 
     if (hydratedCommitteeRef.current === hydrateKey) return;
 
-    // Non-admin or unlinked local account: mark hydration checked immediately
-    if (!isAdminRole(user.role) || !activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
+    // Unlinked local account: mark hydration checked immediately
+    if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
       hydratedCommitteeRef.current = hydrateKey;
       hydrationCheckedRef.current = true;
       return;
@@ -574,6 +728,7 @@ export default function App() {
               {
                 method: 'POST',
                 body: snapshot,
+                skipCloudCommit: true,
               }
             );
             const totalRestored = Object.values(res?.restored || {}).reduce((acc, n) => acc + Number(n || 0), 0);
@@ -599,104 +754,220 @@ export default function App() {
     };
   }, [user, committee, firebaseUser, applyFirestoreSnapshotToUi, loadAllData, showToast]);
 
-  // Rule 1: Cloud-First Immediate Direct Writes & Deletes to Firebase Firestore on EVERY User Mutation
-  useEffect(() => {
-    if (!user || !isAdminRole(user.role)) return;
+  // Flush any durable IndexedDB pending cloud mutations to Firebase Firestore
+  const flushPendingCloudOutbox = useCallback(
+    async (
+      activeFbUser: FirebaseUser | null,
+      activeCommittee: CommitteeProfile | null,
+      notifyOnSuccess = false
+    ): Promise<{ flushed: number; remaining: number }> => {
+      const cid = activeCommittee?.committeeId || userRef.current?.committeeId || 'CMT-SGN-0001';
+      if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
+        const remaining = await countPendingCloudMutations(cid).catch(() => 0);
+        setPendingCloudOutboxCount(remaining);
+        return { flushed: 0, remaining };
+      }
+      if (flushingOutboxRef.current) {
+        const remaining = await countPendingCloudMutations(cid).catch(() => 0);
+        return { flushed: 0, remaining };
+      }
+      flushingOutboxRef.current = true;
+      setCloudOutboxSyncing(true);
+      let flushed = 0;
+      try {
+        const pending = await listPendingCloudMutations(cid);
+        if (pending.length === 0) {
+          setPendingCloudOutboxCount(0);
+          return { flushed: 0, remaining: 0 };
+        }
+        for (const item of pending) {
+          try {
+            await commitApiMutationToFirestore(activeCommittee, item, activeFbUser);
+            await removePendingCloudMutation(item.id);
+            flushed += 1;
+          } catch (err: any) {
+            await markPendingCloudMutationError(item.id, err?.message || 'Cloud sync failed');
+          }
+        }
+        const remaining = await countPendingCloudMutations(cid).catch(() => 0);
+        setPendingCloudOutboxCount(remaining);
+        if (flushed > 0) {
+          immediateSyncPendingRef.current = true;
+          if (notifyOnSuccess && remaining === 0) {
+            showToast(
+              lang === 'en'
+                ? `${flushed} pending record(s) confirmed saved in Permanent Cloud Database.`
+                : lang === 'ur'
+                ? `${flushed} زیر التوا ریکارڈ مستقل کلاؤڈ ڈیٹابیس میں محفوظ ہو گئے۔`
+                : `${flushed} लंबित रिकॉर्ड स्थायी Cloud Database में सुरक्षित सेव हो गए।`,
+              'success'
+            );
+          }
+        }
+        return { flushed, remaining };
+      } finally {
+        flushingOutboxRef.current = false;
+        setCloudOutboxSyncing(false);
+      }
+    },
+    [lang, showToast]
+  );
 
-    const unsub = subscribeToApiMutations((evt) => {
-      const path = evt.path.split('?')[0];
-      // Skip non-ledger or hydration routes
-      if (
-        path.startsWith('/api/sync/') ||
-        path.startsWith('/api/auth/') ||
-        path.startsWith('/api/events') ||
-        path.startsWith('/api/calling/')
-      ) {
+  // Keep pending outbox badge count synced & auto-flush when Firebase connects or browser reconnects online
+  useEffect(() => {
+    if (!user) {
+      setPendingCloudOutboxCount(0);
+      return;
+    }
+    const cid = committee?.committeeId || user.committeeId || 'CMT-SGN-0001';
+    const activeFbUser = firebaseUser || auth.currentUser;
+    if (isAdminRole(user.role) && activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+      void flushPendingCloudOutbox(activeFbUser, committee, true);
+    } else {
+      void countPendingCloudMutations(cid)
+        .then((n) => setPendingCloudOutboxCount(n))
+        .catch(() => {});
+    }
+
+    const handleOnline = () => {
+      const curFb = firebaseUserRef.current || auth.currentUser;
+      if (userRef.current && isAdminRole(userRef.current.role) && curFb && isFirebaseTenantAuthenticated(curFb)) {
+        void flushPendingCloudOutbox(curFb, committeeRef.current, true);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [user, committee, firebaseUser, flushPendingCloudOutbox]);
+
+  // Mid-session Render server restart / redeploy auto-recovery (via X-Server-Boot-Id header)
+  useEffect(() => {
+    if (!user) return;
+    const unsub = subscribeToServerRestart(() => {
+      const activeFbUser = firebaseUserRef.current || auth.currentUser;
+      const activeCommittee = committeeRef.current;
+      if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return;
+      if (isHydratingBackendRef.current) return;
+
+      isHydratingBackendRef.current = true;
+      (async () => {
+        try {
+          const snapshot = await loadLatestCommitteeSnapshotFromFirestore(activeFbUser, activeCommittee);
+          if (snapshot.hasData) {
+            firestoreKnownCountsRef.current = {
+              funds: snapshot.funds.length,
+              members: snapshot.members.length,
+              transactions: snapshot.transactions.length,
+            };
+            lastFirestoreSnapshotRef.current = snapshot;
+            applyFirestoreSnapshotToUi(snapshot, activeCommittee);
+            await apiRequest('/api/sync/hydrate-from-firestore', {
+              method: 'POST',
+              body: snapshot,
+              skipCloudCommit: true,
+            }).catch(() => {});
+          }
+          await loadAllData();
+        } catch {
+          // Non-blocking: UI keeps Firestore data intact
+        } finally {
+          isHydratingBackendRef.current = false;
+        }
+      })();
+    });
+    return () => unsub();
+  }, [user, applyFirestoreSnapshotToUi, loadAllData]);
+
+  // Rule 1 & Rule 9: AWAITED Cloud-First Direct Commit Hook on EVERY persistent data mutation.
+  // If Firebase Cloud Database rejects a write, apiRequest() rejects so the UI NEVER shows a fake Success message!
+  useEffect(() => {
+    if (!user) return;
+
+    const unregister = registerCloudCommitHook(async (evt) => {
+      const cleanPath = evt.path.split('?')[0];
+      if (!isCloudDataMutationPath(evt.method, cleanPath)) {
+        return;
+      }
+
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+      const adminUser = isAdminRole(currentUser.role);
+      // Members only trigger cloud sync on their own payment submission; all ledger mutations are Admin/Owner
+      if (!adminUser && cleanPath !== '/api/submissions') {
         return;
       }
 
       const activeFbUser = firebaseUserRef.current || auth.currentUser;
       const activeCommittee = committeeRef.current;
-      if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return;
+      const activeCid = activeCommittee?.committeeId || currentUser.committeeId || 'CMT-SGN-0001';
 
-      const body = (evt.body && typeof evt.body === 'object' ? evt.body : {}) as Record<string, any>;
-      const resp = (evt.response && typeof evt.response === 'object' ? evt.response : {}) as Record<string, any>;
-
-      // 1. Immediate direct Member DELETE in Firestore
-      const delMemberMatch = evt.method === 'DELETE' ? path.match(/^\/api\/members\/([^/]+)$/) : null;
-      if (delMemberMatch) {
-        const deletedMemberId = decodeURIComponent(delMemberMatch[1]);
-        void deleteDirectMemberInFirestore(activeCommittee, deletedMemberId, activeFbUser).then((ok) => {
-          if (ok && firestoreKnownCountsRef.current) {
+      // Case A: Connected Firebase Cloud account -> AWAIT direct Firestore write before resolving
+      if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+        try {
+          await commitApiMutationToFirestore(
+            activeCommittee,
+            { method: evt.method, path: cleanPath, body: evt.body, response: evt.response },
+            activeFbUser
+          );
+          if (evt.method === 'DELETE' && /^\/api\/members\/[^/]+$/.test(cleanPath) && firestoreKnownCountsRef.current) {
             firestoreKnownCountsRef.current = {
               ...firestoreKnownCountsRef.current,
               members: Math.max(0, firestoreKnownCountsRef.current.members - 1),
             };
           }
-        });
-        immediateSyncPendingRef.current = true;
-        return;
-      }
+          immediateSyncPendingRef.current = true;
+          return;
+        } catch (err: any) {
+          const errMsg = String(err?.message || err || 'Unknown Cloud Database error');
+          const isOfflineErr =
+            (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+            /unavailable|network|offline|failed to get document|client is offline/i.test(errMsg);
 
-      // 2. Immediate direct Fund ADD / EDIT in Firestore
-      if (path === '/api/funds' || /^\/api\/funds\/[^/]+$/.test(path)) {
-        const pathId = path.startsWith('/api/funds/') ? decodeURIComponent(path.slice('/api/funds/'.length)) : '';
-        const fundObj = resp.fund || { ...body, id: resp.id || pathId || body.id || '' };
-        if (fundObj && fundObj.id) {
-          void writeDirectFundToFirestore(activeCommittee, fundObj, activeFbUser);
+          if (isOfflineErr && adminUser) {
+            await enqueuePendingCloudMutation(
+              activeCid,
+              { method: evt.method, path: cleanPath, body: evt.body, response: evt.response },
+              errMsg
+            );
+            const n = await countPendingCloudMutations(activeCid).catch(() => 1);
+            setPendingCloudOutboxCount(n);
+            showToast(
+              lang === 'en'
+                ? 'Saved offline in device queue — will auto-sync to Cloud Database when internet returns.'
+                : lang === 'ur'
+                ? 'آف لائن محفوظ ہو گیا — انٹرنیٹ واپس آتے ہی کلاؤڈ ڈیٹابیس میں خود بخود سنک ہو جائے گا۔'
+                : 'ऑफ़लाइन डिवाइस में सेव हो गया — इंटरनेट आते ही स्थायी Cloud Database में अपने-आप सेव हो जाएगा।',
+              'error'
+            );
+            return;
+          }
+
+          // Honest Error Handling (Rule 9): throw so apiRequest() rejects and NO fake Success Message is shown!
+          throw new Error(
+            lang === 'en'
+              ? `Cloud Database save failed (${errMsg}). Record is NOT confirmed in permanent Cloud storage.`
+              : lang === 'ur'
+              ? `کلاؤڈ ڈیٹابیس میں محفوظ نہیں ہو سکا (${errMsg})۔ براہِ کرم کلاؤڈ کنکشن چیک کر کے دوبارہ کوشش کریں۔`
+              : `Cloud Database में डेटा सेव नहीं हो सका (${errMsg})। कृपया Cloud कनेक्शन जांचें और दोबारा प्रयास करें।`
+          );
         }
-        immediateSyncPendingRef.current = true;
-        return;
       }
 
-      // 3. Immediate direct Member ADD / EDIT in Firestore
-      if (path === '/api/members' || /^\/api\/members\/[^/]+$/.test(path)) {
-        const pathId = path.startsWith('/api/members/') ? decodeURIComponent(path.slice('/api/members/'.length)) : '';
-        const memberObj = resp.member || { ...body, id: resp.id || pathId || body.id || '' };
-        if (memberObj && memberObj.id) {
-          void writeDirectMemberToFirestore(activeCommittee, memberObj, activeFbUser);
-        }
-        immediateSyncPendingRef.current = true;
-        return;
-      }
-
-      // 4. Immediate direct Transaction ADD / EDIT / APPROVE / REJECT / REVERSE in Firestore
-      if (path === '/api/transactions' || path.startsWith('/api/transactions/')) {
-        const seg = path.slice('/api/transactions/'.length).split('/')[0];
-        const txnObj = resp.transaction || { ...body, id: resp.id || (seg ? decodeURIComponent(seg) : '') || body.id || '' };
-        if (txnObj && txnObj.id) {
-          void writeDirectTransactionToFirestore(activeCommittee, txnObj, activeFbUser);
-        }
-        immediateSyncPendingRef.current = true;
-        return;
-      }
-
-      // 5. Immediate direct Settings UPDATE in Firestore
-      if (path === '/api/settings') {
-        const nextSettings = resp.settings || body;
-        if (nextSettings && typeof nextSettings === 'object') {
-          void writeDirectSettingsToFirestore(activeCommittee, nextSettings as AppSettings, activeFbUser);
-        }
-        immediateSyncPendingRef.current = true;
-        return;
-      }
-
-      // 6. Any other committee ledger mutation (contributions, banks, salaries, committee positions, closings, submissions)
-      if (
-        path.startsWith('/api/members/') ||
-        path.startsWith('/api/banks') ||
-        path.startsWith('/api/salaries') ||
-        path.startsWith('/api/committee') ||
-        path.startsWith('/api/closings') ||
-        path.startsWith('/api/submissions') ||
-        path.startsWith('/api/committees/')
-      ) {
-        immediateSyncPendingRef.current = true;
+      // Case B: Admin/Owner signed in with local ID + Password (Firebase Cloud session not linked yet)
+      // Safely persist the mutation into durable browser IndexedDB outbox and clearly notify the Admin
+      // so they can link Google Cloud Backup with 1 click and never lose data on server restart.
+      if (adminUser) {
+        await enqueuePendingCloudMutation(
+          activeCid,
+          { method: evt.method, path: cleanPath, body: evt.body, response: evt.response },
+          'Firebase Cloud Backup not connected yet'
+        );
+        const n = await countPendingCloudMutations(activeCid).catch(() => 1);
+        setPendingCloudOutboxCount(n);
       }
     });
 
-    return () => unsub();
-  }, [user]);
+    return () => unregister();
+  }, [user, lang, showToast]);
 
   // Rule 1 & Rule 2: Immediate post-mutation Firestore flush (300ms) + safe background sync (strictly guarded against empty overwrites)
   useEffect(() => {
@@ -793,8 +1064,12 @@ export default function App() {
     const fbUser = await signInWithGoogle();
     await ensureFirebaseUserProfile(fbUser, user?.username);
     setFirebaseUser(fbUser);
+    // Immediately flush any locally queued IndexedDB mutations to Firebase Cloud!
+    if (userRef.current && isAdminRole(userRef.current.role)) {
+      void flushPendingCloudOutbox(fbUser, committeeRef.current, true);
+    }
     return fbUser;
-  }, [user?.username]);
+  }, [user?.username, flushPendingCloudOutbox]);
 
   const handleSyncToFirestore = useCallback(async () => {
     const activeFbUser = firebaseUser || auth.currentUser;
@@ -868,6 +1143,7 @@ export default function App() {
     immediateSyncPendingRef.current = false;
     lastSyncedDigestRef.current = '';
     setInitialDataLoaded(false);
+    setPendingCloudOutboxCount(0);
     callingClient.disconnect();
     setAuthToken(null);
     setUser(null);
@@ -875,26 +1151,283 @@ export default function App() {
     setSummary(null);
     setSettings(null);
     setPendingSignupsCount(0);
+    setMeetings([]);
+    setDismissedMeetingIds([]);
+    setNoticeBoardOpen(false);
+    seenNoticeIdsRef.current.clear();
+    navHistoryRef.current = [];
+    setHasExplicitDirtyForm(false);
+    setUnsavedConfirmOpen(false);
+    setExitModalOpen(false);
     setActiveTab('dashboard');
     setMobileMoreOpen(false);
     setUnauthScreen('login');
     setLoginInitialMode('login');
   }
 
+  const navigateToTab = useCallback(
+    (tab: NavKey, ctx?: string, recordHistory = true) => {
+      if (tab === 'owner_panel' && !isOwnerRole(userRef.current?.role)) {
+        setActiveTab('dashboard');
+        return;
+      }
+      if (tab === 'admin_panel' && !isAdminRole(userRef.current?.role)) {
+        setActiveTab('dashboard');
+        return;
+      }
+      if (recordHistory && tab !== activeTab) {
+        const nextStack = [...navHistoryRef.current, { tab: activeTab, subContext }];
+        navHistoryRef.current = nextStack.slice(-30);
+      }
+      setHasExplicitDirtyForm(false);
+      setActiveTab(tab);
+      setSubContext(ctx);
+      setMobileMoreOpen(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [activeTab, subContext]
+  );
+
   function handleNavigate(tab: string, ctx?: string) {
-    if (tab === 'owner_panel' && !isOwnerRole(user?.role)) {
-      setActiveTab('dashboard');
-      return;
-    }
-    if (tab === 'admin_panel' && !isAdminRole(user?.role)) {
-      setActiveTab('dashboard');
-      return;
-    }
-    setActiveTab(tab as NavKey);
-    setSubContext(ctx);
-    setMobileMoreOpen(false);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    navigateToTab(tab as NavKey, ctx, true);
   }
+
+  // Feature 2: Global unsaved form detector + Mobile/Android/PWA Back Button Controller
+  const { isAnyFormDirty, clearFormDirty } = useGlobalFormDirtyTracker(
+    `${user?.id || 'guest'}:${activeTab}:${unauthScreen}`
+  );
+
+  const handleBackButtonPress = useCallback(() => {
+    // 1. If Unsaved Form dialog is already open, keep it open until user explicitly chooses
+    if (unsavedConfirmOpen) return;
+
+    // 2. Rule 4: If Exit Confirmation dialog is already open, a 2nd Back press MUST NOT close the app!
+    if (exitModalOpen) return;
+
+    // 3. Close open overlays/drawers first
+    if (mobileMoreOpen) {
+      setMobileMoreOpen(false);
+      return;
+    }
+    if (noticeBoardOpen) {
+      setNoticeBoardOpen(false);
+      return;
+    }
+
+    // 4. Compute safe destination (Back Button NEVER triggers logout)
+    let proceedAction: () => void;
+    if (!user) {
+      if (unauthScreen === 'preview') {
+        proceedAction = () => {
+          setUnauthScreen('login');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        };
+      } else {
+        proceedAction = () => {
+          setExitBrowserHint(false);
+          setExitModalOpen(true);
+        };
+      }
+    } else {
+      const homeTab: NavKey = isOwnerRole(user.role) ? 'owner_panel' : 'dashboard';
+      if (activeTab !== homeTab) {
+        proceedAction = () => {
+          const stack = [...navHistoryRef.current];
+          let target: { tab: NavKey; subContext?: string } | undefined;
+          while (stack.length > 0) {
+            const popped = stack.pop();
+            if (popped && popped.tab !== activeTab) {
+              target = popped;
+              break;
+            }
+          }
+          navHistoryRef.current = stack;
+          navigateToTab(target ? target.tab : homeTab, target?.subContext, false);
+        };
+      } else {
+        // Rule 3: On Main Home Page, 1st Back press opens Exit Confirmation Modal (never exits immediately)
+        proceedAction = () => {
+          setExitBrowserHint(false);
+          setExitModalOpen(true);
+        };
+      }
+    }
+
+    // 5. Rule 2: If user has unsaved input in any form, ask before discarding data
+    if (hasExplicitDirtyForm || isAnyFormDirty()) {
+      pendingBackActionRef.current = proceedAction;
+      setUnsavedConfirmOpen(true);
+      return;
+    }
+
+    proceedAction();
+  }, [
+    unsavedConfirmOpen,
+    exitModalOpen,
+    mobileMoreOpen,
+    noticeBoardOpen,
+    user,
+    unauthScreen,
+    activeTab,
+    hasExplicitDirtyForm,
+    isAnyFormDirty,
+    navigateToTab,
+  ]);
+
+  const { releaseGuard, rearmGuard } = useMobileBackButton({
+    onBackPress: handleBackButtonPress,
+    enabled: !authChecking,
+  });
+
+  const handleConfirmAppExit = useCallback(() => {
+    const exitedNatively = performConfirmedAppExit(releaseGuard);
+    if (!exitedNatively) {
+      // If running inside a desktop/mobile browser tab that blocks programmatic close,
+      // re-arm the guard softly and display a helpful guidance note while keeping the session intact.
+      setExitBrowserHint(true);
+      window.setTimeout(() => {
+        rearmGuard();
+      }, 600);
+    }
+  }, [releaseGuard, rearmGuard]);
+
+  const handleConfirmDiscardForm = useCallback(() => {
+    clearFormDirty();
+    setHasExplicitDirtyForm(false);
+    setUnsavedConfirmOpen(false);
+    const action = pendingBackActionRef.current;
+    pendingBackActionRef.current = null;
+    if (action) action();
+  }, [clearFormDirty]);
+
+  const backButtonModals = (
+    <>
+      {/* Unsaved Form Data Protection Modal (Feature 2 — Rule 2) */}
+      {unsavedConfirmOpen && (
+        <div
+          className="no-print fixed inset-0 z-[80] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-form-modal-title"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#13201A] border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3
+                  id="unsaved-form-modal-title"
+                  className="text-base font-extrabold text-slate-900 dark:text-slate-100"
+                >
+                  {lang === 'en'
+                    ? 'Discard unsaved form data?'
+                    : lang === 'ur'
+                    ? 'کیا غیر محفوظ فارم ڈیٹا چھوڑ دیں؟'
+                    : 'भरा हुआ डेटा सुरक्षित नहीं है!'}
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                  {lang === 'en'
+                    ? 'You have entered data in this form. Going back now will lose your unsaved entries.'
+                    : lang === 'ur'
+                    ? 'آپ نے اس فارم میں معلومات درج کی ہیں۔ واپس جانے پر غیر محفوظ ڈیٹا ختم ہو جائے گا۔'
+                    : 'आपने इस फॉर्म में जानकारी भरी है। अभी वापस जाने पर बिना सहेजा गया डेटा हट जाएगा। क्या आप वाकई वापस जाना चाहते हैं?'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  pendingBackActionRef.current = null;
+                  setUnsavedConfirmOpen(false);
+                }}
+                className="min-h-[42px] px-4 rounded-xl bg-[#0B4F32] hover:bg-[#083B25] text-white text-xs font-bold transition-colors"
+              >
+                {lang === 'en' ? 'Stay on Form' : lang === 'ur' ? 'فارم پر رہیں' : 'नहीं, यहीं रहें'}
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDiscardForm}
+                className="min-h-[42px] px-4 rounded-xl border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-bold transition-colors"
+              >
+                {lang === 'en' ? 'Discard & Go Back' : lang === 'ur' ? 'چھوڑیں اور واپس جائیں' : 'हां, वापस जाएं'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Main Home Page Exit Confirmation Modal (Feature 2 — Rules 3, 4, 5, 7) */}
+      {exitModalOpen && (
+        <div
+          className="no-print fixed inset-0 z-[80] bg-black/65 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exit-app-modal-title"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-[#13201A] border border-slate-200 dark:border-slate-700 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <img
+                src={COMMITTEE_LOGO_URL}
+                alt="AMANAT"
+                referrerPolicy="no-referrer"
+                className="w-11 h-11 rounded-xl object-contain shrink-0"
+              />
+              <div className="min-w-0">
+                <h3
+                  id="exit-app-modal-title"
+                  className="text-base font-extrabold text-slate-900 dark:text-slate-100 leading-snug"
+                >
+                  क्या आप ऐप से बाहर निकलना चाहते हैं?
+                </h3>
+                {lang === 'en' && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Do you want to exit the app?
+                  </p>
+                )}
+                {lang === 'ur' && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5" dir="rtl">
+                    کیا آپ ایپ سے باہر نکلنا چاہتے ہیں؟
+                  </p>
+                )}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5">
+                  आपका लॉगिन सेशन और कमिटी डेटा पूरी तरह सुरक्षित रहेगा (लॉगआउट नहीं होगा)।
+                </p>
+              </div>
+            </div>
+
+            {exitBrowserHint && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
+                मोबाइल ब्राउज़र में आप अब सुरक्षित रूप से यह टैब बंद कर सकते हैं या Home बटन दबा सकते हैं। आपका लॉगिन सुरक्षित है।
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setExitModalOpen(false);
+                  setExitBrowserHint(false);
+                  rearmGuard();
+                }}
+                className="min-h-[44px] px-4 rounded-xl bg-[#0B4F32] hover:bg-[#083B25] text-white text-xs font-bold transition-colors"
+              >
+                नहीं, ऐप में रहें
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmAppExit}
+                className="min-h-[44px] px-4 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-xs font-bold transition-colors"
+              >
+                हां, ऐप बंद करें
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
 
   // Keep browser tab title synced with protected Main App Name (zero real committee name in Public Preview)
   useEffect(() => {
@@ -928,51 +1461,59 @@ export default function App() {
   if (!user) {
     if (unauthScreen === 'preview') {
       return (
-        <PublicPreviewView
-          lang={lang}
-          setLang={setLang}
-          dark={dark}
-          setDark={setDark}
-          onOpenLogin={() => {
-            setLoginInitialMode('login');
-            setUnauthScreen('login');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-          onOpenRegister={() => {
-            setLoginInitialMode('register');
-            setUnauthScreen('login');
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-          }}
-        />
+        <>
+          <PublicPreviewView
+            lang={lang}
+            setLang={setLang}
+            dark={dark}
+            setDark={setDark}
+            onOpenLogin={() => {
+              setLoginInitialMode('login');
+              setUnauthScreen('login');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onOpenRegister={() => {
+              setLoginInitialMode('register');
+              setUnauthScreen('login');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+          {backButtonModals}
+        </>
       );
     }
 
     return (
-      <LoginScreen
-        lang={lang}
-        setLang={setLang}
-        dark={dark}
-        setDark={setDark}
-        isDemoDataActive={publicBrand.isDemoDataActive}
-        appMainName={publicBrand.appMainName}
-        committeeName={publicBrand.committeeName}
-        committeeAddress={publicBrand.committeeAddress}
-        appLogoUrl={publicBrand.appLogoUrl}
-        ownerCredentialsClaimed={publicBrand.ownerCredentialsClaimed}
-        registeredCommitteesCount={publicBrand.registeredCommitteesCount}
-        initialAuthMode={loginInitialMode}
-        onExplorePreview={() => {
-          setUnauthScreen('preview');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-        onLoginSuccess={(u, c) => {
-          setUser(u);
-          if (c) setCommittee(c);
-          setUnauthScreen('login');
-          setLoginInitialMode('login');
-          setActiveTab(isOwnerRole(u.role) ? 'owner_panel' : 'dashboard');
-        }}
-      />
+      <>
+        <LoginScreen
+          lang={lang}
+          setLang={setLang}
+          dark={dark}
+          setDark={setDark}
+          isDemoDataActive={publicBrand.isDemoDataActive}
+          appMainName={publicBrand.appMainName}
+          committeeName={publicBrand.committeeName}
+          committeeAddress={publicBrand.committeeAddress}
+          appLogoUrl={publicBrand.appLogoUrl}
+          ownerCredentialsClaimed={publicBrand.ownerCredentialsClaimed}
+          registeredCommitteesCount={publicBrand.registeredCommitteesCount}
+          initialAuthMode={loginInitialMode}
+          onExplorePreview={() => {
+            setUnauthScreen('preview');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          onLoginSuccess={(u, c) => {
+            seenNoticeIdsRef.current.clear();
+            navHistoryRef.current = [];
+            setUser(u);
+            if (c) setCommittee(c);
+            setUnauthScreen('login');
+            setLoginInitialMode('login');
+            setActiveTab(isOwnerRole(u.role) ? 'owner_panel' : 'dashboard');
+          }}
+        />
+        {backButtonModals}
+      </>
     );
   }
 
@@ -1040,6 +1581,12 @@ export default function App() {
       badge: summary?.pendingApprovalsCount ? summary.pendingApprovalsCount : undefined,
     },
     { key: 'committee', label: t(lang, 'navCommittee'), icon: Crown },
+    {
+      key: 'meetings',
+      label: t(lang, 'navMeetings'),
+      icon: Megaphone,
+      badge: undismissedImportantMeetings.length > 0 ? undismissedImportantMeetings.length : undefined,
+    },
     { key: 'reminders', label: t(lang, 'navReminders'), icon: Bell },
     { key: 'google_chat', label: t(lang, 'navGoogleChat'), icon: MessageSquare },
     { key: 'reports', label: t(lang, 'navReports'), icon: FileBarChart2 },
@@ -1258,6 +1805,87 @@ export default function App() {
           </div>
         )}
 
+        {/* Compact Permanent Cloud Backup Alert (shown ONLY to Admin/Owner when Cloud DB isn't linked or records are pending sync) */}
+        {isAdmin && (!firebaseUser || !isFirebaseTenantAuthenticated(firebaseUser) || pendingCloudOutboxCount > 0) && (
+          <div className="no-print bg-amber-50/95 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-800/70 px-4 sm:px-6 py-2 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              {!firebaseUser || !isFirebaseTenantAuthenticated(firebaseUser) ? (
+                <CloudOff className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
+              ) : (
+                <CloudUpload className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
+              )}
+              <span className="font-medium leading-snug">
+                {!firebaseUser || !isFirebaseTenantAuthenticated(firebaseUser)
+                  ? pendingCloudOutboxCount > 0
+                    ? lang === 'en'
+                      ? `${pendingCloudOutboxCount} entry(s) saved locally — connect Permanent Cloud Backup so data never disappears on server restart.`
+                      : lang === 'ur'
+                      ? `${pendingCloudOutboxCount} اندراجات مقامی طور پر محفوظ ہیں — مستقل کلاؤڈ بیک اپ جوڑیں تاکہ سرور ری اسٹارٹ پر ڈیٹا محفوظ رہے۔`
+                      : `${pendingCloudOutboxCount} एंट्री अभी लोकल सेव हैं — स्थायी Cloud Database जोड़ें ताकि सर्वर रीस्टार्ट पर डेटा कभी न हटे।`
+                    : lang === 'en'
+                    ? 'Signed in with local ID — connect Permanent Cloud Backup to permanently save every record in Firebase Cloud.'
+                    : lang === 'ur'
+                    ? 'لوکل آئی ڈی سے لاگ اِن ہیں — ہر ریکارڈ کو مستقل محفوظ رکھنے کے لیے کلاؤڈ بیک اپ جوڑیں۔'
+                    : 'आप लोकल ID से लॉगिन हैं — हर एंट्री को स्थायी Cloud Database में सुरक्षित रखने के लिए Cloud Backup जोड़ें।'
+                  : lang === 'en'
+                  ? `${pendingCloudOutboxCount} pending entry(s) waiting to sync to Permanent Cloud Database.`
+                  : lang === 'ur'
+                  ? `${pendingCloudOutboxCount} زیر التوا اندراجات کلاؤڈ ڈیٹابیس میں سنک ہونے کے منتظر ہیں۔`
+                  : `${pendingCloudOutboxCount} लंबित एंट्री स्थायी Cloud Database में सिंक होने के लिए तैयार हैं।`}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={cloudOutboxSyncing}
+              onClick={async () => {
+                try {
+                  if (!firebaseUser || !isFirebaseTenantAuthenticated(firebaseUser)) {
+                    const fbUser = await handleConnectFirebase();
+                    await flushPendingCloudOutbox(fbUser, committee, true);
+                    showToast(
+                      lang === 'en'
+                        ? 'Permanent Cloud Database connected & synced!'
+                        : lang === 'ur'
+                        ? 'مستقل کلاؤڈ ڈیٹابیس منسلک اور سنک ہو گیا!'
+                        : 'स्थायी Cloud Database सफलतापूर्वक जुड़ और सिंक हो गया!',
+                      'success'
+                    );
+                  } else {
+                    const res = await flushPendingCloudOutbox(firebaseUser, committee, true);
+                    if (res.remaining > 0) {
+                      showToast(
+                        lang === 'en'
+                          ? `${res.remaining} entry(s) could not sync yet. Please check internet connection and retry.`
+                          : `${res.remaining} एंट्री अभी सिंक नहीं हो सकीं। कृपया इंटरनेट जांचकर दोबारा प्रयास करें।`,
+                        'error'
+                      );
+                    }
+                  }
+                } catch (err: any) {
+                  showToast(err?.message || 'Cloud Database sync failed.', 'error');
+                }
+              }}
+              className="min-h-[32px] px-3 rounded-lg bg-[#0B4F32] hover:bg-[#083B25] disabled:opacity-60 text-white text-[11px] font-bold whitespace-nowrap shrink-0 transition-colors"
+            >
+              {cloudOutboxSyncing
+                ? lang === 'en'
+                  ? 'Syncing...'
+                  : 'सिंक हो रहा है...'
+                : !firebaseUser || !isFirebaseTenantAuthenticated(firebaseUser)
+                ? lang === 'en'
+                  ? 'Connect Cloud Backup'
+                  : lang === 'ur'
+                  ? 'کلاؤڈ بیک اپ جوڑیں'
+                  : 'Cloud Backup जोड़ें'
+                : lang === 'en'
+                ? 'Sync Cloud Now'
+                : lang === 'ur'
+                ? 'ابھی کلاؤڈ سنک کریں'
+                : 'अभी Cloud सिंक करें'}
+            </button>
+          </div>
+        )}
+
         {/* Toast Notification */}
         {toast && (
           <div className="no-print fixed top-16 right-4 z-50 max-w-sm">
@@ -1443,6 +2071,21 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'meetings' && (
+            <MeetingsView
+              user={user}
+              committee={committee}
+              lang={lang}
+              meetings={meetings}
+              dismissedMeetingIds={dismissedMeetingIds}
+              onRefreshMeetings={loadMeetings}
+              onDismissSingle={handleDismissSingleMeeting}
+              onRestoreNotice={handleRestoreNotice}
+              onNotify={showToast}
+              onFormDirtyChange={setHasExplicitDirtyForm}
+            />
+          )}
+
           {activeTab === 'google_chat' && (
             <GoogleChatView
               user={user}
@@ -1535,7 +2178,7 @@ export default function App() {
             onClick={() => setMobileMoreOpen(true)}
             className={`flex flex-col items-center justify-center gap-0.5 min-h-[48px] ${
               mobileMoreOpen ||
-              ['profile', 'owner_panel', 'admin_panel', 'marriage_fund', 'calling', 'salaries', 'bank', 'approvals', 'committee', 'reminders', 'google_chat', 'settings'].includes(activeTab)
+              ['profile', 'owner_panel', 'admin_panel', 'meetings', 'marriage_fund', 'calling', 'salaries', 'bank', 'approvals', 'committee', 'reminders', 'google_chat', 'settings'].includes(activeTab)
                 ? 'text-[#0B4F32] dark:text-emerald-400 font-bold'
                 : 'text-slate-500 dark:text-slate-400'
             }`}
@@ -1631,6 +2274,25 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Feature 1: First-Screen Meeting & Notice Board Modal (for undismissed important notices) */}
+      {noticeBoardOpen && undismissedImportantMeetings.length > 0 && (
+        <MeetingNoticeBoardModal
+          lang={lang}
+          committeeName={effectiveCommitteeTitle}
+          village={committee?.village}
+          meetings={undismissedImportantMeetings}
+          onDismissSingle={handleDismissSingleMeeting}
+          onDismissAllFromHome={handleDismissAllFromHome}
+          onCloseTemporary={() => setNoticeBoardOpen(false)}
+          onOpenAllMeetings={() => {
+            setNoticeBoardOpen(false);
+            handleNavigate('meetings');
+          }}
+        />
+      )}
+
+      {/* Feature 2: Unsaved Form & Exit Confirmation Modals */}
+      {backButtonModals}
     </div>
   );
 }

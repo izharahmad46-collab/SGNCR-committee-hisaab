@@ -702,5 +702,41 @@ export interface UserActivityData {
   }[];
 }
 
+// =========================================================================
+// COMMITTEE MEETINGS & NOTICE BOARD TYPES ("कमिटी बैठक एवं फैसले")
+// =========================================================================
+
+export interface CommitteeMeetingRecord {
+  id: string;
+  committeeId: string;
+  village: string;
+  meetingDate: string; // YYYY-MM-DD
+  location: string;
+  subject: string;
+  decisions: string;
+  resolutionsPassed: string;
+  rulesPassed: string;
+  nextMeetingDate: string; // YYYY-MM-DD or ''
+  details: string;
+  photoUrl: string;
+  isImportant: boolean;
+  postedById: string;
+  postedByName: string;
+  postedByRole: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MeetingsFeedResponse {
+  committeeId: string;
+  committeeName: string;
+  village: string;
+  meetings: CommitteeMeetingRecord[];
+  dismissedMeetingIds: string[];
+  undismissedCount: number;
+  latestMeetingId: string | null;
+}
+
+
 
 

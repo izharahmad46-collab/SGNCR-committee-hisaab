@@ -100,6 +100,20 @@ service cloud.firestore {
       return isCommitteeOwner(committeeId) || isCommitteeAdmin(committeeId);
     }
 
+    function isCommitteeMemberOrManager(committeeId) {
+      return isCommitteeManager(committeeId)
+        || (
+          isTenantAuthenticated()
+          && isValidCommitteeId(committeeId)
+          && exists(/databases/$(database)/documents/committees/$(committeeId)/user_profiles/$(request.auth.uid))
+          && get(/databases/$(database)/documents/committees/$(committeeId)/user_profiles/$(request.auth.uid)).data.accountStatus == 'active'
+        );
+    }
+
+    function isValidIsoDate(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
     function isNonEmptyString(val, maxLen) {
       return val is string && val.size() >= 1 && val.size() <= maxLen;
     }
@@ -514,6 +528,35 @@ service cloud.firestore {
         && data.committeeId == committeeId
         && isValidCommitteeId(data.committeeId)
         && isNonEmptyString(data.ownerUid, 128)
+        && data.receiptNo is string && data.receiptNo.size() >= 3 && data.receiptNo.size() <= 48
+        && data.entryType in ['collection', 'payout']
+        && data.date is string && data.date.size() == 10
+        && data.amount is number && data.amount >= 1 && data.amount <= 100000000
+        && data.paymentMethod in ['Cash', 'UPI', 'Bank']
+        && data.partyName is string && data.partyName.size() >= 2 && data.partyName.size() <= 160
+        && isOptionalString(data, 'guardianName', 160)
+        && isOptionalString(data, 'marriageDate', 16)
+        && isOptionalString(data, 'notes', 500)
+        && data.status in ['approved', 'pending_approval', 'rejected']
+        && isNonEmptyString(data.createdByName, 120)
+        && isOptionalString(data, 'approvedByName', 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLegacyMarriageFundEntry(data, entryId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'receiptNo', 'entryType', 'date',
+          'amount', 'paymentMethod', 'partyName', 'status', 'createdByName',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'receiptNo', 'entryType', 'date',
+          'amount', 'paymentMethod', 'partyName', 'guardianName', 'marriageDate',
+          'notes', 'status', 'createdByName', 'approvedByName', 'createdAt', 'updatedAt'
+        ])
+        && data.id == entryId
+        && data.committeeId == 'CMT-SGN-0001'
         && data.receiptNo is string && data.receiptNo.size() >= 3 && data.receiptNo.size() <= 48
         && data.entryType in ['collection', 'payout']
         && data.date is string && data.date.size() == 10
@@ -957,6 +1000,91 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidLegacyMeeting(data, meetingId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'meetingDate', 'location', 'subject',
+          'isImportant', 'postedById', 'postedByName', 'postedByRole',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'village', 'meetingDate', 'location', 'subject',
+          'decisions', 'resolutionsPassed', 'rulesPassed', 'nextMeetingDate',
+          'details', 'photoUrl', 'isImportant', 'postedById', 'postedByName',
+          'postedByRole', 'createdAt', 'updatedAt'
+        ])
+        && data.id == meetingId
+        && data.committeeId == 'CMT-SGN-0001'
+        && isOptionalString(data, 'village', 160)
+        && isValidIsoDate(data.meetingDate)
+        && data.location is string && data.location.size() >= 2 && data.location.size() <= 200
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 240
+        && isOptionalString(data, 'decisions', 4000)
+        && isOptionalString(data, 'resolutionsPassed', 4000)
+        && isOptionalString(data, 'rulesPassed', 4000)
+        && (!('nextMeetingDate' in data) || data.nextMeetingDate == '' || isValidIsoDate(data.nextMeetingDate))
+        && isOptionalString(data, 'details', 12000)
+        && isOptionalString(data, 'photoUrl', 500)
+        && data.isImportant is bool
+        && isNonEmptyString(data.postedById, 128)
+        && isNonEmptyString(data.postedByName, 120)
+        && data.postedByRole in ['owner', 'admin_main', 'admin_secondary', 'committee_admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCommitteeTenantMeeting(data, committeeId, meetingId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'meetingDate', 'location', 'subject',
+          'isImportant', 'postedById', 'postedByName', 'postedByRole',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'village', 'meetingDate', 'location', 'subject',
+          'decisions', 'resolutionsPassed', 'rulesPassed', 'nextMeetingDate',
+          'details', 'photoUrl', 'isImportant', 'postedById', 'postedByName',
+          'postedByRole', 'createdAt', 'updatedAt'
+        ])
+        && data.id == meetingId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isOptionalString(data, 'village', 160)
+        && isValidIsoDate(data.meetingDate)
+        && data.location is string && data.location.size() >= 2 && data.location.size() <= 200
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 240
+        && isOptionalString(data, 'decisions', 4000)
+        && isOptionalString(data, 'resolutionsPassed', 4000)
+        && isOptionalString(data, 'rulesPassed', 4000)
+        && (!('nextMeetingDate' in data) || data.nextMeetingDate == '' || isValidIsoDate(data.nextMeetingDate))
+        && isOptionalString(data, 'details', 12000)
+        && isOptionalString(data, 'photoUrl', 500)
+        && data.isImportant is bool
+        && isNonEmptyString(data.postedById, 128)
+        && isNonEmptyString(data.postedByName, 120)
+        && data.postedByRole in ['owner', 'admin_main', 'admin_secondary', 'committee_admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMeetingNoticePreference(data, userId, committeeId) {
+      return data.keys().hasAll(['userId', 'committeeId', 'dismissedMeetingIds', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'committeeId', 'dismissedMeetingIds', 'updatedAt'])
+        && data.userId == userId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && data.dismissedMeetingIds is list
+        && data.dismissedMeetingIds.size() <= 500
+        && (
+          data.dismissedMeetingIds.size() == 0
+          || (
+            data.dismissedMeetingIds[0] is string
+            && data.dismissedMeetingIds[0].size() >= 1
+            && data.dismissedMeetingIds[0].size() <= 128
+          )
+        )
+        && data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // COLLECTION RULES
     // =========================================================================
@@ -993,6 +1121,18 @@ service cloud.firestore {
           )
         );
       allow delete: if false;
+
+      // 1a. Per-User Private Meeting Notice Board Preferences (Strict User-Only Isolation)
+      match /meeting_preferences/{committeeId} {
+        allow get: if isValidId(userId) && isValidCommitteeId(committeeId) && isOwner(userId);
+        allow list: if false;
+        allow create, update: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isOwner(userId)
+          && isValidMeetingNoticePreference(incoming(), userId, committeeId)
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId) && isValidCommitteeId(committeeId) && isOwner(userId);
+      }
     }
 
     // 2. Authorized Admin Registry (Exclusively controlled by the single App Owner)
@@ -1247,6 +1387,76 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // 16b. Committee Meetings & Notice Board for Primary Committee (CMT-SGN-0001 ONLY — Strict Cross-Village Isolation)
+    match /meetings/{meetingId} {
+      allow get: if isValidId(meetingId)
+        && isVerified()
+        && existing().committeeId == 'CMT-SGN-0001'
+        && (
+          isAdmin()
+          || (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'member'
+            && 'memberCode' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.memberCode.size() >= 1
+          )
+        );
+      allow list: if isVerified()
+        && resource.data.committeeId == 'CMT-SGN-0001'
+        && (
+          isAdmin()
+          || (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'member'
+            && 'memberCode' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.memberCode.size() >= 1
+          )
+        );
+      allow create: if isValidId(meetingId)
+        && isAdmin()
+        && isValidLegacyMeeting(incoming(), meetingId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(meetingId)
+        && isAdmin()
+        && isValidLegacyMeeting(incoming(), meetingId)
+        && incoming().committeeId == existing().committeeId
+        && incoming().postedById == existing().postedById
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'village', 'meetingDate', 'location', 'subject', 'decisions',
+          'resolutionsPassed', 'rulesPassed', 'nextMeetingDate', 'details',
+          'photoUrl', 'isImportant', 'updatedAt'
+        ]);
+      allow delete: if isValidId(meetingId) && isAdmin();
+    }
+
+    // 16c. Marriage Fund (Shadi Fund) Ledger for Primary Committee (CMT-SGN-0001 ONLY)
+    match /marriage_fund/{entryId} {
+      allow get: if isValidId(entryId) && isVerified();
+      allow list: if isVerified();
+      allow create: if isValidId(entryId)
+        && isAdmin()
+        && isValidLegacyMarriageFundEntry(incoming(), entryId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(entryId)
+        && isAdmin()
+        && isValidLegacyMarriageFundEntry(incoming(), entryId)
+        && existing().status == 'pending_approval'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().committeeId == existing().committeeId
+        && incoming().amount == existing().amount
+        && incoming().entryType == existing().entryType
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'approvedByName', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
     // =========================================================================
     // PHASE 1: MULTI-COMMITTEE ISOLATED TENANTS & IMMUTABLE SINGLE OWNER LOCK
     // =========================================================================
@@ -1426,7 +1636,7 @@ service cloud.firestore {
       // 17g. Phase 3: Tenant-Isolated Marriage Fund (Shadi Fund) Collection & Payout Ledger
       match /marriage_fund/{entryId} {
         allow get: if isValidId(entryId) && isCommitteeManager(committeeId);
-        allow list: if isVerified()
+        allow list: if isTenantAuthenticated()
           && resource.data.ownerUid == request.auth.uid
           && resource.data.committeeId == committeeId;
         allow create: if isValidId(entryId)
@@ -1779,6 +1989,67 @@ service cloud.firestore {
             'pendingSalaries', 'closingBalance', 'closedByName', 'reopenReason', 'updatedAt'
           ]);
         allow delete: if false;
+      }
+
+      // 17q. Village- & Committee-Isolated Meetings & Decisions Notice Board (Strict Cross-Village Isolation)
+      match /meetings/{meetingId} {
+        allow get: if isValidId(meetingId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeMemberOrManager(committeeId)
+          && existing().committeeId == committeeId;
+        allow list: if isTenantAuthenticated()
+          && isValidCommitteeId(committeeId)
+          && isCommitteeMemberOrManager(committeeId)
+          && resource.data.committeeId == committeeId;
+        allow create: if isValidId(meetingId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidCommitteeTenantMeeting(incoming(), committeeId, meetingId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (isCommitteeOwner(committeeId) && incoming().ownerUid == request.auth.uid)
+            || (
+              isCommitteeAdmin(committeeId)
+              && exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+              && incoming().ownerUid == get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid
+            )
+          );
+        allow update: if isValidId(meetingId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidCommitteeTenantMeeting(incoming(), committeeId, meetingId)
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().postedById == existing().postedById
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'village', 'meetingDate', 'location', 'subject', 'decisions',
+            'resolutionsPassed', 'rulesPassed', 'nextMeetingDate', 'details',
+            'photoUrl', 'isImportant', 'updatedAt'
+          ]);
+        allow delete: if isValidId(meetingId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId);
+      }
+
+      // 17r. Per-Member Home Notice Board Hide/Dismiss Preferences (Strict Single-User Isolation)
+      match /meeting_preferences/{userId} {
+        allow get: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isOwner(userId)
+          && isCommitteeMemberOrManager(committeeId);
+        allow list: if false;
+        allow create, update: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isOwner(userId)
+          && isCommitteeMemberOrManager(committeeId)
+          && isValidMeetingNoticePreference(incoming(), userId, committeeId)
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(userId)
+          && isValidCommitteeId(committeeId)
+          && isOwner(userId);
       }
     }
   }

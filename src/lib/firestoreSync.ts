@@ -27,6 +27,7 @@ import type {
   AppSettings,
   AuditLogRecord,
   BankAccountRecord,
+  CommitteeMeetingRecord,
   CommitteeMemberRecord,
   CommitteeProfile,
   DashboardSummary,
@@ -478,8 +479,8 @@ export async function syncCommitteeLedgerToFirestore(
     }
     await queueSet('members', id, memberDoc);
 
-    // Sync recent 12 months of contributions per member
-    for (const mh of (m.monthHistory || []).slice(-12)) {
+    // Sync ALL contribution months per member (never truncate historical months)
+    for (const mh of m.monthHistory || []) {
       if (!/^[0-9]{4}-[0-9]{2}$/.test(mh.monthKey)) continue;
       const cid = sanitizeId(`${id}_${mh.monthKey}`);
       const cStatus =
@@ -606,8 +607,8 @@ export async function syncCommitteeLedgerToFirestore(
     }
   }
 
-  // 8. Transactions (preserve create-only createdAt and update only status transitions)
-  for (const txn of payload.transactions.slice(0, 120)) {
+  // 8. Transactions (sync ALL transactions without arbitrary truncation; preserve create-only createdAt)
+  for (const txn of payload.transactions) {
     const id = sanitizeId(txn.id);
     const ref = doc(db, 'transactions', id);
     const path = `transactions/${id}`;
@@ -1571,6 +1572,8 @@ export interface FirestoreHydrationSnapshot {
   staff: Array<Record<string, unknown>>;
   positions: Array<Record<string, unknown>>;
   closings: Array<Record<string, unknown>>;
+  meetings?: Array<Record<string, unknown>>;
+  marriageFund?: Array<Record<string, unknown>>;
 }
 
 /**
@@ -1655,10 +1658,10 @@ export async function syncTenantCommitteeLedgerToFirestore(
     });
   }
 
-  // 2. Contributions (/committees/{cid}/contributions/{id})
+  // 2. Contributions (/committees/{cid}/contributions/{id}) — sync ALL months
   for (const m of payload.members) {
     const mid = sanitizeId(m.id);
-    for (const mh of (m.monthHistory || []).slice(-12)) {
+    for (const mh of m.monthHistory || []) {
       if (!/^[0-9]{4}-[0-9]{2}$/.test(mh.monthKey)) continue;
       const contribId = sanitizeId(`${mid}_${mh.monthKey}`);
       const cStatus =
@@ -1820,8 +1823,8 @@ export async function syncTenantCommitteeLedgerToFirestore(
     }
   }
 
-  // 8. Transactions (/committees/{cid}/transactions/{id}) — preserve immutable createdAt & txnNumber
-  for (const txn of payload.transactions.slice(0, 150)) {
+  // 8. Transactions (/committees/{cid}/transactions/{id}) — sync ALL transactions without truncation
+  for (const txn of payload.transactions) {
     const id = sanitizeId(txn.id);
     const ref = doc(db, 'committees', cid, 'transactions', id);
     const path = `committees/${cid}/transactions/${id}`;
@@ -1901,6 +1904,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
     staff: [],
     positions: [],
     closings: [],
+    meetings: [],
+    marriageFund: [],
   };
 
   if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
@@ -1923,6 +1928,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         staffSnap,
         posSnap,
         closingsSnap,
+        meetingsSnap,
+        marriageSnap,
       ] = await Promise.all([
         getDoc(doc(db, 'app_settings', 'default')).catch(() => null),
         getDocs(collection(db, 'funds')).catch(() => null),
@@ -1933,6 +1940,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         getDocs(collection(db, 'salaries')).catch(() => null),
         getDocs(collection(db, 'committee_members')).catch(() => null),
         getDocs(collection(db, 'monthly_closings')).catch(() => null),
+        getDocs(query(collection(db, 'meetings'), where('committeeId', '==', 'CMT-SGN-0001'), limit(500))).catch(() => null),
+        getDocs(collection(db, 'marriage_fund')).catch(() => null),
       ]);
 
       const settings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
@@ -1944,6 +1953,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       const staff = staffSnap ? staffSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
       const positions = posSnap ? posSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
       const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
+      const meetings = meetingsSnap ? meetingsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const marriageFund = marriageSnap ? marriageSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
 
       const hasData =
         members.length > 0 ||
@@ -1952,6 +1963,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         staff.length > 0 ||
         positions.length > 0 ||
         bankAccounts.length > 0 ||
+        meetings.length > 0 ||
+        marriageFund.length > 0 ||
         funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
       return {
@@ -1966,6 +1979,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         staff,
         positions,
         closings,
+        meetings,
+        marriageFund,
       };
     } catch {
       return empty;
@@ -1992,6 +2007,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       staffSnap,
       posSnap,
       closingsSnap,
+      meetingsSnap,
+      marriageSnap,
     ] = await Promise.all([
       getDoc(doc(db, 'committees', cid, 'settings', 'default')).catch(() => null),
       getDocs(tenantQuery('funds')).catch(() => null),
@@ -2002,6 +2019,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       getDocs(tenantQuery('salaries')).catch(() => null),
       getDocs(tenantQuery('committee_members')).catch(() => null),
       getDocs(tenantQuery('monthly_closings')).catch(() => null),
+      getDocs(query(collection(db, 'committees', cid, 'meetings'), where('committeeId', '==', cid), limit(500))).catch(() => null),
+      getDocs(tenantQuery('marriage_fund')).catch(() => null),
     ]);
 
     const rawSettings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
@@ -2040,6 +2059,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         })
       : [];
     const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
+    const meetings = meetingsSnap ? meetingsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const marriageFund = marriageSnap ? marriageSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
 
     const hasData =
       members.length > 0 ||
@@ -2048,6 +2069,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       staff.length > 0 ||
       positions.length > 0 ||
       bankAccounts.length > 0 ||
+      meetings.length > 0 ||
+      marriageFund.length > 0 ||
       funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
     return {
@@ -2062,6 +2085,8 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       staff,
       positions,
       closings,
+      meetings,
+      marriageFund,
     };
   } catch {
     return empty;
@@ -2704,6 +2729,872 @@ export function buildUiStateFromFirestoreSnapshot(
     settings,
   };
 }
+
+// =========================================================================
+// FEATURE 1: COMMITTEE MEETINGS & NOTICE BOARD DIRECT FIRESTORE SYNC
+// =========================================================================
+
+export async function writeDirectMeetingToFirestore(
+  committee: CommitteeProfile | null,
+  meeting: Partial<CommitteeMeetingRecord> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(meeting.id);
+  const mDate =
+    typeof meeting.meetingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(meeting.meetingDate)
+      ? meeting.meetingDate
+      : new Date().toISOString().slice(0, 10);
+  const nDate =
+    typeof meeting.nextMeetingDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(meeting.nextMeetingDate)
+      ? meeting.nextMeetingDate
+      : '';
+  const safePhoto =
+    typeof meeting.photoUrl === 'string' && meeting.photoUrl.length <= 500 && !meeting.photoUrl.startsWith('data:')
+      ? clip(meeting.photoUrl, 500)
+      : '';
+  const postedByRole = ['owner', 'admin_main', 'admin_secondary', 'committee_admin'].includes(
+    String(meeting.postedByRole || '')
+  )
+    ? String(meeting.postedByRole)
+    : 'admin_main';
+
+  const location = clip(meeting.location || 'Committee Hall', 200).padEnd(2, ' ');
+  const subject = clip(meeting.subject || 'Committee Meeting', 240).padEnd(3, ' ');
+
+  if (isLegacy) {
+    if (!(await isFirebaseAdminUser(fbUser))) return false;
+    const ref = doc(db, 'meetings', id);
+    try {
+      const snap = await getDoc(ref).catch(() => null);
+      if (!snap || !snap.exists()) {
+        await setDoc(ref, {
+          id,
+          committeeId: 'CMT-SGN-0001',
+          village: clip(meeting.village || committee?.village || '', 160),
+          meetingDate: mDate,
+          location,
+          subject,
+          decisions: clip(meeting.decisions || '', 4000),
+          resolutionsPassed: clip(meeting.resolutionsPassed || '', 4000),
+          rulesPassed: clip(meeting.rulesPassed || '', 4000),
+          nextMeetingDate: nDate,
+          details: clip(meeting.details || '', 12000),
+          photoUrl: safePhoto,
+          isImportant: meeting.isImportant !== false,
+          postedById: clip(meeting.postedById || fbUser.uid, 128),
+          postedByName: clip(meeting.postedByName || fbUser.displayName || 'Administrator', 120),
+          postedByRole,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          village: clip(meeting.village ?? snap.data()?.village ?? '', 160),
+          meetingDate: mDate,
+          location,
+          subject,
+          decisions: clip(meeting.decisions ?? '', 4000),
+          resolutionsPassed: clip(meeting.resolutionsPassed ?? '', 4000),
+          rulesPassed: clip(meeting.rulesPassed ?? '', 4000),
+          nextMeetingDate: nDate,
+          details: clip(meeting.details ?? '', 12000),
+          photoUrl: safePhoto,
+          isImportant: meeting.isImportant !== false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  try {
+    if (committee) {
+      await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+    }
+    const ref = doc(db, 'committees', cid, 'meetings', id);
+    const snap = await getDoc(ref).catch(() => null);
+    if (!snap || !snap.exists()) {
+      await setDoc(ref, {
+        id,
+        committeeId: cid,
+        ownerUid: committee?.ownerUid || fbUser.uid,
+        village: clip(meeting.village || committee?.village || '', 160),
+        meetingDate: mDate,
+        location,
+        subject,
+        decisions: clip(meeting.decisions || '', 4000),
+        resolutionsPassed: clip(meeting.resolutionsPassed || '', 4000),
+        rulesPassed: clip(meeting.rulesPassed || '', 4000),
+        nextMeetingDate: nDate,
+        details: clip(meeting.details || '', 12000),
+        photoUrl: safePhoto,
+        isImportant: meeting.isImportant !== false,
+        postedById: clip(meeting.postedById || fbUser.uid, 128),
+        postedByName: clip(meeting.postedByName || fbUser.displayName || 'Committee Admin', 120),
+        postedByRole,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        village: clip(meeting.village ?? snap.data()?.village ?? '', 160),
+        meetingDate: mDate,
+        location,
+        subject,
+        decisions: clip(meeting.decisions ?? '', 4000),
+        resolutionsPassed: clip(meeting.resolutionsPassed ?? '', 4000),
+        rulesPassed: clip(meeting.rulesPassed ?? '', 4000),
+        nextMeetingDate: nDate,
+        details: clip(meeting.details ?? '', 12000),
+        photoUrl: safePhoto,
+        isImportant: meeting.isImportant !== false,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteDirectMeetingInFirestore(
+  committee: CommitteeProfile | null,
+  meetingId: string,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(meetingId);
+  if (!id) return false;
+
+  try {
+    if (isLegacy) {
+      if (!(await isFirebaseAdminUser(fbUser))) return false;
+      await deleteDoc(doc(db, 'meetings', id));
+      return true;
+    }
+    if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+    await deleteDoc(doc(db, 'committees', cid, 'meetings', id));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncMeetingDismissalToFirestore(
+  committee: CommitteeProfile | null,
+  dismissedMeetingIds: string[],
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+
+  const cleanIds = Array.from(
+    new Set(
+      dismissedMeetingIds
+        .map((x) => clip(String(x || '').trim(), 128))
+        .filter((x) => x.length >= 1)
+    )
+  ).slice(0, 500);
+
+  const payload = {
+    userId: fbUser.uid,
+    committeeId: cid,
+    dismissedMeetingIds: cleanIds,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    if (isLegacy) {
+      await setDoc(doc(db, 'users', fbUser.uid, 'meeting_preferences', cid), payload);
+    } else {
+      await setDoc(doc(db, 'committees', cid, 'meeting_preferences', fbUser.uid), payload);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// =========================================================================
+// PERMANENT CLOUD-FIRST DIRECT WRITERS (ALL ENTITIES + AWAITED COMMIT ENGINE)
+// =========================================================================
+
+async function ensureLegacyAdminOrThrow(fbUser: FirebaseUser): Promise<void> {
+  const allowed = await isFirebaseAdminUser(fbUser);
+  if (!allowed) {
+    throw new Error(
+      'Cloud Database permission required: Sign in with your verified Committee Owner/Admin Google account to save permanently to Firebase Firestore.'
+    );
+  }
+}
+
+export async function writeDirectContributionBatchToFirestore(
+  committee: CommitteeProfile | null,
+  member: Partial<MemberSummary> & { id: string },
+  txn: (Partial<TransactionRecord> & { id: string }) | null,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const memberId = sanitizeId(member.id);
+
+  // 1. Write updated member summary
+  const okMember = await writeDirectMemberToFirestore(committee, member, fbUser);
+  if (!okMember) {
+    throw new Error('Failed to save updated member contribution summary to Cloud Firestore.');
+  }
+
+  // 2. Write linked transaction if present
+  if (txn && txn.id) {
+    const okTxn = await writeDirectTransactionToFirestore(committee, txn, fbUser);
+    if (!okTxn) {
+      throw new Error('Failed to save contribution receipt transaction to Cloud Firestore.');
+    }
+  }
+
+  // 3. Write ALL contribution months for this member via chunked writeBatch
+  const months = Array.isArray(member.monthHistory) ? member.monthHistory : [];
+  if (months.length === 0) return true;
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+  } else if (committee) {
+    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  }
+
+  let batch = writeBatch(db);
+  let ops = 0;
+  for (const mh of months) {
+    if (!/^[0-9]{4}-[0-9]{2}$/.test(mh.monthKey)) continue;
+    const contribId = sanitizeId(`${memberId}_${mh.monthKey}`);
+    const cStatus =
+      mh.dueStatus && ['paid', 'partial', 'unpaid', 'overdue'].includes(mh.dueStatus)
+        ? mh.dueStatus
+        : mh.status;
+    const cDoc: Record<string, unknown> = {
+      id: contribId,
+      memberId,
+      memberCode: clip(member.memberCode || memberId, 32),
+      memberName: clip(member.fullName || 'Member', 120),
+      monthKey: mh.monthKey,
+      expectedAmount: Math.max(1, Math.min(1000000, Number(mh.expected || member.monthlyAmount || 500))),
+      paidAmount: Math.max(0, Math.min(1000000, Number(mh.paid || 0))),
+      remainingAmount: Math.max(0, Math.min(1000000, Number(mh.remaining || 0))),
+      status: ['paid', 'partial', 'unpaid', 'overdue'].includes(cStatus) ? cStatus : 'unpaid',
+      updatedAt: serverTimestamp(),
+    };
+    if (mh.paidDate) cDoc.paidDate = clip(mh.paidDate, 32);
+    if (mh.txnNumber) cDoc.txnNumber = clip(mh.txnNumber, 48);
+
+    if (isLegacy) {
+      batch.set(doc(db, 'contributions', contribId), cDoc);
+    } else {
+      cDoc.committeeId = cid;
+      cDoc.ownerUid = fbUser.uid;
+      batch.set(doc(db, 'committees', cid, 'contributions', contribId), cDoc);
+    }
+    ops += 1;
+    if (ops >= 380) {
+      await batch.commit();
+      batch = writeBatch(db);
+      ops = 0;
+    }
+  }
+  if (ops > 0) {
+    await batch.commit();
+  }
+  return true;
+}
+
+export async function writeDirectBankAccountToFirestore(
+  committee: CommitteeProfile | null,
+  bank: Partial<BankAccountRecord> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(bank.id);
+
+  const payload: Record<string, unknown> = {
+    id,
+    bankName: clip(bank.bankName || 'Bank Account', 120),
+    accountName: clip(bank.accountName || 'Committee Account', 160),
+    accountNumber: clip(bank.accountNumber || '0000', 40).padEnd(4, '0'),
+    ifsc: clip(bank.ifsc || '0000', 20).padEnd(4, '0'),
+    branch: clip(bank.branch || '', 120),
+    upiId: clip(bank.upiId || '', 120),
+    fundScope: clip(bank.fundScope || 'All Funds', 120),
+    openingBalance: Number(bank.openingBalance || 0),
+    currentBalance: Number(bank.currentBalance ?? bank.openingBalance ?? 0),
+    instructions: clip(bank.instructions || '', 500),
+    isActive: bank.isActive !== false,
+    isDemo: Boolean(bank.isDemo),
+    updatedAt: serverTimestamp(),
+  };
+  if (bank.qrCodeUrl && bank.qrCodeUrl.length <= 500 && !bank.qrCodeUrl.startsWith('data:')) {
+    payload.qrCodeUrl = clip(bank.qrCodeUrl, 500);
+  }
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+    await setDoc(doc(db, 'bank_accounts', id), payload);
+    return true;
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (committee) {
+    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  }
+  payload.committeeId = cid;
+  payload.ownerUid = fbUser.uid;
+  await setDoc(doc(db, 'committees', cid, 'bank_accounts', id), payload);
+  return true;
+}
+
+export async function writeDirectStaffToFirestore(
+  committee: CommitteeProfile | null,
+  st: Partial<StaffSummary> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(st.id);
+  const jDate =
+    clip(st.joiningDate, 10).length === 10 ? clip(st.joiningDate, 10) : new Date().toISOString().slice(0, 10);
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+    await setDoc(doc(db, 'salaries', id), {
+      id,
+      name: clip(st.name || 'Staff Member', 120),
+      designation: clip(st.designation || 'Staff', 100),
+      institution: st.institution === 'madrasa' ? 'madrasa' : 'masjid',
+      fundId: sanitizeId(st.fundId || 'masjid_general'),
+      monthlySalary: Math.max(1, Math.min(1000000, Number(st.monthlySalary || 1000))),
+      joiningDate: jDate,
+      status: st.status === 'inactive' ? 'inactive' : 'active',
+      totalPayable: Math.max(0, Number(st.totalPayable || 0)),
+      totalPaid: Math.max(0, Number(st.totalPaid || 0)),
+      totalPending: Math.max(0, Number(st.totalPending || 0)),
+      maxPendingDays: Math.max(0, Math.round(Number(st.maxPendingDays || 0))),
+      isDemo: Boolean(st.isDemo),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (committee) {
+    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  }
+  await setDoc(doc(db, 'committees', cid, 'salaries', id), {
+    id,
+    committeeId: cid,
+    ownerUid: fbUser.uid,
+    name: clip(st.name || 'Staff Member', 120),
+    designation: clip(st.designation || 'Staff', 100),
+    institution: st.institution === 'madrasa' ? 'madrasa' : 'masjid',
+    fundId: sanitizeId(st.fundId || 'masjid_general'),
+    monthlySalary: Math.max(1, Math.min(1000000, Number(st.monthlySalary || 1000))),
+    joiningDate: jDate,
+    status: st.status === 'inactive' ? 'inactive' : 'active',
+    totalPayable: Math.max(0, Number(st.totalPayable || 0)),
+    totalPaid: Math.max(0, Number(st.totalPaid || 0)),
+    totalPending: Math.max(0, Number(st.totalPending || 0)),
+    isDemo: Boolean(st.isDemo),
+    updatedAt: serverTimestamp(),
+  });
+  return true;
+}
+
+export async function writeDirectCommitteePositionToFirestore(
+  committee: CommitteeProfile | null,
+  pos: Partial<CommitteeMemberRecord> & { id: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(pos.id);
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+    await setDoc(doc(db, 'committee_members', id), {
+      id,
+      roleKey: ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(String(pos.roleKey))
+        ? pos.roleKey
+        : 'member',
+      designationEn: clip(pos.designationEn || 'Committee Member', 120),
+      designationHi: clip(pos.designationHi || pos.designationEn || '', 120),
+      designationUr: clip(pos.designationUr || pos.designationEn || '', 120),
+      fullName: clip(pos.fullName || 'Committee Member', 120),
+      appointmentDate: clip(pos.appointmentDate || new Date().toISOString().slice(0, 10), 32),
+      termStart: clip(pos.termStart || new Date().toISOString().slice(0, 10), 32),
+      termEnd: clip(pos.termEnd || '', 32),
+      isActive: pos.isActive !== false,
+      updatedByName: clip(pos.updatedByName || fbUser.displayName || 'Administrator', 120),
+      isDemo: Boolean(pos.isDemo),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (committee) {
+    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  }
+  const tenureStart =
+    clip(pos.termStart || pos.appointmentDate, 10).length === 10
+      ? clip(pos.termStart || pos.appointmentDate, 10)
+      : new Date().toISOString().slice(0, 10);
+  const posDoc: Record<string, unknown> = {
+    id,
+    committeeId: cid,
+    ownerUid: fbUser.uid,
+    roleTitle: clip(pos.designationEn || pos.roleKey || 'Committee Member', 100),
+    fullName: clip(pos.fullName || 'Committee Member', 120),
+    phoneMasked: maskPhone(pos.phone || ''),
+    tenureStart,
+    isCurrent: pos.isActive !== false,
+    updatedAt: serverTimestamp(),
+  };
+  if (pos.termEnd) posDoc.tenureEnd = clip(pos.termEnd, 16);
+  await setDoc(doc(db, 'committees', cid, 'committee_members', id), posDoc);
+  return true;
+}
+
+export async function writeDirectMonthlyClosingToFirestore(
+  committee: CommitteeProfile | null,
+  cl: Partial<MonthlyClosingRecord> & { monthKey: string },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const mk = String(cl.monthKey || '').trim();
+  if (!/^[0-9]{4}-[0-9]{2}$/.test(mk)) throw new Error('Invalid closing monthKey.');
+
+  const clDoc: Record<string, unknown> = {
+    monthKey: mk,
+    isLocked: Boolean(cl.isLocked),
+    totalIncome: Math.max(0, Number(cl.totalIncome || 0)),
+    totalExpense: Math.max(0, Number(cl.totalExpense || 0)),
+    outstandingContributions: Math.max(0, Number(cl.outstandingContributions || 0)),
+    pendingSalaries: Math.max(0, Number(cl.pendingSalaries || 0)),
+    closingBalance: Number(cl.closingBalance || 0),
+    updatedAt: serverTimestamp(),
+  };
+  if (cl.closedByName) clDoc.closedByName = clip(cl.closedByName, 120);
+  if (cl.reopenReason && cl.reopenReason.trim().length >= 5) {
+    clDoc.reopenReason = clip(cl.reopenReason, 400);
+  }
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+    await setDoc(doc(db, 'monthly_closings', mk), clDoc);
+    return true;
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (committee) {
+    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  }
+  clDoc.committeeId = cid;
+  clDoc.ownerUid = fbUser.uid;
+  await setDoc(doc(db, 'committees', cid, 'monthly_closings', mk), clDoc);
+  return true;
+}
+
+export async function writeDirectMarriageFundEntryToFirestore(
+  committee: CommitteeProfile | null,
+  entry: {
+    id: string;
+    receiptNo: string;
+    entryType: 'collection' | 'payout';
+    date: string;
+    monthKey?: string;
+    amount: number;
+    paymentMethod: 'Cash' | 'UPI' | 'Bank';
+    memberId?: string | null;
+    partyName: string;
+    guardianName?: string;
+    partyMobile?: string;
+    marriageDate?: string;
+    referenceNo?: string;
+    notes?: string;
+    status: 'approved' | 'pending_approval' | 'rejected';
+    createdBy?: string;
+    createdByName?: string;
+    approvedBy?: string | null;
+    approvedByName?: string | null;
+    approvedAt?: string | null;
+    rejectionReason?: string;
+  },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(entry.id);
+  const cleanDate =
+    clip(entry.date, 10).length === 10 ? clip(entry.date, 10) : new Date().toISOString().slice(0, 10);
+  const receiptNo = clip(entry.receiptNo || id, 48).padEnd(3, '0');
+  const partyName = clip(entry.partyName || 'Committee Member', 160).padEnd(2, ' ');
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+    const ref = doc(db, 'marriage_fund', id);
+    const snap = await getDoc(ref).catch(() => null);
+    if (!snap || !snap.exists()) {
+      const payload: Record<string, unknown> = {
+        id,
+        committeeId: 'CMT-SGN-0001',
+        receiptNo,
+        entryType: entry.entryType === 'payout' ? 'payout' : 'collection',
+        date: cleanDate,
+        amount: Math.max(1, Math.min(100000000, Number(entry.amount || 1))),
+        paymentMethod: ['Cash', 'UPI', 'Bank'].includes(entry.paymentMethod) ? entry.paymentMethod : 'Cash',
+        partyName,
+        status: ['approved', 'pending_approval', 'rejected'].includes(entry.status) ? entry.status : 'approved',
+        createdByName: clip(entry.createdByName || fbUser.displayName || 'Administrator', 120),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (entry.guardianName) payload.guardianName = clip(entry.guardianName, 160);
+      if (entry.marriageDate) payload.marriageDate = clip(entry.marriageDate, 16);
+      if (entry.notes) payload.notes = clip(entry.notes, 500);
+      if (entry.approvedByName) payload.approvedByName = clip(entry.approvedByName, 120);
+      await setDoc(ref, payload);
+    } else {
+      const upd: Record<string, unknown> = {
+        status: ['approved', 'pending_approval', 'rejected'].includes(entry.status) ? entry.status : 'approved',
+        updatedAt: serverTimestamp(),
+      };
+      if (entry.approvedByName) upd.approvedByName = clip(entry.approvedByName, 120);
+      await updateDoc(ref, upd);
+    }
+    return true;
+  }
+
+  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (committee) {
+    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  }
+  const ref = doc(db, 'committees', cid, 'marriage_fund', id);
+  const snap = await getDoc(ref).catch(() => null);
+  if (!snap || !snap.exists()) {
+    const payload: Record<string, unknown> = {
+      id,
+      committeeId: cid,
+      ownerUid: committee?.ownerUid || fbUser.uid,
+      receiptNo,
+      entryType: entry.entryType === 'payout' ? 'payout' : 'collection',
+      date: cleanDate,
+      amount: Math.max(1, Math.min(100000000, Number(entry.amount || 1))),
+      paymentMethod: ['Cash', 'UPI', 'Bank'].includes(entry.paymentMethod) ? entry.paymentMethod : 'Cash',
+      partyName,
+      status: ['approved', 'pending_approval', 'rejected'].includes(entry.status) ? entry.status : 'approved',
+      createdByName: clip(entry.createdByName || fbUser.displayName || 'Committee Admin', 120),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (entry.guardianName) payload.guardianName = clip(entry.guardianName, 160);
+    if (entry.marriageDate) payload.marriageDate = clip(entry.marriageDate, 16);
+    if (entry.notes) payload.notes = clip(entry.notes, 500);
+    if (entry.approvedByName) payload.approvedByName = clip(entry.approvedByName, 120);
+    await setDoc(ref, payload);
+  } else {
+    const upd: Record<string, unknown> = {
+      status: ['approved', 'pending_approval', 'rejected'].includes(entry.status) ? entry.status : 'approved',
+      updatedAt: serverTimestamp(),
+    };
+    if (entry.approvedByName) upd.approvedByName = clip(entry.approvedByName, 120);
+    await updateDoc(ref, upd);
+  }
+  return true;
+}
+
+/**
+ * Identifies whether a mutating API request modifies persistent committee data
+ * (versus transient auth/session/upload/calling/sync utility routes).
+ */
+export function isCloudDataMutationPath(method: string, path: string): boolean {
+  const m = String(method || '').toUpperCase();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) return false;
+  if (
+    path.startsWith('/api/auth/') ||
+    path.startsWith('/api/sync/') ||
+    path.startsWith('/api/uploads/') ||
+    path.startsWith('/api/calling/') ||
+    path.startsWith('/api/public/') ||
+    path.startsWith('/api/backup/') ||
+    path.startsWith('/api/committees/register-owner') ||
+    path.startsWith('/api/committees/current/link-firebase') ||
+    path.includes('/dismiss') ||
+    path.includes('/restore-notice') ||
+    path.startsWith('/api/notifications/') ||
+    path.startsWith('/api/reminders/')
+  ) {
+    return false;
+  }
+  return (
+    path.startsWith('/api/funds') ||
+    path.startsWith('/api/members') ||
+    path.startsWith('/api/admin/members/') ||
+    path.startsWith('/api/transactions') ||
+    path.startsWith('/api/salaries') ||
+    path.startsWith('/api/banks') ||
+    path.startsWith('/api/committee') ||
+    path.startsWith('/api/closings') ||
+    path.startsWith('/api/meetings') ||
+    path.startsWith('/api/marriage-fund') ||
+    path.startsWith('/api/submissions') ||
+    path.startsWith('/api/settings') ||
+    path.startsWith('/api/committees/current') ||
+    path.startsWith('/api/member-signups/')
+  );
+}
+
+/**
+ * Awaited Cloud-First Commit Engine:
+ * Maps EVERY persistent committee mutation API call to its exact direct Firebase
+ * Firestore write(s) and throws honestly if Firestore rejects or fails the write.
+ */
+export async function commitApiMutationToFirestore(
+  committee: CommitteeProfile | null,
+  evt: { method: string; path: string; body: unknown; response: any },
+  fbUser: FirebaseUser
+): Promise<{ committed: boolean; entity: string }> {
+  const { method, path, body, response } = evt;
+  const reqBody = (body && typeof body === 'object' ? body : {}) as Record<string, any>;
+  const resObj = (response && typeof response === 'object' ? response : {}) as Record<string, any>;
+
+  // 1. Funds
+  if (path.startsWith('/api/funds')) {
+    const fundObj =
+      resObj.fund ||
+      (Array.isArray(resObj.funds) && resObj.id
+        ? resObj.funds.find((f: any) => f.id === resObj.id)
+        : Array.isArray(resObj.funds)
+        ? resObj.funds.find((f: any) => path.endsWith(`/${f.id}`))
+        : null);
+    if (fundObj?.id) {
+      const ok = await writeDirectFundToFirestore(committee, fundObj, fbUser);
+      if (!ok) throw new Error('Cloud Firestore failed to persist the Fund update.');
+      return { committed: true, entity: 'funds' };
+    }
+  }
+
+  // 2. Member Contributions (atomic member + contribution months + transaction)
+  if (method === 'POST' && /^\/api\/members\/[^/]+\/contributions/.test(path)) {
+    if (resObj.member?.id) {
+      await writeDirectContributionBatchToFirestore(committee, resObj.member, resObj.transaction || null, fbUser);
+      return { committed: true, entity: 'contributions' };
+    }
+    if (resObj.transaction?.id) {
+      const ok = await writeDirectTransactionToFirestore(committee, resObj.transaction, fbUser);
+      if (!ok) throw new Error('Cloud Firestore failed to persist the contribution transaction.');
+      return { committed: true, entity: 'contributions' };
+    }
+  }
+
+  // 3. Members CRUD & Access
+  if (path.startsWith('/api/members') || path.startsWith('/api/admin/members/')) {
+    if (method === 'DELETE') {
+      const id = path.split('/').pop() || '';
+      if (id) {
+        if (resObj.mode === 'deleted') {
+          const ok = await deleteDirectMemberInFirestore(committee, id, fbUser);
+          if (!ok) throw new Error('Cloud Firestore failed to delete member record.');
+        } else {
+          const ok = await writeDirectMemberToFirestore(committee, { id, status: 'inactive' }, fbUser);
+          if (!ok) throw new Error('Cloud Firestore failed to update deactivated member status.');
+        }
+        return { committed: true, entity: 'members' };
+      }
+    } else if (resObj.member?.id) {
+      const ok = await writeDirectMemberToFirestore(committee, resObj.member, fbUser);
+      if (!ok) throw new Error('Cloud Firestore failed to persist member record.');
+      return { committed: true, entity: 'members' };
+    } else if (resObj.id) {
+      const ok = await writeDirectMemberToFirestore(
+        committee,
+        {
+          id: String(resObj.id),
+          memberCode: resObj.memberCode || reqBody.memberCode,
+          fullName: reqBody.fullName,
+          phone: reqBody.phone,
+          village: reqBody.village,
+          monthlyAmount: Number(reqBody.monthlyAmount || 500),
+          joiningDate: reqBody.joiningDate,
+          status: reqBody.status === 'inactive' ? 'inactive' : 'active',
+        },
+        fbUser
+      );
+      if (!ok) throw new Error('Cloud Firestore failed to persist member record.');
+      return { committed: true, entity: 'members' };
+    }
+  }
+
+  // 4. Member Signup Approval
+  if (method === 'POST' && /^\/api\/member-signups\/[^/]+\/approve/.test(path) && resObj.memberId) {
+    const ok = await writeDirectMemberToFirestore(
+      committee,
+      {
+        id: String(resObj.memberId),
+        memberCode: String(resObj.memberCode || resObj.assignedMemberCode || resObj.memberId),
+        fullName: String(resObj.fullName || 'Member'),
+        monthlyAmount: Number(reqBody.monthlyAmount || 500),
+        status: 'active',
+      },
+      fbUser
+    );
+    if (!ok) throw new Error('Cloud Firestore failed to persist approved member.');
+    return { committed: true, entity: 'members' };
+  }
+
+  // 5. Transactions (create, edit, approve, reverse, correct)
+  if (path.startsWith('/api/transactions')) {
+    const txnsToWrite = [resObj.transaction, resObj.reversalTransaction, resObj.correctedTransaction].filter(
+      (t) => t && t.id
+    );
+    if (txnsToWrite.length > 0) {
+      for (const t of txnsToWrite) {
+        const ok = await writeDirectTransactionToFirestore(committee, t, fbUser);
+        if (!ok) throw new Error('Cloud Firestore failed to persist transaction record.');
+      }
+      return { committed: true, entity: 'transactions' };
+    }
+    if (resObj.id) {
+      const ok = await writeDirectTransactionToFirestore(
+        committee,
+        {
+          id: String(resObj.id),
+          txnNumber: resObj.txnNumber,
+          date: reqBody.date,
+          type: reqBody.type,
+          category: reqBody.category,
+          fundId: reqBody.fundId,
+          targetFundId: reqBody.targetFundId,
+          paymentMethod: reqBody.paymentMethod,
+          amount: Number(reqBody.amount || 0),
+          partyName: reqBody.partyName,
+          description: reqBody.description,
+          status: resObj.status || 'approved',
+        },
+        fbUser
+      );
+      if (!ok) throw new Error('Cloud Firestore failed to persist transaction record.');
+      return { committed: true, entity: 'transactions' };
+    }
+  }
+
+  // 6. Staff & Salaries
+  if (path.startsWith('/api/salaries')) {
+    if (resObj.staffMember?.id) {
+      await writeDirectStaffToFirestore(committee, resObj.staffMember, fbUser);
+    }
+    if (resObj.transaction?.id) {
+      const ok = await writeDirectTransactionToFirestore(committee, resObj.transaction, fbUser);
+      if (!ok) throw new Error('Cloud Firestore failed to persist salary payment transaction.');
+    }
+    return { committed: true, entity: 'salaries' };
+  }
+
+  // 7. Bank Accounts & UPI QR
+  if (path.startsWith('/api/banks') && resObj.bankAccount?.id) {
+    await writeDirectBankAccountToFirestore(committee, resObj.bankAccount, fbUser);
+    return { committed: true, entity: 'bank_accounts' };
+  }
+
+  // 8. Committee Positions
+  if (path === '/api/committee' && method === 'POST') {
+    if (resObj.previousPosition?.id) {
+      await writeDirectCommitteePositionToFirestore(committee, resObj.previousPosition, fbUser);
+    }
+    if (resObj.position?.id) {
+      await writeDirectCommitteePositionToFirestore(committee, resObj.position, fbUser);
+    }
+    return { committed: true, entity: 'committee_members' };
+  }
+
+  // 9. Monthly Closings
+  if (path.startsWith('/api/closings') && resObj.closing?.monthKey) {
+    await writeDirectMonthlyClosingToFirestore(committee, resObj.closing, fbUser);
+    return { committed: true, entity: 'monthly_closings' };
+  }
+
+  // 10. Committee Meetings
+  if (path.startsWith('/api/meetings')) {
+    if (method === 'DELETE') {
+      const id = path.split('/').pop() || '';
+      if (id) {
+        const ok = await deleteDirectMeetingInFirestore(committee, id, fbUser);
+        if (!ok) throw new Error('Cloud Firestore failed to delete meeting record.');
+      }
+      return { committed: true, entity: 'meetings' };
+    }
+    if (resObj.meeting?.id) {
+      const ok = await writeDirectMeetingToFirestore(committee, resObj.meeting, fbUser);
+      if (!ok) throw new Error('Cloud Firestore failed to persist committee meeting.');
+      return { committed: true, entity: 'meetings' };
+    }
+  }
+
+  // 11. Marriage Fund (collection, payout, approve, reject)
+  if (path.startsWith('/api/marriage-fund') && resObj.entry?.id) {
+    await writeDirectMarriageFundEntryToFirestore(committee, resObj.entry, fbUser);
+    return { committed: true, entity: 'marriage_fund' };
+  }
+
+  // 12. Payment Submissions & Verification
+  if (path.startsWith('/api/submissions')) {
+    if (resObj.submission?.id) {
+      const { isLegacy } = resolveCommitteeScope(committee);
+      if (isLegacy && fbUser.emailVerified) {
+        await syncPaymentSubmissionToFirestore(resObj.submission);
+      }
+    }
+    if (resObj.member?.id) {
+      await writeDirectContributionBatchToFirestore(committee, resObj.member, resObj.transaction || null, fbUser);
+    } else if (resObj.transaction?.id) {
+      const ok = await writeDirectTransactionToFirestore(committee, resObj.transaction, fbUser);
+      if (!ok) throw new Error('Cloud Firestore failed to persist verified payment transaction.');
+    }
+    return { committed: true, entity: 'submissions' };
+  }
+
+  // 13. Settings & Committee Profile
+  if (path === '/api/settings' && resObj.settings) {
+    const ok = await writeDirectSettingsToFirestore(committee, resObj.settings, fbUser);
+    if (!ok) throw new Error('Cloud Firestore failed to persist settings.');
+    return { committed: true, entity: 'settings' };
+  }
+  if (path === '/api/committees/current' && method === 'PUT' && resObj.committee) {
+    await registerCommitteeInFirestore(resObj.committee, fbUser);
+    return { committed: true, entity: 'committee_profile' };
+  }
+
+  return { committed: false, entity: 'other' };
+}
+
+
 
 
 

@@ -161,6 +161,42 @@ export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
     expected: 'DENY',
     rationale: 'ownerUid and committeeId are immutable after creation; affectedKeys excludes ownership fields.',
   },
+  {
+    id: 17,
+    name: 'Deny Village B user reading Village A committee meetings (cross-village isolation)',
+    actor: 'member',
+    operation: 'get',
+    path: '/committees/CMT-VILLAGE-A/meetings/mtg_001',
+    expected: 'DENY',
+    rationale: 'isCommitteeMemberOrManager(committeeId) rejects any user without active membership or management role in CMT-VILLAGE-A.',
+  },
+  {
+    id: 18,
+    name: 'Deny regular member creating, editing, or deleting a committee meeting post',
+    actor: 'member',
+    operation: 'create',
+    path: '/committees/CMT-VILLAGE-A/meetings/mtg_spoof',
+    expected: 'DENY',
+    rationale: 'Only isCommitteeManager(committeeId) (Owner or authorized Admin) may create, edit, or delete meetings.',
+  },
+  {
+    id: 19,
+    name: 'Deny Member A modifying or reading Member B meeting notice hide preferences',
+    actor: 'member',
+    operation: 'update',
+    path: '/committees/CMT-VILLAGE-A/meeting_preferences/uid_member_b',
+    expected: 'DENY',
+    rationale: 'isOwner(userId) strictly isolates meeting_preferences to request.auth.uid so hiding never affects other members.',
+  },
+  {
+    id: 20,
+    name: 'Deny shadow field injection on meeting creation or update',
+    actor: 'admin_main',
+    operation: 'create',
+    path: '/meetings/mtg_shadow',
+    expected: 'DENY',
+    rationale: 'isValidLegacyMeeting and isValidCommitteeTenantMeeting enforce keys().hasOnly() and affectedKeys().hasOnly().',
+  },
 ];
 
 export const AUTHORIZED_TESTS: SecurityTestCase[] = [
@@ -199,6 +235,24 @@ export const AUTHORIZED_TESTS: SecurityTestCase[] = [
     path: '/committees/CMT-NEW-123456',
     expected: 'ALLOW',
     rationale: 'Atomic batch creating /committees/{id} + /committees/{id}/owner_lock/primary with ownerUid == auth.uid.',
+  },
+  {
+    id: 105,
+    name: 'Allow committee admin to create, update, and delete meetings strictly inside own committee',
+    actor: 'admin_main',
+    operation: 'create',
+    path: '/committees/CMT-VILLAGE-A/meetings/mtg_valid_01',
+    expected: 'ALLOW',
+    rationale: 'Authorized committee manager passes isCommitteeManager and isValidCommitteeTenantMeeting.',
+  },
+  {
+    id: 106,
+    name: 'Allow member to hide meeting notices strictly in their own meeting_preferences doc',
+    actor: 'member',
+    operation: 'update',
+    path: '/committees/CMT-VILLAGE-A/meeting_preferences/uid_self',
+    expected: 'ALLOW',
+    rationale: 'Member owns uid_self and only modifies their own dismissedMeetingIds without touching shared meetings.',
   },
 ];
 
