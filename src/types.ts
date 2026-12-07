@@ -153,6 +153,53 @@ export interface FundSummary {
   transactionCount: number;
 }
 
+export type ContributionFrequency = 'monthly' | 'quarterly' | 'half_yearly' | 'yearly';
+export type ContributionPeriodMonths = 1 | 3 | 6 | 12;
+
+export interface ContributionPeriodOption {
+  frequency: ContributionFrequency;
+  months: ContributionPeriodMonths;
+  labelEn: string;
+  labelHi: string;
+  labelUr: string;
+  shortLabel: string;
+}
+
+export const CONTRIBUTION_PERIOD_OPTIONS: ContributionPeriodOption[] = [
+  {
+    frequency: 'monthly',
+    months: 1,
+    labelEn: '1 Month (Monthly)',
+    labelHi: '1 महीना (मासिक)',
+    labelUr: '1 ماہ (ماہانہ)',
+    shortLabel: 'Monthly · 1M',
+  },
+  {
+    frequency: 'quarterly',
+    months: 3,
+    labelEn: '3 Months (Quarterly)',
+    labelHi: '3 महीना (तिमाही)',
+    labelUr: '3 ماہ (سہ ماہی)',
+    shortLabel: 'Quarterly · 3M',
+  },
+  {
+    frequency: 'half_yearly',
+    months: 6,
+    labelEn: '6 Months (Half-Yearly)',
+    labelHi: '6 महीना (छमाही)',
+    labelUr: '6 ماہ (ششماہی)',
+    shortLabel: 'Half-Yearly · 6M',
+  },
+  {
+    frequency: 'yearly',
+    months: 12,
+    labelEn: '12 Months (Yearly / 1 Year)',
+    labelHi: '12 महीना (1 साल / वार्षिक)',
+    labelUr: '12 ماہ (سالانہ)',
+    shortLabel: 'Yearly · 12M',
+  },
+];
+
 export interface MemberMonthRecord {
   monthKey: string; // YYYY-MM
   expected: number;
@@ -163,6 +210,8 @@ export interface MemberMonthRecord {
   paidDate?: string;
   txnNumber?: string;
   paymentMethod?: string;
+  periodMonths?: ContributionPeriodMonths;
+  periodLabel?: string;
 }
 
 export interface MemberSummary {
@@ -172,6 +221,8 @@ export interface MemberSummary {
   phone: string;
   village: string;
   monthlyAmount: number;
+  contributionFrequency?: ContributionFrequency;
+  contributionPeriodMonths?: ContributionPeriodMonths;
   joiningDate: string; // YYYY-MM-DD
   status: 'active' | 'inactive';
   totalExpected: number;

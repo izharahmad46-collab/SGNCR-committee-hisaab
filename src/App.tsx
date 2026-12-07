@@ -154,7 +154,7 @@ export default function App() {
     appLogoUrl?: string;
     ownerCredentialsClaimed?: boolean;
     registeredCommitteesCount?: number;
-  }>({ isDemoDataActive: true });
+  }>({ isDemoDataActive: false });
 
   // UI preferences
   const [lang, setLang] = useState<Language>(() => {

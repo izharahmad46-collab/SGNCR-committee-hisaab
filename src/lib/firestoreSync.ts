@@ -477,9 +477,9 @@ export async function syncCommitteeLedgerToFirestore(
     const s = payload.settings;
     const isOwner = isPrimaryFirebaseAdmin(fbUser);
     const settingsDoc: Record<string, unknown> = {
-      committeeName: clip(s.committeeName || 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom', 200),
+      committeeName: clip(s.committeeName || 'All-in-One Committee & Trust Hisaab Management', 200),
       committeeAddress: clip(
-        s.committeeAddress || 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand - 825109, India',
+        s.committeeAddress || 'Manage Donations, Receipts, Expenses & Member Records with Complete Transparency.',
         300
       ),
       defaultLanguage: s.defaultLanguage === 'hi' || s.defaultLanguage === 'ur' ? s.defaultLanguage : 'en',
@@ -552,6 +552,12 @@ export async function syncCommitteeLedgerToFirestore(
       phoneMasked: maskPhone(m.phone),
       village: clip(m.village, 160),
       monthlyAmount: Math.max(1, Math.min(1000000, Number(m.monthlyAmount || 500))),
+      contributionFrequency: ['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(String(m.contributionFrequency || ''))
+        ? m.contributionFrequency
+        : 'monthly',
+      contributionPeriodMonths: [1, 3, 6, 12].includes(Number(m.contributionPeriodMonths))
+        ? Number(m.contributionPeriodMonths)
+        : 1,
       joiningDate,
       status: m.status === 'inactive' ? 'inactive' : 'active',
       totalExpected: Math.max(0, Number(m.totalExpected || 0)),
@@ -1214,9 +1220,9 @@ export async function syncSettingsToFirestore(settings: AppSettings): Promise<bo
 
   const path = 'app_settings/default';
   const payload: Record<string, unknown> = {
-    committeeName: clip(settings.committeeName || 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom', 200),
+    committeeName: clip(settings.committeeName || 'All-in-One Committee & Trust Hisaab Management', 200),
     committeeAddress: clip(
-      settings.committeeAddress || 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand - 825109, India',
+      settings.committeeAddress || 'Manage Donations, Receipts, Expenses & Member Records with Complete Transparency.',
       300
     ),
     defaultLanguage: settings.defaultLanguage === 'hi' || settings.defaultLanguage === 'ur' ? settings.defaultLanguage : 'en',
@@ -2267,6 +2273,12 @@ export async function syncTenantCommitteeLedgerToFirestore(
     try {
       const snap = await getDoc(ref);
       const joiningDate = clip(m.joiningDate, 10).length === 10 ? clip(m.joiningDate, 10) : '2025-01-01';
+      const contribFreq = ['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(String(m.contributionFrequency || ''))
+        ? m.contributionFrequency
+        : 'monthly';
+      const contribMonths = [1, 3, 6, 12].includes(Number(m.contributionPeriodMonths))
+        ? Number(m.contributionPeriodMonths)
+        : 1;
       if (!snap.exists()) {
         await setDoc(ref, {
           id,
@@ -2278,6 +2290,8 @@ export async function syncTenantCommitteeLedgerToFirestore(
           phoneMasked: maskPhone(m.phone),
           joiningDate,
           monthlyAmount: Math.max(0, Math.min(1000000, Number(m.monthlyAmount || 500))),
+          contributionFrequency: contribFreq,
+          contributionPeriodMonths: contribMonths,
           status: m.status === 'inactive' ? 'inactive' : 'active',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -2290,6 +2304,8 @@ export async function syncTenantCommitteeLedgerToFirestore(
           phoneMasked: maskPhone(m.phone),
           joiningDate,
           monthlyAmount: Math.max(0, Math.min(1000000, Number(m.monthlyAmount || 500))),
+          contributionFrequency: contribFreq,
+          contributionPeriodMonths: contribMonths,
           status: m.status === 'inactive' ? 'inactive' : 'active',
           updatedAt: serverTimestamp(),
         });
@@ -2796,6 +2812,15 @@ export async function writeDirectMemberToFirestore(
       ? clip(member.joiningDate, 10)
       : new Date().toISOString().slice(0, 10);
 
+  const memberContribFreq = ['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(
+    String(member.contributionFrequency || '')
+  )
+    ? member.contributionFrequency
+    : 'monthly';
+  const memberContribMonths = [1, 3, 6, 12].includes(Number(member.contributionPeriodMonths))
+    ? Number(member.contributionPeriodMonths)
+    : 1;
+
   if (isLegacy) {
     if (!(await isFirebaseAdminUser(fbUser))) return false;
     try {
@@ -2806,6 +2831,8 @@ export async function writeDirectMemberToFirestore(
         phoneMasked: maskPhone(member.phone || ''),
         village: clip(member.village || '', 160),
         monthlyAmount: Math.max(1, Math.min(1000000, Number(member.monthlyAmount || 500))),
+        contributionFrequency: memberContribFreq,
+        contributionPeriodMonths: memberContribMonths,
         joiningDate,
         status: member.status === 'inactive' ? 'inactive' : 'active',
         totalExpected: Math.max(0, Number(member.totalExpected || 0)),
@@ -2841,6 +2868,8 @@ export async function writeDirectMemberToFirestore(
         phoneMasked: maskPhone(member.phone || ''),
         joiningDate,
         monthlyAmount: Math.max(0, Math.min(1000000, Number(member.monthlyAmount || 500))),
+        contributionFrequency: memberContribFreq,
+        contributionPeriodMonths: memberContribMonths,
         status: member.status === 'inactive' ? 'inactive' : 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -2852,6 +2881,8 @@ export async function writeDirectMemberToFirestore(
         phoneMasked: maskPhone(member.phone || ''),
         joiningDate,
         monthlyAmount: Math.max(0, Math.min(1000000, Number(member.monthlyAmount || 500))),
+        contributionFrequency: memberContribFreq,
+        contributionPeriodMonths: memberContribMonths,
         status: member.status === 'inactive' ? 'inactive' : 'active',
         updatedAt: serverTimestamp(),
       });
@@ -3154,6 +3185,12 @@ export function buildUiStateFromFirestoreSnapshot(
       phone: String(m.phone || m.phoneMasked || ''),
       village: String(m.village || ''),
       monthlyAmount: Number(m.monthlyAmount || 500),
+      contributionFrequency: (['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(String(m.contributionFrequency || ''))
+        ? m.contributionFrequency
+        : 'monthly') as MemberSummary['contributionFrequency'],
+      contributionPeriodMonths: ([1, 3, 6, 12].includes(Number(m.contributionPeriodMonths))
+        ? Number(m.contributionPeriodMonths)
+        : 1) as MemberSummary['contributionPeriodMonths'],
       joiningDate: String(m.joiningDate || '2025-01-01'),
       status: m.status === 'inactive' ? 'inactive' : 'active',
       totalExpected,
@@ -4127,6 +4164,8 @@ async function executeCommitApiMutationToFirestore(
           phone: reqBody.phone,
           village: reqBody.village,
           monthlyAmount: Number(reqBody.monthlyAmount || 500),
+          contributionFrequency: reqBody.contributionFrequency,
+          contributionPeriodMonths: reqBody.contributionPeriodMonths,
           joiningDate: reqBody.joiningDate,
           status: reqBody.status === 'inactive' ? 'inactive' : 'active',
         },

@@ -309,7 +309,7 @@ export function buildCommitteeDigestText(params: {
 }): string {
   const { settings, summary, funds, numerals, senderName } = params;
   const committeeName =
-    settings?.committeeName || 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom';
+    settings?.committeeName || 'AMANAT — All-in-One Committee & Trust Hisaab Management';
   const dateStr = new Date().toLocaleDateString('en-IN', {
     day: '2-digit',
     month: 'short',

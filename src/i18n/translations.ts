@@ -2,8 +2,8 @@ import type { Language, NumeralSystem } from '../types';
 
 export const APP_MAIN_NAME = 'AMANAT';
 export const APP_MAIN_NAME_UR = 'امانت';
-export const COMMITTEE_TITLE = 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom';
-export const COMMITTEE_ADDRESS = 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand – 825109, India.';
+export const COMMITTEE_TITLE = 'All-in-One Committee & Trust Hisaab Management';
+export const COMMITTEE_ADDRESS = 'Manage Donations, Receipts, Expenses & Member Records with Complete Transparency.';
 export const COMMITTEE_LOGO_URL = '/assets/amanat-logo.png';
 
 const DEVANAGARI_DIGITS = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];

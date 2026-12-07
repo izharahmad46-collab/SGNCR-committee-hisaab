@@ -71,12 +71,58 @@ export const db: Database.Database = new Proxy(defaultDb, {
   },
 });
 
-export const COMMITTEE_NAME = 'S.G.N Committee Noori Jama Masjid & Madarsa Anwarool Uloom';
-export const COMMITTEE_ADDRESS = 'At Ragdih, PO Chalkusha, District Hazaribagh, Jharkhand – 825109, India.';
+export const COMMITTEE_NAME = 'All-in-One Committee & Trust Hisaab Management';
+export const COMMITTEE_ADDRESS = 'Manage Donations, Receipts, Expenses & Member Records with Complete Transparency.';
 export const DEFAULT_APP_MAIN_NAME = 'AMANAT';
 export const PRIMARY_OWNER_EMAIL = String(process.env.OWNER_FIREBASE_EMAIL || 'izharahmad46@gmail.com')
   .trim()
   .toLowerCase();
+
+export type ContributionFrequencyValue = 'monthly' | 'quarterly' | 'half_yearly' | 'yearly';
+export type ContributionPeriodMonthsValue = 1 | 3 | 6 | 12;
+
+export function normalizeContributionFrequency(
+  rawFrequency?: unknown,
+  rawPeriodMonths?: unknown
+): {
+  frequency: ContributionFrequencyValue;
+  periodMonths: ContributionPeriodMonthsValue;
+  labelEn: string;
+  categoryEn: string;
+} {
+  const num = Number(rawPeriodMonths);
+  const str = String(rawFrequency || '').trim().toLowerCase();
+  if (num === 12 || str === 'yearly' || str === 'annual' || str === '12_months' || str === '1_year') {
+    return {
+      frequency: 'yearly',
+      periodMonths: 12,
+      labelEn: '12 Months (Yearly / 1 Year)',
+      categoryEn: 'Yearly Member Contribution (1 Year)',
+    };
+  }
+  if (num === 6 || str === 'half_yearly' || str === 'halfyearly' || str === 'semi_annual' || str === '6_months') {
+    return {
+      frequency: 'half_yearly',
+      periodMonths: 6,
+      labelEn: '6 Months (Half-Yearly)',
+      categoryEn: 'Half-Yearly Member Contribution (6 Months)',
+    };
+  }
+  if (num === 3 || str === 'quarterly' || str === '3_months') {
+    return {
+      frequency: 'quarterly',
+      periodMonths: 3,
+      labelEn: '3 Months (Quarterly)',
+      categoryEn: 'Quarterly Member Contribution (3 Months)',
+    };
+  }
+  return {
+    frequency: 'monthly',
+    periodMonths: 1,
+    labelEn: '1 Month (Monthly)',
+    categoryEn: 'Monthly Member Contribution',
+  };
+}
 export const SINGLE_BANK_ID = 'bank_sbi_committee';
 export const OFFICIAL_BOI_BANK_NAME = 'Bank of India';
 export const OFFICIAL_BOI_ACCOUNT_NAME = 'MADRASA ANWAROOL ULOOM RAGDIH';
@@ -669,6 +715,22 @@ export function initSchema(): void {
   if (!subCols.some((c) => c.name === 'bank_verified_confirmed')) {
     db.exec(`ALTER TABLE payment_submissions ADD COLUMN bank_verified_confirmed INTEGER NOT NULL DEFAULT 0`);
   }
+
+  const memberCols = db.prepare(`PRAGMA table_info(members)`).all() as Array<{ name: string }>;
+  if (!memberCols.some((c) => c.name === 'contribution_frequency')) {
+    db.exec(`ALTER TABLE members ADD COLUMN contribution_frequency TEXT NOT NULL DEFAULT 'monthly'`);
+  }
+  if (!memberCols.some((c) => c.name === 'contribution_period_months')) {
+    db.exec(`ALTER TABLE members ADD COLUMN contribution_period_months INTEGER NOT NULL DEFAULT 1`);
+  }
+
+  const memPayCols = db.prepare(`PRAGMA table_info(member_payments)`).all() as Array<{ name: string }>;
+  if (!memPayCols.some((c) => c.name === 'period_months')) {
+    db.exec(`ALTER TABLE member_payments ADD COLUMN period_months INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!memPayCols.some((c) => c.name === 'period_label')) {
+    db.exec(`ALTER TABLE member_payments ADD COLUMN period_label TEXT NOT NULL DEFAULT '1 Month (Monthly)'`);
+  }
 }
 
 const txnCounterMap = new WeakMap<Database.Database, number>();
@@ -997,6 +1059,70 @@ export function syncContributionsDuesForAllMembers(upToMonthKey?: string): { gen
 
   tx();
   return { generatedCount };
+}
+
+export function initializeCleanDefaultDatabase(): void {
+  // Never wipe or overwrite existing live committee records — only initialize a brand-new empty DB at ₹0 / Empty.
+  const settingsCount = (db.prepare(`SELECT COUNT(*) as c FROM app_settings`).get() as { c: number }).c;
+  const membersCount = (db.prepare(`SELECT COUNT(*) as c FROM members`).get() as { c: number }).c;
+  const txnsCount = (db.prepare(`SELECT COUNT(*) as c FROM transactions`).get() as { c: number }).c;
+  const fundsCount = (db.prepare(`SELECT COUNT(*) as c FROM funds`).get() as { c: number }).c;
+
+  if (settingsCount > 0 || membersCount > 0 || txnsCount > 0 || fundsCount > 0) {
+    // Preserve all existing records untouched; only ensure dues table is up to date for existing members
+    syncContributionsDuesForAllMembers();
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    const cleanSettings: Record<string, string> = {
+      appMainName: DEFAULT_APP_MAIN_NAME,
+      appMainNameLocked: 'true',
+      committeeName: COMMITTEE_NAME,
+      committeeAddress: COMMITTEE_ADDRESS,
+      appLogoUrl: '/assets/amanat-logo.png',
+      defaultLanguage: 'en',
+      memberLoginEnabled: 'true',
+      autoBackupEnabled: 'true',
+      dualApprovalEnabled: 'true',
+      dualApprovalLimit: String(DEFAULT_DUAL_APPROVAL_LIMIT),
+      reminderDayOfMonth: String(DEFAULT_REMINDER_DAY),
+      reminderFrequency: 'monthly',
+      defaultMonthlyContribution: '500',
+      hideMemberPhonesForMembers: 'false',
+      allowMemberPhotoChange: 'true',
+      isDemoDataActive: 'false',
+      openingCashBalance: '0',
+      lastBackupAt: now,
+    };
+    const upsertSetting = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
+    for (const [k, v] of Object.entries(cleanSettings)) {
+      upsertSetting.run(k, v);
+    }
+
+    // Initialize 10 virtual fund ledgers strictly at ₹0 opening balance (no dummy amounts or demo names)
+    const insertFund = db.prepare(
+      `INSERT OR IGNORE INTO funds (id, code, name_en, name_hi, name_ur, description, scope, is_restricted, restricted_rule, opening_balance, sort_order, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1)`
+    );
+    for (const f of TEN_FUNDS) {
+      insertFund.run(
+        f.id,
+        f.code,
+        f.name_en,
+        f.name_hi,
+        f.name_ur,
+        f.restricted_rule,
+        f.scope,
+        f.is_restricted,
+        f.restricted_rule,
+        f.sort_order
+      );
+    }
+  });
+
+  tx();
 }
 
 export function seedInitialDemoData(forceReset = false): void {
@@ -1788,6 +1914,10 @@ export function computeMembers(maskPhones: boolean) {
         paidDate: latest?.paid_date,
         txnNumber: latest?.txn_number,
         paymentMethod: latest?.payment_method,
+        periodMonths: ([1, 3, 6, 12].includes(Number(latest?.period_months))
+          ? Number(latest.period_months)
+          : undefined) as ContributionPeriodMonthsValue | undefined,
+        periodLabel: latest?.period_label ? String(latest.period_label) : undefined,
       };
     });
 
@@ -1796,6 +1926,7 @@ export function computeMembers(maskPhones: boolean) {
     }
 
     const outstandingAmount = Math.max(0, totalExpected - totalPaid);
+    const freqNorm = normalizeContributionFrequency(m.contribution_frequency, m.contribution_period_months);
 
     return {
       id: m.id,
@@ -1804,6 +1935,8 @@ export function computeMembers(maskPhones: boolean) {
       phone: maskPhones ? maskPhone(m.phone) : m.phone,
       village: m.village,
       monthlyAmount: Number(m.monthly_amount),
+      contributionFrequency: freqNorm.frequency,
+      contributionPeriodMonths: freqNorm.periodMonths,
       joiningDate: m.joining_date,
       status: m.status as 'active' | 'inactive',
       totalExpected,

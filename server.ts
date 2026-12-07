@@ -8,7 +8,12 @@ import { createServer as createViteServer } from 'vite';
 import {
   db,
   initSchema,
+  initializeCleanDefaultDatabase,
   seedInitialDemoData,
+  normalizeContributionFrequency,
+  COMMITTEE_NAME,
+  COMMITTEE_ADDRESS,
+  DEFAULT_REMINDER_DAY,
   generateTxnNumber,
   addAuditLog,
   addNotification,
@@ -79,7 +84,7 @@ import { registerMeetingsRoutes } from './server/meetingsRoutes.ts';
 import { attachCallingSignalingServer } from './server/callingSignaling.ts';
 
 initSchema();
-seedInitialDemoData(false);
+initializeCleanDefaultDatabase();
 
 const app = express();
 const SERVER_BOOT_ID = crypto.randomUUID();
@@ -846,17 +851,17 @@ app.get('/api/events', requireAuth, (req, res) => {
   });
 });
 
-// ---------- PUBLIC BRAND INFO ----------
+// ---------- PUBLIC BRAND INFO (UNIVERSAL UNLOGGED PLATFORM BRANDING) ----------
 app.get('/api/public/info', (_req, res) => {
   const settings = getAppSettings();
   const ownerRow = db.prepare(`SELECT id, credentials_claimed, password_hash FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
   res.json({
     appMainName: settings.appMainName || DEFAULT_APP_MAIN_NAME,
     appMainNameLocked: settings.appMainNameLocked !== false,
-    committeeName: settings.committeeName,
-    committeeAddress: settings.committeeAddress,
-    appLogoUrl: settings.appLogoUrl,
-    isDemoDataActive: settings.isDemoDataActive,
+    committeeName: COMMITTEE_NAME,
+    committeeAddress: COMMITTEE_ADDRESS,
+    appLogoUrl: settings.appLogoUrl || '/assets/amanat-logo.png',
+    isDemoDataActive: Boolean(settings.isDemoDataActive),
     dualApprovalLimit: settings.dualApprovalLimit,
     reminderDayOfMonth: settings.reminderDayOfMonth,
     hasOwnerAccount: Boolean(ownerRow),
@@ -1069,6 +1074,7 @@ app.post('/api/committees/register-owner', async (req, res) => {
       res.status(409).json({ error: 'This Unique Owner ID is already registered.' });
       return;
     }
+    console.error('[register-owner] Unexpected error:', err?.message || err);
     res.status(500).json({ error: 'Unable to register committee at this time. Please try again.' });
     return;
   }
@@ -3370,7 +3376,17 @@ app.post('/api/contributions/generate', requireAuth, requireAdmin, (req, res) =>
 });
 
 app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (req, res) => {
-  const { fullName, phone, village, monthlyAmount, joiningDate, password, memberCode: requestedCode } = req.body || {};
+  const {
+    fullName,
+    phone,
+    village,
+    monthlyAmount,
+    contributionFrequency,
+    contributionPeriodMonths,
+    joiningDate,
+    password,
+    memberCode: requestedCode,
+  } = req.body || {};
   if (!fullName || !phone || !village) {
     res.status(400).json({ error: 'Full name, mobile number, and village/address are required.' });
     return;
@@ -3416,15 +3432,28 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
     res.status(400).json({ error: 'Monthly contribution amount must be a positive number.' });
     return;
   }
+  const freqNorm = normalizeContributionFrequency(contributionFrequency, contributionPeriodMonths);
   const join = joiningDate || getTodayISO();
   const cleanName = String(fullName).trim().slice(0, 120);
   const cleanPhone = String(phone).trim().slice(0, 24);
   const cleanVillage = String(village).trim().slice(0, 160);
 
   db.prepare(
-    `INSERT INTO members (id, member_code, full_name, phone, village, monthly_amount, joining_date, status, is_demo)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0)`
-  ).run(id, memberCode, cleanName, cleanPhone, cleanVillage, amt, join);
+    `INSERT INTO members (
+       id, member_code, full_name, phone, village, monthly_amount,
+       contribution_frequency, contribution_period_months, joining_date, status, is_demo
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0)`
+  ).run(
+    id,
+    memberCode,
+    cleanName,
+    cleanPhone,
+    cleanVillage,
+    amt,
+    freqNorm.frequency,
+    freqNorm.periodMonths,
+    join
+  );
 
   const passHash = bcrypt.hashSync(cleanPassword, 10);
   db.prepare(
@@ -3444,7 +3473,17 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
     action: 'MEMBER_CREATED',
     entityType: 'member',
     entityId: id,
-    afterData: { userId, memberCode, fullName: cleanName, phone: cleanPhone, village: cleanVillage, monthlyAmount: amt, joiningDate: join },
+    afterData: {
+      userId,
+      memberCode,
+      fullName: cleanName,
+      phone: cleanPhone,
+      village: cleanVillage,
+      monthlyAmount: amt,
+      contributionFrequency: freqNorm.frequency,
+      contributionPeriodMonths: freqNorm.periodMonths,
+      joiningDate: join,
+    },
     reason: 'New committee member registered with Login ID and temporary password',
   });
 
@@ -3469,11 +3508,26 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
     return;
   }
 
-  const { fullName, phone, village, monthlyAmount, joiningDate, status, reason, resetPassword } = req.body || {};
+  const {
+    fullName,
+    phone,
+    village,
+    monthlyAmount,
+    contributionFrequency,
+    contributionPeriodMonths,
+    joiningDate,
+    status,
+    reason,
+    resetPassword,
+  } = req.body || {};
   const nextName = fullName ? String(fullName).trim().slice(0, 120) : existing.full_name;
   const nextPhone = phone ? String(phone).trim().slice(0, 24) : existing.phone;
   const nextVillage = village ? String(village).trim().slice(0, 160) : existing.village;
   const nextAmt = monthlyAmount !== undefined ? Number(monthlyAmount) : Number(existing.monthly_amount);
+  const nextFreq =
+    contributionFrequency !== undefined || contributionPeriodMonths !== undefined
+      ? normalizeContributionFrequency(contributionFrequency, contributionPeriodMonths)
+      : normalizeContributionFrequency(existing.contribution_frequency, existing.contribution_period_months);
   const nextJoin = joiningDate || existing.joining_date;
   const nextStatus = status === 'inactive' ? 'inactive' : 'active';
 
@@ -3481,8 +3535,11 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   const isLinkedProtectedRole = Boolean(linkedUserForMember && linkedUserForMember.role === 'owner');
 
   db.prepare(
-    `UPDATE members SET full_name = ?, phone = ?, village = ?, monthly_amount = ?, joining_date = ?, status = ? WHERE id = ?`
-  ).run(nextName, nextPhone, nextVillage, nextAmt, nextJoin, nextStatus, id);
+    `UPDATE members
+     SET full_name = ?, phone = ?, village = ?, monthly_amount = ?,
+         contribution_frequency = ?, contribution_period_months = ?, joining_date = ?, status = ?
+     WHERE id = ?`
+  ).run(nextName, nextPhone, nextVillage, nextAmt, nextFreq.frequency, nextFreq.periodMonths, nextJoin, nextStatus, id);
 
   if (linkedUserForMember && !isLinkedProtectedRole) {
     db.prepare(`UPDATE users SET full_name = ?, phone = ?, village = ?, joining_date = ?, is_active = ?, account_status = ? WHERE id = ?`).run(
@@ -3539,6 +3596,8 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
       phone: nextPhone,
       village: nextVillage,
       monthlyAmount: nextAmt,
+      contributionFrequency: nextFreq.frequency,
+      contributionPeriodMonths: nextFreq.periodMonths,
       joiningDate: nextJoin,
       status: nextStatus,
       passwordReset: Boolean(resetPassword && String(resetPassword).length >= 6),
@@ -3669,10 +3728,22 @@ app.delete('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   res.json({ ok: true, mode: 'deleted' });
 });
 
-// Record Monthly Member Contribution (Full OR Partial Payment!)
+// Record Member Contribution (Monthly 1M, Quarterly 3M, Half-Yearly 6M, Yearly 12M — Full OR Partial Payment!)
 app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res) => {
   const { id } = req.params;
-  const { months, monthPayments, amountPerMonth, customTotalAmount, paymentMethod, fundId, date, notes } = req.body || {};
+  const {
+    months,
+    monthPayments,
+    amountPerMonth,
+    customTotalAmount,
+    contributionFrequency,
+    contributionPeriodMonths,
+    startMonthKey,
+    paymentMethod,
+    fundId,
+    date,
+    notes,
+  } = req.body || {};
   const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
   if (!member) {
     res.status(404).json({ error: 'Member not found.' });
@@ -3687,28 +3758,61 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
     return;
   }
 
-  // Build exact allocations per month (supporting partial payments!)
+  const periodInfo = normalizeContributionFrequency(
+    contributionFrequency,
+    contributionPeriodMonths ?? (Array.isArray(monthPayments) && [3, 6, 12].includes(monthPayments.length) ? monthPayments.length : undefined)
+  );
+
+  // Build exact allocations per month (supporting Monthly 1M, Quarterly 3M, Half-Yearly 6M, Yearly 12M, and partial payments)
   let allocations: Array<{ monthKey: string; amount: number }> = [];
   if (Array.isArray(monthPayments) && monthPayments.length > 0) {
     allocations = monthPayments
       .map((mp: any) => ({ monthKey: String(mp.monthKey), amount: Number(mp.amount) }))
-      .filter((mp) => /^\d{4}-\d{2}$/.test(mp.monthKey) && mp.amount > 0);
+      .filter((mp) => /^\d{4}-\d{2}$/.test(mp.monthKey) && Number.isFinite(mp.amount) && mp.amount > 0);
+  } else if (
+    (contributionPeriodMonths !== undefined || contributionFrequency !== undefined) &&
+    (!Array.isArray(months) || months.length === 0)
+  ) {
+    const baseStart =
+      typeof startMonthKey === 'string' && /^\d{4}-\d{2}$/.test(startMonthKey)
+        ? startMonthKey
+        : getCurrentMonthKey();
+    const generatedMonths: string[] = [];
+    for (let i = 0; i < periodInfo.periodMonths; i++) {
+      generatedMonths.push(shiftMonthKey(baseStart, i));
+    }
+    const perMonth =
+      customTotalAmount !== undefined && Number(customTotalAmount) > 0
+        ? Math.round((Number(customTotalAmount) / generatedMonths.length) * 100) / 100
+        : Number(amountPerMonth || member.monthly_amount);
+    allocations = generatedMonths.map((mk) => ({ monthKey: mk, amount: perMonth }));
   } else {
     const monthList: string[] = Array.isArray(months) && months.length > 0 ? months : [getCurrentMonthKey()];
     if (customTotalAmount !== undefined && Number(customTotalAmount) > 0 && monthList.length === 1) {
       allocations = [{ monthKey: monthList[0], amount: Number(customTotalAmount) }];
     } else {
       const perMonth = Number(amountPerMonth || member.monthly_amount);
-      allocations = monthList.map((mk) => ({ monthKey: mk, amount: perMonth }));
+      allocations = monthList
+        .filter((mk) => /^\d{4}-\d{2}$/.test(String(mk)))
+        .map((mk) => ({ monthKey: String(mk), amount: perMonth }));
     }
   }
+
+  // Deduplicate & sort covered months chronologically
+  const mergedByMonth = new Map<string, number>();
+  for (const alloc of allocations) {
+    mergedByMonth.set(alloc.monthKey, (mergedByMonth.get(alloc.monthKey) || 0) + alloc.amount);
+  }
+  allocations = Array.from(mergedByMonth.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([monthKey, amount]) => ({ monthKey, amount }));
 
   if (allocations.length === 0) {
     res.status(400).json({ error: 'At least one valid month and positive payment amount is required.' });
     return;
   }
 
-  const totalAmount = allocations.reduce((s, a) => s + a.amount, 0);
+  const totalAmount = Math.round(allocations.reduce((s, a) => s + a.amount, 0) * 100) / 100;
   const method: 'Cash' | 'UPI' | 'Bank' = paymentMethod === 'UPI' || paymentMethod === 'Bank' ? paymentMethod : 'Cash';
   const targetFund = fundId || 'masjid_general';
   const bankId = method === 'Cash' ? null : SINGLE_BANK_ID;
@@ -3716,8 +3820,18 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
   const txnId = crypto.randomUUID();
   const txnNumber = generateTxnNumber(payDate);
   const now = new Date().toISOString();
+  const firstMonth = allocations[0].monthKey;
+  const lastMonth = allocations[allocations.length - 1].monthKey;
+  const rangeSummary =
+    allocations.length > 1
+      ? `${periodInfo.labelEn}: ${firstMonth} to ${lastMonth} (${allocations.length} months)`
+      : `${firstMonth} (₹${allocations[0].amount})`;
   const monthLabels = allocations.map((a) => `${a.monthKey} (₹${a.amount})`).join(', ');
-  const memo = notes || `Contribution for ${monthLabels}`;
+  const memo = notes
+    ? `${notes} · ${rangeSummary}`
+    : allocations.length > 1
+    ? `${rangeSummary} [${monthLabels}]`
+    : `Contribution for ${monthLabels}`;
 
   const recordTx = db.transaction(() => {
     db.prepare(
@@ -3725,13 +3839,14 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
         id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id,
         bank_account_id, payment_method, amount, party_name, member_id, description, receipt_url,
         status, created_by, created_by_name, approved_by, approved_by_name, approved_at, is_demo
-      ) VALUES (?, ?, ?, ?, ?, 'income', 'Monthly Member Contribution', ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'approved', ?, ?, ?, ?, ?, 0)`
+      ) VALUES (?, ?, ?, ?, ?, 'income', ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'approved', ?, ?, ?, ?, ?, 0)`
     ).run(
       txnId,
       txnNumber,
       payDate,
       now,
       payMonthKey,
+      periodInfo.categoryEn,
       targetFund,
       bankId,
       method,
@@ -3757,15 +3872,43 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
       memo,
     });
 
+    // Ensure a contributions ledger row exists for every covered month (including advance months for 3M/6M/12M plans!)
+    const ensureDueRow = db.prepare(
+      `INSERT OR IGNORE INTO contributions (id, member_id, month_key, expected_amount, paid_amount, due_date, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 0, ?, 'unpaid', ?, ?)`
+    );
     const insPay = db.prepare(
-      `INSERT INTO member_payments (id, member_id, month_key, amount, paid_date, payment_method, txn_id, txn_number, status, is_demo)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', 0)`
+      `INSERT INTO member_payments (
+         id, member_id, month_key, amount, paid_date, payment_method,
+         txn_id, txn_number, period_months, period_label, status, is_demo
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', 0)`
     );
     for (const alloc of allocations) {
-      insPay.run(crypto.randomUUID(), member.id, alloc.monthKey, alloc.amount, payDate, method, txnId, txnNumber);
+      const dueDate = `${alloc.monthKey}-${String(DEFAULT_REMINDER_DAY).padStart(2, '0')}`;
+      ensureDueRow.run(
+        crypto.randomUUID(),
+        member.id,
+        alloc.monthKey,
+        Number(member.monthly_amount),
+        dueDate,
+        now,
+        now
+      );
+      insPay.run(
+        crypto.randomUUID(),
+        member.id,
+        alloc.monthKey,
+        alloc.amount,
+        payDate,
+        method,
+        txnId,
+        txnNumber,
+        periodInfo.periodMonths,
+        periodInfo.labelEn
+      );
     }
 
-    // Recompute contributions table immediately
+    // Recompute contributions table immediately across all existing + advance covered months
     syncContributionsDuesForAllMembers();
 
     // Stop reminders automatically if member now has 0 outstanding dues
@@ -3782,14 +3925,23 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
       action: 'MEMBER_CONTRIBUTION_RECORDED',
       entityType: 'contributions',
       entityId: txnId,
-      afterData: { memberCode: member.member_code, allocations, totalAmount, method, txnNumber },
+      afterData: {
+        memberCode: member.member_code,
+        contributionFrequency: periodInfo.frequency,
+        contributionPeriodMonths: periodInfo.periodMonths,
+        periodLabel: periodInfo.labelEn,
+        allocations,
+        totalAmount,
+        method,
+        txnNumber,
+      },
       reason: memo,
     });
 
     addNotification({
       type: 'payment_received',
       title: `Contribution Received — ${member.full_name}`,
-      message: `₹${totalAmount.toLocaleString('en-IN')} recorded (${monthLabels}) · Receipt: ${txnNumber}.`,
+      message: `₹${totalAmount.toLocaleString('en-IN')} recorded (${rangeSummary}) · Receipt: ${txnNumber}.`,
       targetRole: 'all',
       targetMemberId: member.id,
     });
@@ -3803,6 +3955,9 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
     txnId,
     txnNumber,
     totalAmount,
+    contributionFrequency: periodInfo.frequency,
+    contributionPeriodMonths: periodInfo.periodMonths,
+    periodLabel: periodInfo.labelEn,
     allocations,
     member: updatedMember,
     transaction: savedTxn,
@@ -6510,6 +6665,8 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
     createMemberProfile,
     village,
     monthlyAmount,
+    contributionFrequency,
+    contributionPeriodMonths,
   } = req.body || {};
 
   const cleanUsername = String(username || '').trim().slice(0, 40);
@@ -6559,16 +6716,17 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
   let linkedMemberId: string | null = null;
 
   const cleanPhoneStr = String(phone || '').trim().slice(0, 24);
-  const cleanVillageStr = String(village || req.committee?.village || 'Ragdih, Chalkusha').trim().slice(0, 160);
+  const cleanVillageStr = String(village || req.committee?.village || '').trim().slice(0, 160);
   const todayISO = getTodayISO();
 
   if (cleanRole === 'member' && createMemberProfile !== false) {
     const memberId = `mem_${crypto.randomBytes(5).toString('hex')}`;
     const existingCode = db.prepare(`SELECT id FROM members WHERE LOWER(member_code) = LOWER(?)`).get(cleanUsername);
     const memberCode = existingCode ? `M-${crypto.randomBytes(3).toString('hex').toUpperCase()}` : cleanUsername.toUpperCase();
+    const normPlan = normalizeContributionFrequency(contributionFrequency, contributionPeriodMonths);
     db.prepare(
-      `INSERT INTO members (id, member_code, full_name, phone, village, monthly_amount, joining_date, status, is_demo)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
+      `INSERT INTO members (id, member_code, full_name, phone, village, monthly_amount, contribution_frequency, contribution_period_months, joining_date, status, is_demo)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
     ).run(
       memberId,
       memberCode,
@@ -6576,6 +6734,8 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
       cleanPhoneStr,
       cleanVillageStr,
       Math.max(10, Number(monthlyAmount || getAppSettings().defaultMonthlyContribution || 500)),
+      normPlan.frequency,
+      normPlan.periodMonths,
       todayISO,
       isActive ? 'active' : 'inactive'
     );
@@ -7457,8 +7617,10 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
 
     // 4. Members
     const insertMember = db.prepare(
-      `INSERT OR IGNORE INTO members (id, member_code, full_name, phone, village, monthly_amount, joining_date, status, is_demo)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT OR IGNORE INTO members (
+         id, member_code, full_name, phone, village, monthly_amount,
+         contribution_frequency, contribution_period_months, joining_date, status, is_demo
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let hasNonDemoData = false;
     for (const m of membersIn) {
@@ -7469,6 +7631,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       const jDate = typeof m.joiningDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(m.joiningDate)
         ? m.joiningDate
         : todayISO;
+      const freqNorm = normalizeContributionFrequency(m.contributionFrequency, m.contributionPeriodMonths);
       const info = insertMember.run(
         id,
         String(m.memberCode || id).trim().slice(0, 32),
@@ -7476,6 +7639,8 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
         String(m.phone || m.phoneMasked || '').trim().slice(0, 24),
         String(m.village || '').trim().slice(0, 160),
         Math.max(1, Number(m.monthlyAmount || 500)),
+        freqNorm.frequency,
+        freqNorm.periodMonths,
         jDate,
         m.status === 'inactive' ? 'inactive' : 'active',
         isDemo ? 1 : 0

@@ -56,6 +56,7 @@ import {
 } from '../lib/exports';
 import { COMMITTEE_LOGO_URL, formatINR, formatMonthKey } from '../i18n/translations';
 import {
+  CONTRIBUTION_PERIOD_OPTIONS,
   isAdminRole,
   isOwnerRole,
   isPrimaryAdminOrOwner,
@@ -65,6 +66,7 @@ import {
   type AuditLogRecord,
   type AuthUser,
   type BankAccountRecord,
+  type ContributionFrequency,
   type FinancialReportData,
   type FundSummary,
   type Language,
@@ -165,9 +167,10 @@ export function AdminControlPanelView({
   const [newMember, setNewMember] = useState({
     fullName: '',
     phone: '',
-    village: 'Ragdih',
+    village: '',
     memberCode: '',
     monthlyAmount: String(settings?.defaultMonthlyContribution || 500),
+    contributionFrequency: 'monthly' as ContributionFrequency,
     joiningDate: new Date().toISOString().slice(0, 10),
     password: '',
   });
@@ -177,6 +180,7 @@ export function AdminControlPanelView({
     phone: '',
     village: '',
     monthlyAmount: '500',
+    contributionFrequency: 'monthly' as ContributionFrequency,
     status: 'active' as 'active' | 'inactive',
     newPassword: '',
   });
@@ -435,6 +439,9 @@ export function AdminControlPanelView({
     e.preventDefault();
     setSubmitting(true);
     try {
+      const selectedPlan =
+        CONTRIBUTION_PERIOD_OPTIONS.find((p) => p.frequency === newMember.contributionFrequency) ||
+        CONTRIBUTION_PERIOD_OPTIONS[0];
       const res = await apiRequest<{
         ok: boolean;
         memberCode: string;
@@ -447,6 +454,8 @@ export function AdminControlPanelView({
           village: newMember.village.trim(),
           memberCode: newMember.memberCode.trim() || undefined,
           monthlyAmount: Number(newMember.monthlyAmount),
+          contributionFrequency: selectedPlan.frequency,
+          contributionPeriodMonths: selectedPlan.months,
           joiningDate: newMember.joiningDate,
           password: newMember.password.trim() || undefined,
         }),
@@ -458,9 +467,10 @@ export function AdminControlPanelView({
       setNewMember({
         fullName: '',
         phone: '',
-        village: 'Ragdih',
+        village: '',
         memberCode: '',
         monthlyAmount: String(settings?.defaultMonthlyContribution || 500),
+        contributionFrequency: 'monthly',
         joiningDate: new Date().toISOString().slice(0, 10),
         password: '',
       });
@@ -478,6 +488,9 @@ export function AdminControlPanelView({
     if (!editingMember) return;
     setSubmitting(true);
     try {
+      const selectedPlan =
+        CONTRIBUTION_PERIOD_OPTIONS.find((p) => p.frequency === editMemberForm.contributionFrequency) ||
+        CONTRIBUTION_PERIOD_OPTIONS[0];
       await apiRequest(`/api/members/${editingMember.id}`, {
         method: 'PUT',
         body: JSON.stringify({
@@ -485,6 +498,8 @@ export function AdminControlPanelView({
           phone: editMemberForm.phone.trim(),
           village: editMemberForm.village.trim(),
           monthlyAmount: Number(editMemberForm.monthlyAmount),
+          contributionFrequency: selectedPlan.frequency,
+          contributionPeriodMonths: selectedPlan.months,
           status: editMemberForm.status,
           newPassword: editMemberForm.newPassword.trim() || undefined,
         }),
@@ -1390,6 +1405,7 @@ export function AdminControlPanelView({
                                     phone: m.phone,
                                     village: m.village,
                                     monthlyAmount: String(m.monthlyAmount),
+                                    contributionFrequency: m.contributionFrequency || 'monthly',
                                     status: m.status,
                                     newPassword: '',
                                   });
@@ -2750,6 +2766,20 @@ export function AdminControlPanelView({
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-data"
                 />
               </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold mb-1">Contribution Plan / Duration (चंदा अवधि)</label>
+                <select
+                  value={newMember.contributionFrequency}
+                  onChange={(e) => setNewMember({ ...newMember, contributionFrequency: e.target.value as ContributionFrequency })}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-semibold"
+                >
+                  {CONTRIBUTION_PERIOD_OPTIONS.map((opt) => (
+                    <option key={opt.frequency} value={opt.frequency}>
+                      {opt.labelEn} / {opt.labelHi} (₹{((Number(newMember.monthlyAmount) || 0) * opt.months).toLocaleString('en-IN')})
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Initial Login Password (min 6 chars, hashed securely)</label>
@@ -2839,6 +2869,22 @@ export function AdminControlPanelView({
                   placeholder="Leave blank to keep current"
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
                 />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold mb-1">Contribution Plan / Duration (चंदा अवधि)</label>
+                <select
+                  value={editMemberForm.contributionFrequency}
+                  onChange={(e) =>
+                    setEditMemberForm({ ...editMemberForm, contributionFrequency: e.target.value as ContributionFrequency })
+                  }
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-semibold"
+                >
+                  {CONTRIBUTION_PERIOD_OPTIONS.map((opt) => (
+                    <option key={opt.frequency} value={opt.frequency}>
+                      {opt.labelEn} / {opt.labelHi} (₹{((Number(editMemberForm.monthlyAmount) || 0) * opt.months).toLocaleString('en-IN')})
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">

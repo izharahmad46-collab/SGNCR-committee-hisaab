@@ -215,6 +215,36 @@ export function downloadMemberReceiptPDF(member: MemberSummary, record: MemberMo
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a5' });
   const w = doc.internal.pageSize.getWidth();
 
+  // Detect all covered months sharing the same receipt/transaction number (for 3M, 6M, 12M receipts)
+  const groupedRecords =
+    record.txnNumber && Array.isArray(member.monthHistory)
+      ? member.monthHistory
+          .filter((mh) => mh.txnNumber && mh.txnNumber === record.txnNumber && mh.paid > 0)
+          .sort((a, b) => a.monthKey.localeCompare(b.monthKey))
+      : [record];
+  const coveredMonths =
+    groupedRecords.length > 0 ? groupedRecords.map((r) => r.monthKey) : [record.monthKey];
+  const receiptTotalPaid =
+    groupedRecords.length > 1
+      ? groupedRecords.reduce((sum, r) => sum + Number(r.paid || 0), 0)
+      : Number(record.paid || 0);
+  const resolvedPeriodMonths = record.periodMonths || coveredMonths.length || 1;
+  const resolvedPeriodLabel =
+    record.periodLabel ||
+    (resolvedPeriodMonths === 12
+      ? '12 Months (Yearly / 1 Year)'
+      : resolvedPeriodMonths === 6
+      ? '6 Months (Half-Yearly)'
+      : resolvedPeriodMonths === 3
+      ? '3 Months (Quarterly)'
+      : resolvedPeriodMonths > 1
+      ? `${resolvedPeriodMonths} Months`
+      : '1 Month (Monthly)');
+  const monthsDisplay =
+    coveredMonths.length <= 3
+      ? coveredMonths.join(', ')
+      : `${coveredMonths[0]} to ${coveredMonths[coveredMonths.length - 1]} (${coveredMonths.length} months)`;
+
   doc.setFillColor(11, 79, 50);
   doc.rect(0, 0, w, 78, 'F');
   doc.setTextColor(255, 255, 255);
@@ -226,7 +256,14 @@ export function downloadMemberReceiptPDF(member: MemberSummary, record: MemberMo
   doc.text(COMMITTEE_ADDRESS, w / 2, 44, { align: 'center' });
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
-  doc.text('OFFICIAL MONTHLY CONTRIBUTION RECEIPT', w / 2, 64, { align: 'center' });
+  doc.text(
+    resolvedPeriodMonths > 1
+      ? 'OFFICIAL MULTI-MONTH CONTRIBUTION RECEIPT'
+      : 'OFFICIAL CONTRIBUTION RECEIPT',
+    w / 2,
+    64,
+    { align: 'center' }
+  );
 
   doc.setTextColor(15, 23, 42);
   autoTable(doc, {
@@ -238,22 +275,23 @@ export function downloadMemberReceiptPDF(member: MemberSummary, record: MemberMo
       ['Payment Date', record.paidDate || '-'],
       ['Member Name', member.fullName],
       ['Member ID', member.memberCode],
-      ['Village / Address', member.village],
-      ['Contribution Month', record.monthKey],
+      ['Village / Address', member.village || '-'],
+      ['Contribution Period', resolvedPeriodLabel],
+      ['Covered Month(s)', monthsDisplay],
       ['Payment Method', record.paymentMethod || 'Cash'],
-      ['Amount Received', formatPlainINR(record.paid)],
+      ['Receipt Amount Received', formatPlainINR(receiptTotalPaid)],
       ['Member Total Paid (YTD)', formatPlainINR(member.totalPaid)],
       ['Member Remaining Balance', formatPlainINR(member.outstandingAmount)],
     ],
-    styles: { fontSize: 9, cellPadding: 7 },
+    styles: { fontSize: 9, cellPadding: 6.5 },
     columnStyles: { 0: { fontStyle: 'bold', cellWidth: 150 } },
   });
 
-  const y = (doc as any).lastAutoTable.finalY + 28;
+  const y = (doc as any).lastAutoTable.finalY + 26;
   doc.setFontSize(8.5);
   doc.setTextColor(71, 85, 105);
   doc.text(
-    'JazakAllah Khair for supporting Noori Jama Masjid & Madarsa Anwarool Uloom, Ragdih.',
+    'Thank you for your contribution. Managed transparently with AMANAT.',
     w / 2,
     y,
     { align: 'center' }
@@ -337,7 +375,7 @@ export function downloadDonationReceiptPDF(
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(71, 85, 105);
   doc.text(
-    'JazakAllah Khair for supporting Noori Jama Masjid & Madarsa Anwarool Uloom, Ragdih.',
+    'Thank you for your contribution. Managed transparently with AMANAT.',
     w / 2,
     y + 18,
     { align: 'center' }

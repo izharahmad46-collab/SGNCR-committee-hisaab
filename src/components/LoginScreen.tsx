@@ -92,10 +92,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   useEffect(() => {
     setAuthMode(initialAuthMode);
   }, [initialAuthMode]);
-  const [loginType, setLoginType] = useState<'owner' | 'admin' | 'member'>('admin');
+  const [loginType, setLoginType] = useState<'owner' | 'admin' | 'member'>('owner');
   const [committeeIdInput, setCommitteeIdInput] = useState('');
-  const [username, setUsername] = useState('ADMIN-01');
-  const [password, setPassword] = useState('Admin@123');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [requiresTwoFactor, setRequiresTwoFactor] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -107,7 +107,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   // Owner First-Time Setup / Firebase-Verified Password Reset panel
   const [showOwnerSetup, setShowOwnerSetup] = useState(false);
-  const [setupUsername, setSetupUsername] = useState('izharahmad46@gmail.com');
+  const [setupUsername, setSetupUsername] = useState('');
   const [setupFullName, setSetupFullName] = useState('');
   const [setupPassword, setSetupPassword] = useState('');
   const [setupConfirmPassword, setSetupConfirmPassword] = useState('');

@@ -55,19 +55,21 @@ import {
   registerCommitteeInFirestore,
   updateCommitteeProfileInFirestore,
 } from '../lib/firestoreSync';
-import type {
-  AdminPermissions,
-  AccountStatus,
-  AppSettings,
-  AuthUser,
-  BankAccountRecord,
-  CommitteeProfile,
-  FundSummary,
-  Language,
-  NumeralSystem,
-  OwnerManagedAccount,
-  OwnerOverviewData,
-  UserRole,
+import {
+  CONTRIBUTION_PERIOD_OPTIONS,
+  type AdminPermissions,
+  type AccountStatus,
+  type AppSettings,
+  type AuthUser,
+  type BankAccountRecord,
+  type CommitteeProfile,
+  type ContributionFrequency,
+  type FundSummary,
+  type Language,
+  type NumeralSystem,
+  type OwnerManagedAccount,
+  type OwnerOverviewData,
+  type UserRole,
 } from '../types';
 import { APP_MAIN_NAME, COMMITTEE_LOGO_URL, formatINR } from '../i18n/translations';
 
@@ -231,8 +233,9 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     firebaseEmail: '',
     accountStatus: 'active' as AccountStatus,
     createMemberProfile: false,
-    village: 'Ragdih, Chalkusha',
+    village: '',
     monthlyAmount: 500,
+    contributionFrequency: 'monthly' as ContributionFrequency,
     permissions: { ...DEFAULT_PERMS },
   });
 
@@ -419,8 +422,9 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         firebaseEmail: '',
         accountStatus: 'active',
         createMemberProfile: false,
-        village: 'Ragdih, Chalkusha',
+        village: '',
         monthlyAmount: settings?.defaultMonthlyContribution || 500,
+        contributionFrequency: 'monthly',
         permissions: { ...DEFAULT_PERMS },
       });
       await Promise.all([fetchOverview(), onRefresh()]);
@@ -2061,7 +2065,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                     <span>Also create a monthly contribution Member Ledger profile</span>
                   </label>
                   {newAcct.createMemberProfile && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <input
                         type="text"
                         value={newAcct.village}
@@ -2077,6 +2081,19 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                         placeholder="Monthly Chanda (₹)"
                         className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
                       />
+                      <select
+                        value={newAcct.contributionFrequency}
+                        onChange={(e) =>
+                          setNewAcct({ ...newAcct, contributionFrequency: e.target.value as ContributionFrequency })
+                        }
+                        className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                      >
+                        {CONTRIBUTION_PERIOD_OPTIONS.map((opt) => (
+                          <option key={opt.frequency} value={opt.frequency}>
+                            {opt.shortLabel} / {opt.labelHi}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   )}
                 </div>

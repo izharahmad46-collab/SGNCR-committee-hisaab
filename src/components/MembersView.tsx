@@ -21,10 +21,13 @@ import { apiRequest } from '../lib/api';
 import { callingClient } from '../lib/callingClient';
 import { downloadMemberReceiptPDF } from '../lib/exports';
 import {
+  CONTRIBUTION_PERIOD_OPTIONS,
   isAdminRole,
   isOwnerRole,
   type AuthUser,
   type BankAccountRecord,
+  type ContributionFrequency,
+  type ContributionPeriodMonths,
   type FundSummary,
   type Language,
   type MemberSummary,
@@ -44,6 +47,23 @@ interface MembersViewProps {
   initialFilter?: string;
   onRefresh: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
+}
+
+function shiftMonthKeyClient(monthKey: string, deltaMonths: number): string {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(monthKey || '').trim());
+  const now = new Date();
+  const baseY = m ? Number(m[1]) : now.getFullYear();
+  const baseM = m ? Number(m[2]) - 1 : now.getMonth();
+  const d = new Date(Date.UTC(baseY, baseM + deltaMonths, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function getPeriodOptionByFrequency(freq?: ContributionFrequency | null) {
+  return CONTRIBUTION_PERIOD_OPTIONS.find((opt) => opt.frequency === freq) || CONTRIBUTION_PERIOD_OPTIONS[0];
+}
+
+function getPeriodOptionByMonths(months?: number | null) {
+  return CONTRIBUTION_PERIOD_OPTIONS.find((opt) => opt.months === months) || CONTRIBUTION_PERIOD_OPTIONS[0];
 }
 
 export const MembersView: React.FC<MembersViewProps> = ({
@@ -80,12 +100,15 @@ export const MembersView: React.FC<MembersViewProps> = ({
   const [formPhone, setFormPhone] = useState('');
   const [formVillage, setFormVillage] = useState('');
   const [formMonthly, setFormMonthly] = useState('500');
+  const [formFrequency, setFormFrequency] = useState<ContributionFrequency>('monthly');
   const [formJoinDate, setFormJoinDate] = useState(new Date().toISOString().slice(0, 10));
   const [formTempPassword, setFormTempPassword] = useState('');
   const [formStatus, setFormStatus] = useState<'active' | 'inactive'>('active');
   const [submitting, setSubmitting] = useState(false);
 
-  // Contribution form state (supports both full & partial per-month payments)
+  // Contribution form state (supports 1/3/6/12-month periods & both full/partial per-month payments)
+  const [collectPeriodMonths, setCollectPeriodMonths] = useState<ContributionPeriodMonths>(1);
+  const [collectStartMonth, setCollectStartMonth] = useState<string>(new Date().toISOString().slice(0, 7));
   const [selectedMonths, setSelectedMonths] = useState<string[]>([]);
   const [monthAmounts, setMonthAmounts] = useState<Record<string, string>>({});
   const [payMethod, setPayMethod] = useState<'Cash' | 'UPI' | 'Bank'>('Cash');
@@ -134,9 +157,10 @@ export const MembersView: React.FC<MembersViewProps> = ({
 
   function openAddModal() {
     setFormName('');
-    setFormPhone('+91 ');
-    setFormVillage('Ragdih');
+    setFormPhone('');
+    setFormVillage('');
     setFormMonthly('500');
+    setFormFrequency('monthly');
     setFormJoinDate(new Date().toISOString().slice(0, 10));
     setFormTempPassword('');
     setShowAddModal(true);
@@ -149,24 +173,60 @@ export const MembersView: React.FC<MembersViewProps> = ({
     setFormPhone(m.phone);
     setFormVillage(m.village);
     setFormMonthly(String(m.monthlyAmount));
+    setFormFrequency(m.contributionFrequency || 'monthly');
     setFormJoinDate(m.joiningDate);
     setFormStatus(m.status);
   }
 
+  function applyCollectionPeriod(
+    member: MemberSummary,
+    startMonthKey: string,
+    periodMonths: ContributionPeriodMonths
+  ) {
+    const cleanStart = /^\d{4}-\d{2}$/.test(startMonthKey)
+      ? startMonthKey
+      : member.pendingMonths[0] || new Date().toISOString().slice(0, 7);
+    const monthsList = Array.from({ length: periodMonths }, (_, idx) =>
+      shiftMonthKeyClient(cleanStart, idx)
+    );
+    setCollectStartMonth(cleanStart);
+    setCollectPeriodMonths(periodMonths);
+    setSelectedMonths(monthsList);
+    setMonthAmounts((prev) => {
+      const next: Record<string, string> = { ...prev };
+      for (const mk of monthsList) {
+        const mh = member.monthHistory.find((x) => x.monthKey === mk);
+        if (mh && mh.remaining > 0) {
+          next[mk] = String(mh.remaining);
+        } else {
+          next[mk] = String(member.monthlyAmount);
+        }
+      }
+      return next;
+    });
+  }
+
   function openCollectModal(m: MemberSummary) {
     setCollectMember(m);
-    const defaultMonths = m.pendingMonths.length > 0 ? [m.pendingMonths[0]] : [new Date().toISOString().slice(0, 7)];
-    setSelectedMonths(defaultMonths);
+    const defaultStart = m.pendingMonths[0] || new Date().toISOString().slice(0, 7);
+    const defaultPeriod = (getPeriodOptionByMonths(m.contributionPeriodMonths).months ||
+      1) as ContributionPeriodMonths;
     const initAmounts: Record<string, string> = {};
     for (const mh of m.monthHistory) {
       if (mh.remaining > 0) initAmounts[mh.monthKey] = String(mh.remaining);
     }
+    const defaultMonths = Array.from({ length: defaultPeriod }, (_, idx) =>
+      shiftMonthKeyClient(defaultStart, idx)
+    );
     for (const mk of defaultMonths) {
       if (!initAmounts[mk]) initAmounts[mk] = String(m.monthlyAmount);
     }
+    setCollectStartMonth(defaultStart);
+    setCollectPeriodMonths(defaultPeriod);
+    setSelectedMonths(defaultMonths);
     setMonthAmounts(initAmounts);
     setPayMethod('Cash');
-    setPayFundId('masjid_general');
+    setPayFundId(funds.find((f) => f.id === 'masjid_general')?.id || funds[0]?.id || 'masjid_general');
     setPayBankId(bankAccounts[0]?.id || 'bank_sbi_committee');
     setPayDate(new Date().toISOString().slice(0, 10));
     setPayNotes('');
@@ -197,6 +257,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
     e.preventDefault();
     setSubmitting(true);
     try {
+      const periodOpt = getPeriodOptionByFrequency(formFrequency);
       const res = await apiRequest<{ memberCode: string; temporaryPassword?: string; defaultPassword: string }>('/api/members', {
         method: 'POST',
         body: {
@@ -204,6 +265,8 @@ export const MembersView: React.FC<MembersViewProps> = ({
           phone: formPhone,
           village: formVillage,
           monthlyAmount: Number(formMonthly),
+          contributionFrequency: periodOpt.frequency,
+          contributionPeriodMonths: periodOpt.months,
           joiningDate: formJoinDate,
           password: formTempPassword.trim() || undefined,
         },
@@ -253,6 +316,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
     if (!editMember) return;
     setSubmitting(true);
     try {
+      const periodOpt = getPeriodOptionByFrequency(formFrequency);
       await apiRequest(`/api/members/${editMember.id}`, {
         method: 'PUT',
         body: {
@@ -260,6 +324,8 @@ export const MembersView: React.FC<MembersViewProps> = ({
           phone: formPhone,
           village: formVillage,
           monthlyAmount: Number(formMonthly),
+          contributionFrequency: periodOpt.frequency,
+          contributionPeriodMonths: periodOpt.months,
           joiningDate: formJoinDate,
           status: formStatus,
         },
@@ -299,12 +365,16 @@ export const MembersView: React.FC<MembersViewProps> = ({
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ txnNumber: string; totalAmount: number }>(
+      const periodOpt = getPeriodOptionByMonths(collectPeriodMonths);
+      const res = await apiRequest<{ txnNumber: string; totalAmount: number; periodLabel?: string }>(
         `/api/members/${collectMember.id}/contributions`,
         {
           method: 'POST',
           body: {
             monthPayments,
+            contributionFrequency: periodOpt.frequency,
+            contributionPeriodMonths: collectPeriodMonths,
+            startMonthKey: collectStartMonth,
             paymentMethod: payMethod,
             bankAccountId: payMethod === 'Cash' ? null : payBankId,
             fundId: payFundId,
@@ -315,7 +385,10 @@ export const MembersView: React.FC<MembersViewProps> = ({
       );
       setCollectMember(null);
       onRefresh();
-      onNotify(`Recorded ₹${res.totalAmount.toLocaleString('en-IN')} · Receipt ${res.txnNumber}`, 'success');
+      onNotify(
+        `Recorded ₹${res.totalAmount.toLocaleString('en-IN')}${res.periodLabel ? ` (${res.periodLabel})` : ''} · Receipt ${res.txnNumber}`,
+        'success'
+      );
     } catch (err: any) {
       onNotify(err.message || 'Failed to record contribution', 'error');
     } finally {
@@ -473,6 +546,11 @@ export const MembersView: React.FC<MembersViewProps> = ({
                       <div className="text-xs text-slate-600 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
                         <span>
                           Monthly: <strong className="font-data text-slate-900 dark:text-slate-200">{formatINR(m.monthlyAmount, numerals)}</strong>
+                          {(m.contributionPeriodMonths || 1) > 1 && (
+                            <span className="ml-1.5 text-[11px] font-semibold text-[#0B4F32] dark:text-emerald-400">
+                              ({getPeriodOptionByMonths(m.contributionPeriodMonths).shortLabel} · {formatINR(m.monthlyAmount * (m.contributionPeriodMonths || 1), numerals)})
+                            </span>
+                          )}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>
@@ -662,16 +740,23 @@ export const MembersView: React.FC<MembersViewProps> = ({
                               : `${formatINR(mh.paid, numerals)} / ${formatINR(mh.expected, numerals)}`}
                           </div>
                           {mh.status === 'paid' ? (
-                            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                              <span>{mh.paidDate} · {mh.paymentMethod}</span>
-                              <button
-                                type="button"
-                                onClick={() => downloadMemberReceiptPDF(m, mh)}
-                                className="inline-flex items-center gap-1 font-semibold text-[#0B4F32] dark:text-emerald-400 hover:underline"
-                              >
-                                <Download className="w-3 h-3" />
-                                <span>PDF</span>
-                              </button>
+                            <div className="mt-2 space-y-1">
+                              {mh.periodMonths && mh.periodMonths > 1 && (
+                                <div className="text-[10px] font-semibold text-[#0B4F32] dark:text-emerald-400">
+                                  {mh.periodLabel || `${mh.periodMonths} Months Plan`}
+                                </div>
+                              )}
+                              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                                <span>{mh.paidDate} · {mh.paymentMethod}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => downloadMemberReceiptPDF(m, mh)}
+                                  className="inline-flex items-center gap-1 font-semibold text-[#0B4F32] dark:text-emerald-400 hover:underline"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>PDF</span>
+                                </button>
+                              </div>
                             </div>
                           ) : (
                             <div className="mt-2 text-[11px] text-rose-700 dark:text-rose-400">
@@ -747,6 +832,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
                   <input
                     type="text"
                     required
+                    placeholder="Enter village / locality"
                     value={formVillage}
                     onChange={(e) => setFormVillage(e.target.value)}
                     className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
@@ -761,6 +847,34 @@ export const MembersView: React.FC<MembersViewProps> = ({
                     onChange={(e) => setFormJoinDate(e.target.value)}
                     className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
                   />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Contribution Plan / Frequency (चंदा अवधि)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {CONTRIBUTION_PERIOD_OPTIONS.map((opt) => {
+                    const active = formFrequency === opt.frequency;
+                    const cycleTotal = (Number(formMonthly) || 0) * opt.months;
+                    return (
+                      <button
+                        key={opt.frequency}
+                        type="button"
+                        onClick={() => setFormFrequency(opt.frequency)}
+                        className={`px-3 py-2 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-[#0B4F32] text-[#0B4F32] dark:text-emerald-300'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{opt.shortLabel} · {opt.labelHi}</div>
+                        <div className="text-[11px] font-data opacity-80">
+                          {formatINR(cycleTotal, numerals)} / {opt.months}m
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
               <div>
@@ -938,6 +1052,22 @@ export const MembersView: React.FC<MembersViewProps> = ({
                   </select>
                 </div>
               </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Contribution Plan / Frequency (चंदा अवधि)
+                </label>
+                <select
+                  value={formFrequency}
+                  onChange={(e) => setFormFrequency(e.target.value as ContributionFrequency)}
+                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                >
+                  {CONTRIBUTION_PERIOD_OPTIONS.map((opt) => (
+                    <option key={opt.frequency} value={opt.frequency}>
+                      {opt.labelEn} / {opt.labelHi} ({formatINR((Number(formMonthly) || 0) * opt.months, numerals)})
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -978,38 +1108,94 @@ export const MembersView: React.FC<MembersViewProps> = ({
             </div>
 
             <form onSubmit={handleRecordContribution} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-2">
-                  Select Months & Amount to Record (Full or Partial Payment) *
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {(collectMember.pendingMonths.length > 0
-                    ? collectMember.pendingMonths
-                    : [new Date().toISOString().slice(0, 7)]
-                  ).map((mk) => {
-                    const checked = selectedMonths.includes(mk);
-                    const mh = collectMember.monthHistory.find((x) => x.monthKey === mk);
+              {/* Contribution Duration / Frequency Selector: 1M, 3M, 6M, 12M */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Contribution Period / Duration (चंदा अवधि चुनें) *
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Start Month:</span>
+                    <input
+                      type="month"
+                      value={collectStartMonth}
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          applyCollectionPeriod(collectMember, e.target.value, collectPeriodMonths);
+                        }
+                      }}
+                      className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-data"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {CONTRIBUTION_PERIOD_OPTIONS.map((opt) => {
+                    const active = collectPeriodMonths === opt.months;
+                    const expectedTotal = collectMember.monthlyAmount * opt.months;
                     return (
                       <button
-                        key={mk}
+                        key={opt.frequency}
                         type="button"
-                        onClick={() => toggleMonth(mk)}
-                        className={`min-h-[44px] px-3 py-2 rounded-xl border text-left transition-colors ${
-                          checked
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-[#0B4F32] text-[#0B4F32] dark:text-emerald-300'
-                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        onClick={() => applyCollectionPeriod(collectMember, collectStartMonth, opt.months)}
+                        className={`min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors ${
+                          active
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-[#0B4F32] text-[#0B4F32] dark:text-emerald-300 ring-1 ring-[#0B4F32]/40'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1 text-xs font-semibold">
-                          <span>{formatMonthKey(mk, lang, numerals)}</span>
-                          {checked && <Check className="w-3.5 h-3.5 shrink-0" />}
-                        </div>
-                        <div className="text-[11px] font-data opacity-80">
-                          Due: {formatINR(mh?.remaining ?? collectMember.monthlyAmount, numerals)}
+                        <div className="text-xs font-bold leading-tight">{opt.shortLabel}</div>
+                        <div className="text-[10px] opacity-80 leading-tight mt-0.5">{opt.labelHi}</div>
+                        <div className="text-[11px] font-data font-semibold mt-1">
+                          {formatINR(expectedTotal, numerals)}
                         </div>
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-2">
+                  Covered Months (Pending &amp; Advance) — tap any month to toggle *
+                </label>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                  {Array.from(
+                    new Set([
+                      ...collectMember.pendingMonths,
+                      ...selectedMonths,
+                      ...(collectMember.pendingMonths.length === 0 && selectedMonths.length === 0
+                        ? [new Date().toISOString().slice(0, 7)]
+                        : []),
+                    ])
+                  )
+                    .sort()
+                    .map((mk) => {
+                      const checked = selectedMonths.includes(mk);
+                      const mh = collectMember.monthHistory.find((x) => x.monthKey === mk);
+                      const isAdvance = !mh;
+                      return (
+                        <button
+                          key={mk}
+                          type="button"
+                          onClick={() => toggleMonth(mk)}
+                          className={`min-h-[44px] px-3 py-2 rounded-xl border text-left transition-colors ${
+                            checked
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-[#0B4F32] text-[#0B4F32] dark:text-emerald-300'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 text-xs font-semibold">
+                            <span>{formatMonthKey(mk, lang, numerals)}</span>
+                            {checked && <Check className="w-3.5 h-3.5 shrink-0" />}
+                          </div>
+                          <div className="text-[11px] font-data opacity-80">
+                            {isAdvance
+                              ? `Advance: ${formatINR(collectMember.monthlyAmount, numerals)}`
+                              : `Due: ${formatINR(mh?.remaining ?? collectMember.monthlyAmount, numerals)}`}
+                          </div>
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
 
@@ -1018,16 +1204,16 @@ export const MembersView: React.FC<MembersViewProps> = ({
                   <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
                     Exact Payment Per Month (edit to record partial payment)
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {selectedMonths.map((mk) => {
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-0.5">
+                    {[...selectedMonths].sort().map((mk) => {
                       const mh = collectMember.monthHistory.find((x) => x.monthKey === mk);
-                      const maxDue = mh?.remaining ?? collectMember.monthlyAmount;
+                      const maxDue = mh && mh.remaining > 0 ? mh.remaining : collectMember.monthlyAmount;
                       return (
                         <div key={mk} className="flex items-center justify-between gap-2 bg-white dark:bg-[#121D18] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700">
                           <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
                             {formatMonthKey(mk, lang, numerals)}
                             <span className="block text-[10px] font-normal text-slate-500">
-                              Rem: {formatINR(maxDue, numerals)}
+                              {mh ? `Rem: ${formatINR(maxDue, numerals)}` : `Advance: ${formatINR(maxDue, numerals)}`}
                             </span>
                           </div>
                           <input
@@ -1047,11 +1233,23 @@ export const MembersView: React.FC<MembersViewProps> = ({
                 </div>
               )}
 
-              <div className="p-3 rounded-xl bg-[#F6F8F7] dark:bg-[#0D1612] flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                  Total Payment ({selectedMonths.length} month{selectedMonths.length === 1 ? '' : 's'})
-                </span>
-                <span className="text-lg font-bold font-data text-[#0B4F32] dark:text-emerald-400">
+              <div className="p-3 rounded-xl bg-[#F6F8F7] dark:bg-[#0D1612] flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {getPeriodOptionByMonths(selectedMonths.length === collectPeriodMonths ? collectPeriodMonths : 1).labelEn} ({selectedMonths.length} month{selectedMonths.length === 1 ? '' : 's'})
+                  </div>
+                  {selectedMonths.length > 0 && (
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {(() => {
+                        const sorted = [...selectedMonths].sort();
+                        return sorted.length === 1
+                          ? formatMonthKey(sorted[0], lang, numerals)
+                          : `${formatMonthKey(sorted[0], lang, numerals)} – ${formatMonthKey(sorted[sorted.length - 1], lang, numerals)}`;
+                      })()}
+                    </div>
+                  )}
+                </div>
+                <span className="text-lg font-bold font-data text-[#0B4F32] dark:text-emerald-400 shrink-0">
                   {formatINR(
                     selectedMonths.reduce(
                       (sum, mk) => sum + Number(monthAmounts[mk] ?? collectMember.monthlyAmount ?? 0),
