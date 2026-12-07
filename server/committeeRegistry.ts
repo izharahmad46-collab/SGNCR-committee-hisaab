@@ -423,6 +423,28 @@ export function getCommitteeByOwnerEmail(email: string): CommitteeRegistryRecord
   return row ? serializeCommitteeRow(row) : null;
 }
 
+export function getCommitteeByOwnerUniqueId(ownerUniqueId: string): CommitteeRegistryRecord | null {
+  const clean = String(ownerUniqueId || '').trim().toLowerCase();
+  if (!clean) return null;
+  const row = registryDb
+    .prepare(
+      `SELECT * FROM committees
+       WHERE LOWER(owner_unique_id) = ?
+          OR (owner_email != '' AND LOWER(owner_email) = ?)
+       ORDER BY is_legacy DESC, created_at DESC
+       LIMIT 1`
+    )
+    .get(clean, clean) as any;
+  return row ? serializeCommitteeRow(row) : null;
+}
+
+export function listAllCommitteesForRecovery(): CommitteeRegistryRecord[] {
+  const rows = registryDb
+    .prepare(`SELECT * FROM committees ORDER BY is_legacy DESC, created_at DESC`)
+    .all() as Array<any>;
+  return rows.map((row) => serializeCommitteeRow(row));
+}
+
 export function isOwnerUniqueIdAvailable(ownerUniqueId: string): boolean {
   const clean = String(ownerUniqueId || '').trim().toLowerCase();
   if (!clean) return false;

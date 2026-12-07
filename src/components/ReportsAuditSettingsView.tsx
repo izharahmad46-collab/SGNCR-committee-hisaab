@@ -24,6 +24,7 @@ import {
   type AppSettings,
   type AuditLogRecord,
   type AuthUser,
+  type CommitteeLeadership,
   type CommitteeProfile,
   type FinancialReportData,
   type Language,
@@ -51,7 +52,9 @@ interface ReportsAuditSettingsViewProps {
   dark: boolean;
   setDark: (d: boolean) => void;
   mode: 'reports' | 'settings';
+  initialSubTab?: 'audit' | 'security' | 'config';
   settings: AppSettings | null;
+  leadership?: CommitteeLeadership | null;
   auditLogs: AuditLogRecord[];
   onRefresh: () => void;
   onCommitteeUpdated?: (updated: CommitteeProfile) => void;
@@ -72,7 +75,9 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   dark,
   setDark,
   mode,
+  initialSubTab,
   settings,
+  leadership = null,
   auditLogs,
   onRefresh,
   onCommitteeUpdated,
@@ -96,7 +101,9 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   const [loadingReport, setLoadingReport] = useState(false);
 
   // Settings & Security state
-  const [settingsSubTab, setSettingsSubTab] = useState<'audit' | 'security' | 'config'>('audit');
+  const [settingsSubTab, setSettingsSubTab] = useState<'audit' | 'security' | 'config'>(
+    initialSubTab || 'audit'
+  );
   const [dualEnabled, setDualEnabled] = useState(settings?.dualApprovalEnabled ?? true);
   const [dualLimit, setDualLimit] = useState(String(settings?.dualApprovalLimit ?? 5000));
   const [remDay, setRemDay] = useState(String(settings?.reminderDayOfMonth ?? 5));
@@ -107,6 +114,23 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(user.twoFactorEnabled);
   const [curPass, setCurPass] = useState('');
   const [newPass, setNewPass] = useState('');
+
+  // Sadar & Secretary Leadership Editor state (Owner / Primary Admin only)
+  const [sadarName, setSadarName] = useState(leadership?.sadar?.fullName || settings?.sadarName || '');
+  const [sadarPhone, setSadarPhone] = useState(leadership?.sadar?.phone || settings?.sadarPhone || '');
+  const [sadarPhotoUrl, setSadarPhotoUrl] = useState(
+    leadership?.sadar?.photoUrl || settings?.sadarPhotoUrl || ''
+  );
+  const [secretaryName, setSecretaryName] = useState(
+    leadership?.secretary?.fullName || settings?.secretaryName || ''
+  );
+  const [secretaryPhone, setSecretaryPhone] = useState(
+    leadership?.secretary?.phone || settings?.secretaryPhone || ''
+  );
+  const [secretaryPhotoUrl, setSecretaryPhotoUrl] = useState(
+    leadership?.secretary?.photoUrl || settings?.secretaryPhotoUrl || ''
+  );
+  const [leadershipBusy, setLeadershipBusy] = useState(false);
 
   const [securityData, setSecurityData] = useState<{
     loginActivity: LoginActivityRecord[];
@@ -119,6 +143,12 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (initialSubTab) {
+      setSettingsSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
+
+  useEffect(() => {
     if (settings) {
       setDualEnabled(settings.dualApprovalEnabled);
       setDualLimit(String(settings.dualApprovalLimit));
@@ -129,6 +159,15 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
       setAllowPhotoChange(settings.allowMemberPhotoChange !== false);
     }
   }, [settings]);
+
+  useEffect(() => {
+    setSadarName(leadership?.sadar?.fullName || settings?.sadarName || '');
+    setSadarPhone(leadership?.sadar?.phone || settings?.sadarPhone || '');
+    setSadarPhotoUrl(leadership?.sadar?.photoUrl || settings?.sadarPhotoUrl || '');
+    setSecretaryName(leadership?.secretary?.fullName || settings?.secretaryName || '');
+    setSecretaryPhone(leadership?.secretary?.phone || settings?.secretaryPhone || '');
+    setSecretaryPhotoUrl(leadership?.secretary?.photoUrl || settings?.secretaryPhotoUrl || '');
+  }, [leadership, settings?.sadarName, settings?.sadarPhone, settings?.sadarPhotoUrl, settings?.secretaryName, settings?.secretaryPhone, settings?.secretaryPhotoUrl]);
 
   useEffect(() => {
     if (mode !== 'reports') return;
@@ -225,6 +264,30 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
       onNotify(err.message || 'Failed to save settings', 'error');
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleSaveLeadership(e: React.FormEvent) {
+    e.preventDefault();
+    setLeadershipBusy(true);
+    try {
+      await apiRequest('/api/committee/leadership', {
+        method: 'PUT',
+        body: {
+          sadarName: sadarName.trim(),
+          sadarPhone: sadarPhone.trim(),
+          sadarPhotoUrl: sadarPhotoUrl.trim(),
+          secretaryName: secretaryName.trim(),
+          secretaryPhone: secretaryPhone.trim(),
+          secretaryPhotoUrl: secretaryPhotoUrl.trim(),
+        },
+      });
+      onRefresh();
+      onNotify('Sadar & Secretary details updated and synced to Cloud.', 'success');
+    } catch (err: any) {
+      onNotify(err.message || 'Failed to update Sadar & Secretary details.', 'error');
+    } finally {
+      setLeadershipBusy(false);
     }
   }
 
@@ -1074,6 +1137,123 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
                   onRefresh={onRefresh}
                   onNotify={onNotify}
                 />
+              )}
+              {isMainAdmin && (
+                <form
+                  onSubmit={handleSaveLeadership}
+                  className="p-5 rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 space-y-4"
+                >
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Sadar &amp; Secretary Leadership (सदर और सेक्रेटरी)
+                    </h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                      Displayed prominently on the Committee Dashboard for all members. Updating leadership never affects accounting or member records.
+                    </p>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-[#F6F8F7] dark:bg-[#0D1612] border border-slate-200/80 dark:border-slate-800 space-y-3">
+                    <div className="text-xs font-bold uppercase tracking-wider text-[#0B4F32] dark:text-emerald-400">
+                      Sadar (President / सदर)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Sadar Full Name
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={120}
+                          value={sadarName}
+                          onChange={(e) => setSadarName(e.target.value)}
+                          placeholder="e.g. Haji Abdul Karim"
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Sadar Mobile Number
+                        </label>
+                        <input
+                          type="tel"
+                          maxLength={24}
+                          value={sadarPhone}
+                          onChange={(e) => setSadarPhone(e.target.value)}
+                          placeholder="e.g. 9876543210"
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Sadar Photo URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        maxLength={500}
+                        value={sadarPhotoUrl}
+                        onChange={(e) => setSadarPhotoUrl(e.target.value)}
+                        placeholder="https://... (leave blank for initials badge)"
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-[#F6F8F7] dark:bg-[#0D1612] border border-slate-200/80 dark:border-slate-800 space-y-3">
+                    <div className="text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                      Secretary (सेक्रेटरी / सचिव)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Secretary Full Name
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={120}
+                          value={secretaryName}
+                          onChange={(e) => setSecretaryName(e.target.value)}
+                          placeholder="e.g. Md. Izhar Ahmad"
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Secretary Mobile Number
+                        </label>
+                        <input
+                          type="tel"
+                          maxLength={24}
+                          value={secretaryPhone}
+                          onChange={(e) => setSecretaryPhone(e.target.value)}
+                          placeholder="e.g. 9876543211"
+                          className="w-full min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Secretary Photo URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        maxLength={500}
+                        value={secretaryPhotoUrl}
+                        onChange={(e) => setSecretaryPhotoUrl(e.target.value)}
+                        placeholder="https://... (leave blank for initials badge)"
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={leadershipBusy}
+                    className="w-full min-h-[42px] rounded-xl bg-[#0B4F32] hover:bg-[#093F28] disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+                  >
+                    {leadershipBusy ? 'Saving Leadership...' : 'Save Sadar & Secretary'}
+                  </button>
+                </form>
               )}
               <form
                 onSubmit={handleSaveSettings}

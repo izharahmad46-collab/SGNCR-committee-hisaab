@@ -16,6 +16,14 @@ import {
   UserPlus,
   Compass,
   ArrowRight,
+  HelpCircle,
+  Copy,
+  Check,
+  X,
+  Mail,
+  Phone,
+  MessageCircle,
+  Search,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import {
@@ -28,11 +36,19 @@ import {
   ensureFirebaseUserProfile,
   fetchOwnedCommitteesFromFirestore,
   getLastCommitteeMetaForUid,
+  recoverCommitteesFromFirestore,
   registerCommitteeInFirestore,
   saveLastCommitteeMetaForUid,
   selectPrimaryCommitteeForOwner,
 } from '../lib/firestoreSync';
-import { isOwnerRole, type AuthUser, type CommitteeProfile, type Language } from '../types';
+import {
+  isOwnerRole,
+  type AuthUser,
+  type CommitteeIdLookupFallback,
+  type CommitteeProfile,
+  type Language,
+  type RecoveredCommitteeMatch,
+} from '../types';
 import { APP_MAIN_NAME, COMMITTEE_TITLE, COMMITTEE_ADDRESS, COMMITTEE_LOGO_URL, t } from '../i18n/translations';
 import { PWAInstallButton } from './PWAInstallButton';
 import { OwnerRegistrationWizard } from './OwnerRegistrationWizard';
@@ -102,10 +118,175 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const [forgotEmail, setForgotEmail] = useState('');
   const [sendingReset, setSendingReset] = useState(false);
 
+  // Forgot / Recover Committee ID Modal
+  const [showRecoverModal, setShowRecoverModal] = useState(false);
+  const [recoverTab, setRecoverTab] = useState<'firebase' | 'lookup'>('firebase');
+  const [recoverLoading, setRecoverLoading] = useState(false);
+  const [recoverError, setRecoverError] = useState('');
+  const [recoverMatches, setRecoverMatches] = useState<RecoveredCommitteeMatch[]>([]);
+  const [recoverSearched, setRecoverSearched] = useState(false);
+  const [recoverEmailInput, setRecoverEmailInput] = useState('');
+  const [recoverPasswordInput, setRecoverPasswordInput] = useState('');
+  const [recoverPhoneOptional, setRecoverPhoneOptional] = useState('');
+  const [lookupIdentifier, setLookupIdentifier] = useState('');
+  const [lookupResult, setLookupResult] = useState<CommitteeIdLookupFallback | null>(null);
+  const [copiedIdKey, setCopiedIdKey] = useState<string | null>(null);
+
   const effectiveAppMainName = appMainName || APP_MAIN_NAME;
   const effectiveCommitteeTitle = committeeName || COMMITTEE_TITLE;
   const effectiveCommitteeAddress = committeeAddress || COMMITTEE_ADDRESS;
   const effectiveLogoUrl = appLogoUrl || COMMITTEE_LOGO_URL;
+
+  function formatWhatsAppUrl(phone: string): string {
+    const digits = phone.replace(/\D/g, '');
+    if (!digits) return '';
+    const withCountry = digits.length === 10 ? `91${digits}` : digits;
+    return `https://wa.me/${withCountry}`;
+  }
+
+  function mergeRecoveryMatches(
+    primary: RecoveredCommitteeMatch[],
+    secondary: RecoveredCommitteeMatch[]
+  ): RecoveredCommitteeMatch[] {
+    const out: RecoveredCommitteeMatch[] = [];
+    const seen = new Set<string>();
+    for (const item of [...primary, ...secondary]) {
+      const key = `${String(item.committeeId || '').toUpperCase()}::${String(item.loginId || '').toLowerCase()}::${item.role}`;
+      if (!item.committeeId || seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  }
+
+  async function runFirebaseCommitteeRecovery(fbUser: NonNullable<typeof auth.currentUser>) {
+    const idToken = await fbUser.getIdToken(true);
+    const [clientMatches, serverRes] = await Promise.all([
+      recoverCommitteesFromFirestore(fbUser).catch(() => []),
+      apiRequest<{ ok: boolean; matches: RecoveredCommitteeMatch[] }>('/api/auth/recover-committee-id', {
+        method: 'POST',
+        skipAuth: true,
+        body: {
+          idToken,
+          phone: recoverPhoneOptional.trim() || undefined,
+        },
+      }).catch(() => ({ ok: false, matches: [] as RecoveredCommitteeMatch[] })),
+    ]);
+
+    const merged = mergeRecoveryMatches(serverRes.matches || [], clientMatches);
+    setRecoverMatches(merged);
+    setRecoverSearched(true);
+    if (merged.length === 0) {
+      setRecoverError(
+        'इस Google / Firebase अकाउंट से जुड़ी कोई Committee ID नहीं मिली। यदि आपका अकाउंट केवल मोबाइल नंबर से बना है, तो "Email / Mobile Lookup" टैब का उपयोग करें या अपने Committee Owner से संपर्क करें।'
+      );
+    }
+  }
+
+  async function handleRecoverViaGoogle() {
+    setRecoverError('');
+    setRecoverLoading(true);
+    try {
+      const fbUser = await signInWithGoogle();
+      await runFirebaseCommitteeRecovery(fbUser);
+    } catch (err: any) {
+      const msg = err?.message || 'Google verification failed.';
+      if (!msg.toLowerCase().includes('popup-closed-by-user')) {
+        setRecoverError(msg);
+      }
+    } finally {
+      setRecoverLoading(false);
+    }
+  }
+
+  async function handleRecoverViaEmailPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setRecoverError('');
+    if (!recoverEmailInput.trim() || !recoverPasswordInput) {
+      setRecoverError('कृपया अपना रजिस्टर्ड Owner ID / Email और Password दर्ज करें।');
+      return;
+    }
+    setRecoverLoading(true);
+    try {
+      const fbAuth = await trySignInOwnerFirebaseEmailPassword({
+        loginId: recoverEmailInput.trim(),
+        password: recoverPasswordInput,
+        email: recoverEmailInput.includes('@') ? recoverEmailInput.trim() : undefined,
+      });
+      if (!fbAuth?.user) {
+        setRecoverError(
+          'Firebase Email/Password सत्यापन नहीं हो सका। कृपया सही Email/Password जांचें या ऊपर दिए गए "Recover via Google Account" बटन का उपयोग करें।'
+        );
+        return;
+      }
+      await runFirebaseCommitteeRecovery(fbAuth.user);
+    } catch (err: any) {
+      setRecoverError(err?.message || 'Verification failed.');
+    } finally {
+      setRecoverLoading(false);
+    }
+  }
+
+  async function handleRecoverLookupFallback(e: React.FormEvent) {
+    e.preventDefault();
+    setRecoverError('');
+    setLookupResult(null);
+    if (!lookupIdentifier.trim()) {
+      setRecoverError('कृपया अपना रजिस्टर्ड Email या 10-अंकों का Mobile Number दर्ज करें।');
+      return;
+    }
+    setRecoverLoading(true);
+    try {
+      const res = await apiRequest<CommitteeIdLookupFallback>('/api/auth/recover-committee-id-lookup', {
+        method: 'POST',
+        skipAuth: true,
+        body: { identifier: lookupIdentifier.trim() },
+      });
+      setLookupResult(res);
+    } catch (err: any) {
+      setRecoverError(err?.message || 'Unable to check recovery details right now.');
+    } finally {
+      setRecoverLoading(false);
+    }
+  }
+
+  function handleCopyCommitteeId(cid: string, key: string) {
+    try {
+      navigator.clipboard?.writeText(cid);
+    } catch {
+      // ignore clipboard restrictions
+    }
+    setCopiedIdKey(key);
+    window.setTimeout(() => setCopiedIdKey((prev) => (prev === key ? null : prev)), 2200);
+  }
+
+  function handleAutoFillRecoveredCommittee(match: RecoveredCommitteeMatch) {
+    try {
+      navigator.clipboard?.writeText(match.committeeId);
+    } catch {
+      // ignore clipboard restrictions
+    }
+    setAuthMode('login');
+    setCommitteeIdInput(match.committeeId.toUpperCase());
+    if (match.loginId) {
+      setUsername(match.loginId);
+    }
+    if (match.role === 'owner') {
+      setLoginType('owner');
+    } else if (match.role === 'member') {
+      setLoginType('member');
+    } else {
+      setLoginType('admin');
+    }
+    setPassword('');
+    setRequiresTwoFactor(false);
+    setShowOwnerSetup(false);
+    setShowRecoverModal(false);
+    setError('');
+    setInfoMsg(
+      `Committee ID "${match.committeeId}" कॉपी और ऑटो-फिल कर दी गई है (${match.committeeName})। अब अपना Password दर्ज करके Login करें।`
+    );
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -113,19 +294,72 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setInfoMsg('');
 
     const cleanCommitteeId = committeeIdInput.trim().toUpperCase();
-    if (!cleanCommitteeId) {
+    if (!cleanCommitteeId && loginType !== 'owner') {
       setError('Committee ID अनिवार्य है। कृपया अपनी Committee ID, User ID और Password तीनों दर्ज करें।');
       return;
     }
     if (!username.trim() || !password) {
-      setError('Committee ID, User ID और Password तीनों अनिवार्य हैं।');
+      setError(
+        loginType === 'owner'
+          ? 'Owner ID / Email और Password अनिवार्य हैं।'
+          : 'Committee ID, User ID और Password तीनों अनिवार्य हैं।'
+      );
       return;
     }
 
     setLoading(true);
     try {
       let optionalFbToken: string | undefined;
-      if (loginType === 'owner' && auth.currentUser) {
+      let committeeBootstrap: Record<string, any> | undefined;
+
+      // For Owner login (especially after Render sleep or when Committee ID is left blank),
+      // verify against Firebase Auth & fetch their Firestore committee metadata automatically so
+      // local server memory resets NEVER reject valid Owner credentials.
+      if (loginType === 'owner') {
+        let fbUser = auth.currentUser;
+        if (!fbUser) {
+          const fbAuth = await Promise.race([
+            trySignInOwnerFirebaseEmailPassword({
+              loginId: username.trim(),
+              password,
+              email: username.includes('@') ? username.trim() : undefined,
+            }).catch(() => null),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+          ]);
+          if (fbAuth?.user) {
+            fbUser = fbAuth.user;
+            optionalFbToken = fbAuth.idToken || undefined;
+          }
+        }
+        if (fbUser) {
+          if (!optionalFbToken) {
+            try {
+              optionalFbToken = await fbUser.getIdToken(false);
+            } catch {
+              optionalFbToken = undefined;
+            }
+          }
+          const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
+          if (cachedMeta) {
+            committeeBootstrap = cachedMeta as Record<string, any>;
+          }
+          try {
+            const ownedCommittees = await Promise.race([
+              fetchOwnedCommitteesFromFirestore(fbUser),
+              new Promise<never[]>((resolve) => window.setTimeout(() => resolve([]), 4500)),
+            ]);
+            const picked = selectPrimaryCommitteeForOwner(
+              ownedCommittees,
+              cleanCommitteeId || cachedMeta?.committeeId
+            );
+            if (picked) {
+              committeeBootstrap = picked as Record<string, any>;
+            }
+          } catch {
+            // Fall back cleanly to cachedMeta / server-side Firestore REST recovery
+          }
+        }
+      } else if (auth.currentUser) {
         try {
           optionalFbToken = await auth.currentUser.getIdToken(false);
         } catch {
@@ -146,8 +380,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           username: username.trim(),
           password,
           loginType,
-          committeeId: cleanCommitteeId,
+          committeeId: cleanCommitteeId || undefined,
           firebaseIdToken: optionalFbToken,
+          committeeBootstrap,
           otpCode: requiresTwoFactor ? otpCode : undefined,
         },
       });
@@ -731,15 +966,50 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <>
                 <form onSubmit={handleSubmit} className="space-y-4">
                   <div>
-                    <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      Committee ID * <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">(अनिवार्य / Required)</span>
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
+                      <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300">
+                        {loginType === 'owner' ? (
+                          <>
+                            Committee ID{' '}
+                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                              (Optional — ऑटो-खोज / Auto-detect)
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            Committee ID *{' '}
+                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                              (अनिवार्य / Required)
+                            </span>
+                          </>
+                        )}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowRecoverModal(true);
+                          setRecoverTab('firebase');
+                          setRecoverError('');
+                          setRecoverMatches([]);
+                          setRecoverSearched(false);
+                          setLookupResult(null);
+                        }}
+                        className="text-xs font-semibold text-[#0B4F32] dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
+                      >
+                        <HelpCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Forgot Committee ID? / ID भूल गए?</span>
+                      </button>
+                    </div>
                     <input
                       type="text"
-                      required
+                      required={loginType !== 'owner'}
                       value={committeeIdInput}
                       onChange={(e) => setCommitteeIdInput(e.target.value.replace(/\s+/g, '').toUpperCase())}
-                      placeholder="e.g. SGNCR, RAGDIIH, or CMT-SGN-0001"
+                      placeholder={
+                        loginType === 'owner'
+                          ? 'Optional — leave blank to auto-detect your committee'
+                          : 'e.g. SGNCR, RAGDIIH, or CMT-SGN-0001'
+                      }
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-data uppercase focus:outline-none focus:ring-2 focus:ring-[#0B4F32]"
                     />
                   </div>
@@ -946,6 +1216,384 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Forgot / Recover Committee ID Modal */}
+      {showRecoverModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Recover Committee ID"
+        >
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 shadow-2xl">
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-3 px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121D18]">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Recover Committee ID / अपनी Committee ID खोजें
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Owner, Admin &amp; Member — सुरक्षित क्लाउड रिकवरी (Firebase Verified)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRecoverModal(false)}
+                aria-label="Close modal"
+                className="min-h-[36px] min-w-[36px] rounded-lg border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 hover:text-slate-900 dark:hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {/* Recovery Method Switcher */}
+              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecoverTab('firebase');
+                    setRecoverError('');
+                  }}
+                  className={`min-h-[40px] px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                    recoverTab === 'firebase'
+                      ? 'bg-[#0B4F32] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  1-Click Google / Firebase
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecoverTab('lookup');
+                    setRecoverError('');
+                  }}
+                  className={`min-h-[40px] px-3 py-2 rounded-lg text-xs font-semibold transition-colors ${
+                    recoverTab === 'lookup'
+                      ? 'bg-[#0B4F32] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Email / Mobile Help
+                </button>
+              </div>
+
+              {recoverError && (
+                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{recoverError}</span>
+                </div>
+              )}
+
+              {recoverTab === 'firebase' ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 space-y-3">
+                    <div className="text-xs font-bold text-[#0B4F32] dark:text-emerald-300">
+                      Recommended: Instant One-Click Google Verification
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      अपने रजिस्टर्ड Google अकाउंट से वेरिफाई करें — ऐप तुरंत Firebase Cloud से आपकी सटीक <strong>Committee ID</strong>, <strong>Committee Name</strong> और <strong>Login ID</strong> दिखा देगा।
+                    </p>
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Optional: Linked Mobile Number (for Member directory match)
+                      </label>
+                      <input
+                        type="tel"
+                        value={recoverPhoneOptional}
+                        onChange={(e) => setRecoverPhoneOptional(e.target.value)}
+                        placeholder="Optional 10-digit mobile number"
+                        className="w-full min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-data"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={recoverLoading}
+                      onClick={handleRecoverViaGoogle}
+                      className="w-full min-h-[44px] px-4 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] disabled:opacity-60 text-white font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Cloud className="w-4 h-4" />
+                      <span>
+                        {recoverLoading
+                          ? 'Searching Firebase Cloud...'
+                          : 'Recover via Google Account (तुरंत खोजें)'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Secondary Firebase Email + Password Verification */}
+                  <form
+                    onSubmit={handleRecoverViaEmailPassword}
+                    className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                  >
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Or Verify with Registered Email / Owner ID &amp; Password
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={recoverEmailInput}
+                        onChange={(e) => setRecoverEmailInput(e.target.value)}
+                        placeholder="Owner ID or Email"
+                        className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                      <input
+                        type="password"
+                        value={recoverPasswordInput}
+                        onChange={(e) => setRecoverPasswordInput(e.target.value)}
+                        placeholder="Password"
+                        className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={recoverLoading}
+                      className="w-full min-h-[38px] px-3 rounded-lg border border-[#0B4F32] dark:border-emerald-500 text-[#0B4F32] dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 font-semibold text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                    >
+                      <Search className="w-3.5 h-3.5" />
+                      <span>Verify &amp; Find My Committee ID</span>
+                    </button>
+                  </form>
+
+                  {/* Recovered Matches List */}
+                  {recoverMatches.length > 0 && (
+                    <div className="space-y-3 pt-1">
+                      <div className="text-xs font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>
+                          {recoverMatches.length} Committee Account{recoverMatches.length > 1 ? 's' : ''} Found:
+                        </span>
+                      </div>
+                      {recoverMatches.map((m, idx) => {
+                        const key = `${m.committeeId}_${m.loginId}_${idx}`;
+                        const mailSubject = encodeURIComponent(`AMANAT Committee ID: ${m.committeeId}`);
+                        const mailBody = encodeURIComponent(
+                          `AMANAT Committee Login Details:\nCommittee Name: ${m.committeeName}\nCommittee ID: ${m.committeeId}\nRole: ${m.role}\nLogin ID: ${m.loginId}\n\nKeep this safely for future login.`
+                        );
+                        return (
+                          <div
+                            key={key}
+                            className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/40 dark:bg-emerald-950/20 space-y-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                                  {m.committeeName}
+                                </div>
+                                {m.village && (
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400">{m.village}</div>
+                                )}
+                              </div>
+                              <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-[11px] font-bold uppercase">
+                                {m.role.replace('_', ' ')}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                              <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                                  Committee ID
+                                </div>
+                                <div className="font-data text-sm font-bold text-[#0B4F32] dark:text-emerald-300 mt-0.5">
+                                  {m.committeeId}
+                                </div>
+                              </div>
+                              <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                                <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                                  Login ID / User ID
+                                </div>
+                                <div className="font-data text-xs font-semibold text-slate-800 dark:text-slate-200 mt-1 break-all">
+                                  {m.loginId || m.fullName}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => handleAutoFillRecoveredCommittee(m)}
+                                className="flex-1 min-h-[38px] px-3 rounded-lg bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>Copy &amp; Auto-Fill Login</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyCommitteeId(m.committeeId, key)}
+                                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5"
+                              >
+                                {copiedIdKey === key ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Copy ID</span>
+                                  </>
+                                )}
+                              </button>
+                              <a
+                                href={`mailto:${encodeURIComponent(m.email || '')}?subject=${mailSubject}&body=${mailBody}`}
+                                className="min-h-[38px] px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold inline-flex items-center gap-1.5"
+                              >
+                                <Mail className="w-3.5 h-3.5" />
+                                <span>Email</span>
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {recoverSearched && recoverMatches.length === 0 && !recoverError && (
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
+                      No matching committees found for this Firebase account.
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <form onSubmit={handleRecoverLookupFallback} className="space-y-3">
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      अपना रजिस्टर्ड <strong>Email Address</strong> या <strong>10-अंकों का Mobile Number</strong> दर्ज करें। सुरक्षा के लिए हम आपके खाते की पुष्टि और कमिटी सदर / ओनर संपर्क विवरण दिखाएंगे।
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        value={lookupIdentifier}
+                        onChange={(e) => setLookupIdentifier(e.target.value)}
+                        placeholder="Email या 10-digit Mobile Number"
+                        className="flex-1 min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={recoverLoading}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {recoverLoading ? 'Checking...' : 'Check'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {lookupResult && (
+                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 space-y-3">
+                      <div className="text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
+                        {lookupResult.message}
+                      </div>
+
+                      {lookupResult.found && lookupResult.maskedCommitteeIdHint && (
+                        <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900/60 flex items-center justify-between gap-2">
+                          <div>
+                            <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                              Matched Committee ({lookupResult.committeeName})
+                            </div>
+                            <div className="font-data text-sm font-bold text-[#0B4F32] dark:text-emerald-300 mt-0.5">
+                              ID Hint: {lookupResult.maskedCommitteeIdHint}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setRecoverTab('firebase')}
+                            className="px-3 py-1.5 rounded-lg bg-[#0B4F32] text-white text-xs font-semibold whitespace-nowrap"
+                          >
+                            Reveal via Google
+                          </button>
+                        </div>
+                      )}
+
+                      {lookupResult.hasEmail && lookupIdentifier.includes('@') && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await triggerFirebasePasswordResetEmail(lookupIdentifier.trim());
+                              setInfoMsg(`Password/Account recovery email sent to ${lookupIdentifier.trim()}.`);
+                            } catch (err: any) {
+                              setRecoverError(err?.message || 'Unable to send recovery email.');
+                            }
+                          }}
+                          className="w-full min-h-[38px] px-3 rounded-lg border border-[#0B4F32] dark:border-emerald-500 text-[#0B4F32] dark:text-emerald-300 text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>Send Firebase Recovery Email to {lookupIdentifier.trim()}</span>
+                        </button>
+                      )}
+
+                      {/* Safe Fallback: Committee Sadar / Secretary / Owner Contact */}
+                      {lookupResult.fallbackContact &&
+                        (lookupResult.fallbackContact.sadarName ||
+                          lookupResult.fallbackContact.secretaryName ||
+                          lookupResult.fallbackContact.ownerName) && (
+                          <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                              Committee Admin / Sadar Contact (सहायता संपर्क)
+                            </div>
+                            {[
+                              {
+                                label: 'Sadar (सदर)',
+                                name: lookupResult.fallbackContact.sadarName,
+                                phone: lookupResult.fallbackContact.sadarPhone,
+                              },
+                              {
+                                label: 'Secretary (सेक्रेटरी)',
+                                name: lookupResult.fallbackContact.secretaryName,
+                                phone: lookupResult.fallbackContact.secretaryPhone,
+                              },
+                              {
+                                label: 'Committee Owner',
+                                name: lookupResult.fallbackContact.ownerName,
+                                phone: lookupResult.fallbackContact.ownerPhone,
+                              },
+                            ]
+                              .filter((c) => c.name)
+                              .map((c) => (
+                                <div
+                                  key={c.label}
+                                  className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs"
+                                >
+                                  <div>
+                                    <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 uppercase">
+                                      {c.label}
+                                    </span>
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">{c.name}</div>
+                                    {c.phone && <div className="font-data text-slate-500">{c.phone}</div>}
+                                  </div>
+                                  {c.phone && (
+                                    <div className="flex items-center gap-1.5">
+                                      <a
+                                        href={`tel:${c.phone.replace(/[^+\d]/g, '')}`}
+                                        className="min-h-[34px] min-w-[34px] rounded-lg bg-emerald-50 dark:bg-emerald-950/50 text-[#0B4F32] dark:text-emerald-300 flex items-center justify-center"
+                                        title="Call"
+                                      >
+                                        <Phone className="w-3.5 h-3.5" />
+                                      </a>
+                                      <a
+                                        href={formatWhatsAppUrl(c.phone)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="min-h-[34px] min-w-[34px] rounded-lg bg-green-50 dark:bg-green-950/50 text-green-700 dark:text-green-300 flex items-center justify-center"
+                                        title="WhatsApp"
+                                      >
+                                        <MessageCircle className="w-3.5 h-3.5" />
+                                      </a>
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                          </div>
+                        )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

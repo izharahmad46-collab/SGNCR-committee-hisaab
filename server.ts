@@ -52,6 +52,8 @@ import {
   getCommitteeByStorageId,
   getCommitteeByOwnerUid,
   getCommitteeByOwnerEmail,
+  getCommitteeByOwnerUniqueId,
+  listAllCommitteesForRecovery,
   isOwnerUniqueIdAvailable,
   generateSuggestedOwnerId,
   runWithCommitteeDb,
@@ -314,6 +316,385 @@ async function verifyFirebaseIdToken(
     emailVerified,
     displayName: String(acct.displayName || email.split('@')[0]).slice(0, 100),
     isPasswordProvider,
+  };
+}
+
+// ---------- SERVER-SIDE FIRESTORE REST HELPERS (RENDER COLD-START RESILIENCE) ----------
+let cachedFirebaseServerConfig: { apiKey: string; projectId: string; databaseId: string } | null = null;
+function getFirebaseServerConfig(): { apiKey: string; projectId: string; databaseId: string } | null {
+  if (cachedFirebaseServerConfig) return cachedFirebaseServerConfig;
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+    const apiKey = String(cfg.apiKey || '').trim();
+    const projectId = String(cfg.projectId || '').trim();
+    const databaseId = String(cfg.firestoreDatabaseId || '(default)').trim() || '(default)';
+    if (!apiKey || !projectId) return null;
+    cachedFirebaseServerConfig = { apiKey, projectId, databaseId };
+    return cachedFirebaseServerConfig;
+  } catch {
+    return null;
+  }
+}
+
+function decodeFirestoreRestValue(val: any): any {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('stringValue' in val) return String(val.stringValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return String(val.timestampValue);
+  if ('nullValue' in val) return null;
+  if ('arrayValue' in val) {
+    const arr = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return arr.map((item: any) => decodeFirestoreRestValue(item));
+  }
+  if ('mapValue' in val) {
+    return decodeFirestoreRestFields(val.mapValue?.fields);
+  }
+  return undefined;
+}
+
+function decodeFirestoreRestFields(fields: Record<string, any> | undefined): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (!fields || typeof fields !== 'object') return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = decodeFirestoreRestValue(v);
+  }
+  return out;
+}
+
+async function fetchFirestoreDocRest(
+  docPath: string,
+  idToken?: string
+): Promise<Record<string, any> | null> {
+  const cfg = getFirebaseServerConfig();
+  if (!cfg) return null;
+  const cleanPath = docPath
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents/${cleanPath}`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6500);
+    const headers: Record<string, string> = {};
+    if (idToken) headers.Authorization = `Bearer ${idToken}`;
+    const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const json = (await res.json()) as any;
+    if (!json || typeof json !== 'object' || !json.fields) return null;
+    return decodeFirestoreRestFields(json.fields);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCommitteeIdReservationFromFirestoreRest(committeeId: string): Promise<{
+  committeeId: string;
+  storageCommitteeId: string;
+  ownerUid: string;
+  status: 'active' | 'retired';
+} | null> {
+  const clean = normalizeCommitteeId(committeeId);
+  if (!isValidCommitteeId(clean)) return null;
+  const doc = await fetchFirestoreDocRest(`committee_id_registry/${clean}`);
+  if (!doc) return null;
+  const status = doc.status === 'retired' ? 'retired' : 'active';
+  const storageCommitteeId = normalizeCommitteeId(String(doc.storageCommitteeId || doc.committeeId || clean));
+  return {
+    committeeId: normalizeCommitteeId(String(doc.committeeId || clean)),
+    storageCommitteeId: isValidCommitteeId(storageCommitteeId) ? storageCommitteeId : clean,
+    ownerUid: String(doc.ownerUid || '').trim(),
+    status,
+  };
+}
+
+async function fetchOwnedCommitteesFromFirestoreRest(
+  idToken: string,
+  ownerUid: string
+): Promise<Array<Record<string, any>>> {
+  const cfg = getFirebaseServerConfig();
+  if (!cfg || !idToken || !ownerUid) return [];
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.databaseId)}/documents:runQuery`;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'committees' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'ownerUid' },
+              op: 'EQUAL',
+              value: { stringValue: ownerUid },
+            },
+          },
+          limit: 20,
+        },
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const rows = (await res.json()) as any[];
+    if (!Array.isArray(rows)) return [];
+    const results: Array<Record<string, any>> = [];
+    for (const row of rows) {
+      if (row?.document?.fields) {
+        const parsed = decodeFirestoreRestFields(row.document.fields);
+        const docId = String(row.document.name || '').split('/').pop() || '';
+        results.push({
+          ...parsed,
+          storageCommitteeId: String(parsed.storageCommitteeId || parsed.committeeId || docId).toUpperCase(),
+          activeCommitteeId: String(parsed.activeCommitteeId || parsed.committeeId || docId).toUpperCase(),
+          committeeId: String(parsed.activeCommitteeId || parsed.committeeId || docId).toUpperCase(),
+        });
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function isSafePhotoOrLogoUrl(raw: unknown): string {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  if (
+    str.startsWith('/assets/') ||
+    str.startsWith('/api/uploads/') ||
+    str.startsWith('https://') ||
+    str.startsWith('http://')
+  ) {
+    return str.slice(0, 500);
+  }
+  return '';
+}
+
+function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
+  boot: Record<string, any> | null | undefined;
+  verifiedUid: string;
+  verifiedEmail: string;
+  verifiedEmailVerified: boolean;
+  verifiedDisplayName: string;
+  overridePasswordPlain?: string;
+}): CommitteeRegistryRecord | null {
+  const { boot, verifiedUid, verifiedEmail, verifiedEmailVerified, verifiedDisplayName, overridePasswordPlain } = params;
+  if (!boot || typeof boot !== 'object') return null;
+  const bootCid = normalizeCommitteeId(String(boot.activeCommitteeId || boot.committeeId || ''));
+  const bootStorageCid = normalizeCommitteeId(String(boot.storageCommitteeId || boot.committeeId || bootCid));
+  const bootOwnerUid = String(boot.ownerUid || '').trim();
+  if (!isValidCommitteeId(bootCid)) return null;
+  if (bootOwnerUid && bootOwnerUid !== verifiedUid) return null;
+
+  // Handle legacy committee (or renamed legacy committee like SGNCR -> CMT-SGN-0001)
+  if (bootStorageCid === LEGACY_COMMITTEE_ID) {
+    const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
+    if (!legacyRec) return null;
+    let activeRec = legacyRec;
+    if (
+      bootCid !== legacyRec.committeeId &&
+      CUSTOM_COMMITTEE_ID_REGEX.test(bootCid) &&
+      verifiedEmail === PRIMARY_OWNER_EMAIL &&
+      verifiedEmailVerified
+    ) {
+      try {
+        activeRec = renameCommitteeIdInRegistry({
+          currentCommitteeId: legacyRec.committeeId,
+          newCommitteeId: bootCid,
+          ownerUid: verifiedUid,
+        }).committee;
+      } catch {
+        activeRec = legacyRec;
+      }
+    }
+    return activeRec;
+  }
+
+  if (bootCid === LEGACY_COMMITTEE_ID) return null;
+  if (bootOwnerUid && bootOwnerUid !== verifiedUid) return null;
+
+  const existing = getCommitteeById(bootCid) || getCommitteeByStorageId(bootStorageCid);
+  if (existing) {
+    let activeRec = existing;
+    if (existing.committeeId !== bootCid && CUSTOM_COMMITTEE_ID_REGEX.test(bootCid)) {
+      try {
+        activeRec = renameCommitteeIdInRegistry({
+          currentCommitteeId: existing.committeeId,
+          newCommitteeId: bootCid,
+          ownerUid: verifiedUid,
+        }).committee;
+      } catch {
+        activeRec = existing;
+      }
+    }
+    if (overridePasswordPlain && overridePasswordPlain.length >= 6) {
+      runWithCommitteeDb(activeRec.committeeId, () => {
+        const ownerRow = db.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
+        if (ownerRow) {
+          db.prepare(
+            `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
+          ).run(bcrypt.hashSync(overridePasswordPlain, 10), ownerRow.id);
+        }
+      });
+    }
+    return activeRec;
+  }
+
+  const cleanName = String(boot.committeeName || `${verifiedDisplayName}'s Committee`).trim().slice(0, 200);
+  const cleanVillage = String(boot.village || 'Committee Workspace').trim().slice(0, 160);
+  const cleanAddress = String(boot.address || 'Synced from Firebase Cloud Firestore').trim().slice(0, 300);
+  const cleanLogo = isSafePhotoOrLogoUrl(boot.logoUrl) || '/assets/amanat-logo.png';
+  const rawOwnerUniqueId = String(boot.ownerUniqueId || '').trim().toUpperCase();
+  const candidateOwnerId =
+    OWNER_UNIQUE_ID_REGEX.test(rawOwnerUniqueId) && isOwnerUniqueIdAvailable(rawOwnerUniqueId)
+      ? rawOwnerUniqueId
+      : generateSuggestedOwnerId(verifiedDisplayName);
+
+  const passwordHash = bcrypt.hashSync(
+    overridePasswordPlain && overridePasswordPlain.length >= 6
+      ? overridePasswordPlain
+      : crypto.randomBytes(24).toString('hex'),
+    10
+  );
+
+  const restored = registerNewCommitteeOwner({
+    requestedCommitteeId: bootCid,
+    storageCommitteeId: isValidCommitteeId(bootStorageCid) ? bootStorageCid : bootCid,
+    committeeName: cleanName,
+    village: cleanVillage,
+    address: cleanAddress,
+    logoUrl: cleanLogo,
+    ownerName: String(boot.ownerName || verifiedDisplayName).trim().slice(0, 120),
+    ownerMobile: String(boot.ownerMobile || '').trim().slice(0, 24),
+    ownerUniqueId: candidateOwnerId,
+    ownerEmail: verifiedEmail,
+    ownerUid: verifiedUid,
+    passwordHash,
+  });
+  return restored.committee;
+}
+
+// In-memory IP rate limiter for unauthenticated Forgot Committee ID fallback lookup
+const recoveryLookupRateMap = new Map<string, { count: number; resetAt: number }>();
+function checkRecoveryLookupRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const maxReqs = 12;
+  const entry = recoveryLookupRateMap.get(ip);
+  if (!entry || now > entry.resetAt) {
+    recoveryLookupRateMap.set(ip, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxReqs) return false;
+  entry.count += 1;
+  return true;
+}
+
+function maskCommitteeIdHint(committeeId: string): string {
+  const clean = String(committeeId || '').trim().toUpperCase();
+  if (clean.length <= 4) return `${clean.slice(0, 1)}•••`;
+  return `${clean.slice(0, 2)}${'•'.repeat(Math.max(2, clean.length - 4))}${clean.slice(-2)}`;
+}
+
+// Resolve Sadar & Secretary leadership cleanly for the active committee DB
+function resolveCommitteeLeadership() {
+  const settings = getAppSettings();
+  const positions = db
+    .prepare(`SELECT * FROM committee_members WHERE is_active = 1 AND role_key IN ('sadar', 'secretary') ORDER BY updated_at DESC`)
+    .all() as Array<any>;
+
+  const adminUsers = db
+    .prepare(
+      `SELECT id, username, full_name, role, phone, profile_photo_url, is_active, account_status
+       FROM users
+       WHERE role IN ('admin_main', 'admin_secondary', 'owner') AND is_active = 1`
+    )
+    .all() as Array<any>;
+
+  const primaryAdmin = adminUsers.find((u) => u.role === 'admin_main') || null;
+  const secondaryAdmin = adminUsers.find((u) => u.role === 'admin_secondary') || null;
+
+  const findPhotoForName = (name: string, fallbackAdmin: any): string => {
+    const clean = String(name || '').trim().toLowerCase();
+    if (clean) {
+      const matched = adminUsers.find((u) => String(u.full_name || '').trim().toLowerCase() === clean && u.profile_photo_url);
+      if (matched?.profile_photo_url) return String(matched.profile_photo_url);
+    }
+    return fallbackAdmin?.profile_photo_url ? String(fallbackAdmin.profile_photo_url) : '';
+  };
+
+  const sadarPos = positions.find((p) => p.role_key === 'sadar') || null;
+  const secPos = positions.find((p) => p.role_key === 'secretary') || null;
+
+  const sadarName =
+    String(settings.sadarName || '').trim() ||
+    String(sadarPos?.full_name || '').trim() ||
+    String(primaryAdmin?.full_name || '').trim();
+  const sadarPhone =
+    String(settings.sadarPhone || '').trim() ||
+    String(sadarPos?.phone || '').trim() ||
+    String(primaryAdmin?.phone || '').trim();
+  const sadarPhotoUrl =
+    String(settings.sadarPhotoUrl || '').trim() ||
+    findPhotoForName(sadarName, primaryAdmin);
+
+  const secretaryName =
+    String(settings.secretaryName || '').trim() ||
+    String(secPos?.full_name || '').trim() ||
+    String(secondaryAdmin?.full_name || '').trim();
+  const secretaryPhone =
+    String(settings.secretaryPhone || '').trim() ||
+    String(secPos?.phone || '').trim() ||
+    String(secondaryAdmin?.phone || '').trim();
+  const secretaryPhotoUrl =
+    String(settings.secretaryPhotoUrl || '').trim() ||
+    findPhotoForName(secretaryName, secondaryAdmin);
+
+  return {
+    sadar: {
+      roleKey: 'sadar' as const,
+      designationEn: 'Sadar (President)',
+      designationHi: 'सदर (अध्यक्ष)',
+      designationUr: 'صدر (پریزیڈنٹ)',
+      fullName: sadarName,
+      phone: sadarPhone,
+      photoUrl: sadarPhotoUrl,
+      source: settings.sadarName
+        ? ('settings' as const)
+        : sadarPos
+        ? ('position' as const)
+        : primaryAdmin
+        ? ('admin' as const)
+        : ('unassigned' as const),
+      updatedAt: sadarPos?.updated_at || undefined,
+    },
+    secretary: {
+      roleKey: 'secretary' as const,
+      designationEn: 'Secretary',
+      designationHi: 'सेक्रेटरी (सचिव)',
+      designationUr: 'سیکریٹری',
+      fullName: secretaryName,
+      phone: secretaryPhone,
+      photoUrl: secretaryPhotoUrl,
+      source: settings.secretaryName
+        ? ('settings' as const)
+        : secPos
+        ? ('position' as const)
+        : secondaryAdmin
+        ? ('admin' as const)
+        : ('unassigned' as const),
+      updatedAt: secPos?.updated_at || undefined,
+    },
   };
 }
 
@@ -1032,7 +1413,7 @@ app.post('/api/committees/:committeeId/owners', requireAuth, (_req, res) => {
   });
 });
 
-// ---------- AUTHENTICATION (STRICT MULTI-COMMITTEE: MANDATORY COMMITTEE ID + USER ID + PASSWORD) ----------
+// ---------- AUTHENTICATION (MULTI-COMMITTEE + RENDER COLD-START CLOUD RECOVERY + OPTIONAL OWNER COMMITTEE ID) ----------
 app.post('/api/auth/login', async (req, res) => {
   const {
     username,
@@ -1042,69 +1423,263 @@ app.post('/api/auth/login', async (req, res) => {
     otpCode,
     committeeId: requestedCommitteeIdRaw,
     firebaseIdToken,
+    committeeBootstrap,
   } = req.body || {};
   const rawId = String(username || memberId || '').trim();
-  const requestedCommitteeId = normalizeCommitteeId(String(requestedCommitteeIdRaw || ''));
+  let requestedCommitteeId = normalizeCommitteeId(String(requestedCommitteeIdRaw || ''));
+  const isOwnerLoginMode = loginType === 'owner';
 
-  if (!requestedCommitteeId) {
+  if (!rawId || !password) {
+    res.status(400).json({
+      error: isOwnerLoginMode
+        ? 'Owner ID / Email और Password अनिवार्य हैं।'
+        : 'Committee ID, User ID और Password तीनों अनिवार्य हैं।',
+    });
+    return;
+  }
+
+  // Committee ID is strictly required for Admin & Member logins, and OPTIONAL for Owner login (auto-detected)
+  if (!requestedCommitteeId && !isOwnerLoginMode) {
     res.status(400).json({
       error: 'Committee ID अनिवार्य है। कृपया Committee ID, User ID और Password तीनों दर्ज करें।',
       code: 'COMMITTEE_ID_REQUIRED',
     });
     return;
   }
-  if (!isValidCommitteeId(requestedCommitteeId)) {
+  if (requestedCommitteeId && !isValidCommitteeId(requestedCommitteeId)) {
     res.status(400).json({
       error: 'अमान्य Committee ID फॉर्मेट। कृपया सही Committee ID दर्ज करें (जैसे SGNCR, AMANAT01 या CMT-SGN-0001)।',
       code: 'INVALID_COMMITTEE_ID',
     });
     return;
   }
-  if (!rawId || !password) {
-    res.status(400).json({ error: 'Committee ID, User ID और Password तीनों अनिवार्य हैं।' });
-    return;
+
+  // Verify optional Firebase ID token once if supplied by client (used for Render cold-start recovery & Owner auto-detection)
+  let verifiedFirebase: {
+    localId: string;
+    email: string;
+    emailVerified: boolean;
+    displayName: string;
+    isPasswordProvider: boolean;
+  } | null = null;
+  if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim().length > 0) {
+    try {
+      verifiedFirebase = await verifyFirebaseIdToken(firebaseIdToken.trim(), { allowPasswordProvider: true });
+    } catch {
+      verifiedFirebase = null;
+    }
   }
 
-  // Strictly resolve ONLY the exact requested Committee ID — NEVER cross-search other committees
-  const targetCommittee = getCommitteeById(requestedCommitteeId);
-  if (!targetCommittee) {
-    const reservation = getCommitteeIdReservation(requestedCommitteeId);
-    if (reservation && reservation.status === 'retired') {
-      res.status(403).json({
-        error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें।',
-        code: 'COMMITTEE_ID_RETIRED',
+  let targetCommittee: CommitteeRegistryRecord | null = null;
+
+  // CASE A: Owner left Committee ID blank -> auto-detect from local registry OR Firebase Cloud Firestore
+  if (!requestedCommitteeId && isOwnerLoginMode) {
+    targetCommittee =
+      getCommitteeByOwnerUniqueId(rawId) ||
+      getCommitteeByOwnerEmail(rawId) ||
+      (verifiedFirebase ? getCommitteeByOwnerUid(verifiedFirebase.localId) || getCommitteeByOwnerEmail(verifiedFirebase.email) : null);
+
+    if (!targetCommittee) {
+      const candidateIds = findLoginCommitteeIds(rawId);
+      for (const cid of candidateIds) {
+        const c = getCommitteeById(cid);
+        if (c) {
+          targetCommittee = c;
+          break;
+        }
+      }
+    }
+
+    // If still missing (e.g., Render free server woke up from sleep), recover directly from Firebase Cloud Firestore!
+    if (!targetCommittee && verifiedFirebase) {
+      if (verifiedFirebase.email === PRIMARY_OWNER_EMAIL && verifiedFirebase.emailVerified) {
+        const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
+        if (committeeBootstrap && normalizeCommitteeId(String(committeeBootstrap.storageCommitteeId || '')) === LEGACY_COMMITTEE_ID) {
+          targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+            boot: committeeBootstrap,
+            verifiedUid: verifiedFirebase.localId,
+            verifiedEmail: verifiedFirebase.email,
+            verifiedEmailVerified: verifiedFirebase.emailVerified,
+            verifiedDisplayName: verifiedFirebase.displayName,
+            overridePasswordPlain: String(password),
+          });
+        }
+        targetCommittee = targetCommittee || legacyRec;
+      }
+
+      if (!targetCommittee && committeeBootstrap && typeof committeeBootstrap === 'object') {
+        targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+          boot: committeeBootstrap,
+          verifiedUid: verifiedFirebase.localId,
+          verifiedEmail: verifiedFirebase.email,
+          verifiedEmailVerified: verifiedFirebase.emailVerified,
+          verifiedDisplayName: verifiedFirebase.displayName,
+          overridePasswordPlain: String(password),
+        });
+      }
+
+      if (!targetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+        const cloudCommittees = await fetchOwnedCommitteesFromFirestoreRest(firebaseIdToken.trim(), verifiedFirebase.localId);
+        if (cloudCommittees.length > 0) {
+          targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+            boot: cloudCommittees[0],
+            verifiedUid: verifiedFirebase.localId,
+            verifiedEmail: verifiedFirebase.email,
+            verifiedEmailVerified: verifiedFirebase.emailVerified,
+            verifiedDisplayName: verifiedFirebase.displayName,
+            overridePasswordPlain: String(password),
+          });
+        }
+      }
+    }
+
+    if (!targetCommittee) {
+      res.status(401).json({
+        error:
+          'इस Owner ID / Email से जुड़ी कोई Committee नहीं मिली। कृपया "Sign in with Google" या "Forgot Committee ID?" का उपयोग करें।',
+        code: 'OWNER_COMMITTEE_NOT_FOUND',
       });
       return;
     }
-    res.status(401).json({
-      error: 'अमान्य Committee ID, User ID या Password। कृपया अपनी सही Committee ID जांचें।',
-      code: 'INVALID_CREDENTIALS',
-    });
-    return;
-  }
+    requestedCommitteeId = targetCommittee.committeeId;
+  } else {
+    // CASE B: Committee ID was explicitly supplied -> strictly resolve that exact Committee ID
+    targetCommittee = getCommitteeById(requestedCommitteeId);
 
-  // Optional Owner UID cross-verification when client supplies an active Firebase session token
-  if (
-    typeof firebaseIdToken === 'string' &&
-    firebaseIdToken.trim().length > 0 &&
-    loginType === 'owner' &&
-    targetCommittee.ownerUid
-  ) {
-    try {
-      const verified = await verifyFirebaseIdToken(firebaseIdToken, { allowPasswordProvider: true });
-      const ownerEmailLower = String(targetCommittee.ownerEmail || '').trim().toLowerCase();
-      if (
-        verified.localId !== targetCommittee.ownerUid &&
-        (!ownerEmailLower || verified.email !== ownerEmailLower)
-      ) {
+    // Render Cold-Start Cloud Recovery when local SQLite forgot a custom or tenant Committee ID after server sleep
+    if (!targetCommittee) {
+      const localReservation = getCommitteeIdReservation(requestedCommitteeId);
+      if (localReservation && localReservation.status === 'retired') {
         res.status(403).json({
-          error: 'Forbidden: This Firebase account does not own the requested Committee ID.',
-          code: 'OWNER_UID_MISMATCH',
+          error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें।',
+          code: 'COMMITTEE_ID_RETIRED',
         });
         return;
       }
-    } catch {
-      // If optional token is stale/expired, fall back cleanly to strict Committee ID + User ID + Password check
+
+      // Check zero-PII Firestore committee_id_registry/{committeeId} via REST
+      const cloudRes = await fetchCommitteeIdReservationFromFirestoreRest(requestedCommitteeId);
+      if (cloudRes && cloudRes.status === 'retired') {
+        res.status(403).json({
+          error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें।',
+          code: 'COMMITTEE_ID_RETIRED',
+        });
+        return;
+      }
+
+      // If this active custom ID (e.g. SGNCR) belongs to the legacy committee (CMT-SGN-0001), restore its alias immediately!
+      if (cloudRes && cloudRes.status === 'active' && cloudRes.storageCommitteeId === LEGACY_COMMITTEE_ID) {
+        const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
+        if (legacyRec) {
+          if (legacyRec.committeeId !== requestedCommitteeId && CUSTOM_COMMITTEE_ID_REGEX.test(requestedCommitteeId)) {
+            try {
+              targetCommittee = renameCommitteeIdInRegistry({
+                currentCommitteeId: legacyRec.committeeId,
+                newCommitteeId: requestedCommitteeId,
+                ownerUid: cloudRes.ownerUid || legacyRec.ownerUid || undefined,
+              }).committee;
+            } catch {
+              targetCommittee = getCommitteeById(requestedCommitteeId) || legacyRec;
+            }
+          } else {
+            targetCommittee = legacyRec;
+          }
+        }
+      }
+
+      // If still missing and client passed a verified Firebase token, pull committee profile directly from Firestore REST / bootstrap
+      if (!targetCommittee && verifiedFirebase) {
+        if (
+          committeeBootstrap &&
+          (normalizeCommitteeId(String(committeeBootstrap.activeCommitteeId || committeeBootstrap.committeeId || '')) ===
+            requestedCommitteeId ||
+            normalizeCommitteeId(String(committeeBootstrap.storageCommitteeId || '')) === requestedCommitteeId)
+        ) {
+          targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+            boot: committeeBootstrap,
+            verifiedUid: verifiedFirebase.localId,
+            verifiedEmail: verifiedFirebase.email,
+            verifiedEmailVerified: verifiedFirebase.emailVerified,
+            verifiedDisplayName: verifiedFirebase.displayName,
+            overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+          });
+        }
+
+        if (!targetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+          const storageLookupId = cloudRes?.storageCommitteeId || requestedCommitteeId;
+          const directDoc = await fetchFirestoreDocRest(`committees/${storageLookupId}`, firebaseIdToken.trim());
+          if (directDoc && (!directDoc.ownerUid || directDoc.ownerUid === verifiedFirebase.localId)) {
+            targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+              boot: {
+                ...directDoc,
+                committeeId: requestedCommitteeId,
+                activeCommitteeId: requestedCommitteeId,
+                storageCommitteeId: storageLookupId,
+              },
+              verifiedUid: verifiedFirebase.localId,
+              verifiedEmail: verifiedFirebase.email,
+              verifiedEmailVerified: verifiedFirebase.emailVerified,
+              verifiedDisplayName: verifiedFirebase.displayName,
+              overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+            });
+          } else {
+            const ownedList = await fetchOwnedCommitteesFromFirestoreRest(firebaseIdToken.trim(), verifiedFirebase.localId);
+            const matchedCloud = ownedList.find(
+              (c) =>
+                normalizeCommitteeId(String(c.activeCommitteeId || c.committeeId || '')) === requestedCommitteeId ||
+                normalizeCommitteeId(String(c.storageCommitteeId || '')) === requestedCommitteeId
+            );
+            if (matchedCloud) {
+              targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+                boot: matchedCloud,
+                verifiedUid: verifiedFirebase.localId,
+                verifiedEmail: verifiedFirebase.email,
+                verifiedEmailVerified: verifiedFirebase.emailVerified,
+                verifiedDisplayName: verifiedFirebase.displayName,
+                overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+              });
+            }
+          }
+        }
+      }
+
+      if (!targetCommittee) {
+        if (cloudRes && cloudRes.status === 'active') {
+          res.status(503).json({
+            error:
+              'सरवर अभी स्लीप मोड से चालू हुआ है और इस Committee का क्लाउड डेटा अभी सिंक नहीं हुआ है। कृपया Committee Owner से एक बार Google/Owner Login करने को कहें या कुछ सेकंड बाद पुनः प्रयास करें।',
+            code: 'COMMITTEE_NOT_SYNCED_YET',
+            retryable: true,
+          });
+          return;
+        }
+        res.status(401).json({
+          error: 'अमान्य Committee ID, User ID या Password। कृपया अपनी सही Committee ID जांचें।',
+          code: 'INVALID_CREDENTIALS',
+        });
+        return;
+      }
+    }
+  }
+
+  // Optional Owner UID cross-verification when client supplies an active Firebase session token
+  let firebaseOwnsTargetCommittee = false;
+  if (verifiedFirebase && isOwnerLoginMode) {
+    const ownerEmailLower = String(targetCommittee.ownerEmail || '').trim().toLowerCase();
+    const uidMatches = Boolean(targetCommittee.ownerUid && verifiedFirebase.localId === targetCommittee.ownerUid);
+    const emailMatches = Boolean(ownerEmailLower && verifiedFirebase.email === ownerEmailLower);
+    const primaryOwnerLegacyMatch =
+      targetCommittee.isLegacy && verifiedFirebase.email === PRIMARY_OWNER_EMAIL && verifiedFirebase.emailVerified;
+
+    if (targetCommittee.ownerUid && !uidMatches && !emailMatches && !primaryOwnerLegacyMatch) {
+      res.status(403).json({
+        error: 'Forbidden: This Firebase account does not own the requested Committee ID.',
+        code: 'OWNER_UID_MISMATCH',
+      });
+      return;
+    }
+    if (uidMatches || emailMatches || primaryOwnerLegacyMatch) {
+      firebaseOwnsTargetCommittee = true;
     }
   }
 
@@ -1125,7 +1700,7 @@ app.post('/api/auth/login', async (req, res) => {
 
   // Execute authentication STRICTLY inside targetCommittee's isolated database
   runWithCommitteeDb(targetCommitteeId, () => {
-    const user = db
+    let user = db
       .prepare(
         `SELECT * FROM users
          WHERE LOWER(username) = LOWER(?)
@@ -1135,6 +1710,11 @@ app.post('/api/auth/login', async (req, res) => {
          LIMIT 1`
       )
       .get(normalizedId, normalizedId, normalizedPhone, normalizedPhone, normalizedId) as any;
+
+    // If Render cold-start restored this committee and Owner verified via Firebase Auth, fall back to the committee's sole Owner row
+    if (!user && isOwnerLoginMode && firebaseOwnsTargetCommittee) {
+      user = db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
+    }
 
     // Check if an unapproved or rejected self-signup request matches this mobile number in THIS committee only
     if (!user && normalizedPhone) {
@@ -1177,6 +1757,20 @@ app.post('/api/auth/login', async (req, res) => {
       if (acctStatus === 'inactive' || !user.is_active) {
         res.status(403).json({ error: 'This account is inactive or disabled. Please contact your Committee Owner.' });
         return;
+      }
+      // If Owner verified via Firebase Email+Password after Render sleep reset local SQLite password hash,
+      // safely sync their verified password hash into SQLite so login never fails on Render cold start!
+      if (
+        user.role === 'owner' &&
+        firebaseOwnsTargetCommittee &&
+        verifiedFirebase?.isPasswordProvider &&
+        String(password).length >= 6
+      ) {
+        const refreshedHash = bcrypt.hashSync(String(password), 10);
+        db.prepare(
+          `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
+        ).run(refreshedHash, user.id);
+        user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
       }
       if (user.role === 'owner' && (!user.password_hash || !user.credentials_claimed)) {
         res.status(403).json({
@@ -1265,8 +1859,355 @@ app.post('/api/auth/login', async (req, res) => {
     res.json({
       token,
       user: serializeUserRow(user, targetCommitteeId),
-      committee: serializeCommitteePublic(targetCommittee),
+      committee: serializeCommitteePublic(targetCommittee!),
     });
+  });
+});
+
+// ---------- FORGOT / RECOVER COMMITTEE ID (VERIFIED FIREBASE + SAFE RATE-LIMITED FALLBACK) ----------
+app.post('/api/auth/recover-committee-id', async (req, res) => {
+  const { idToken, phone } = req.body || {};
+  if (!idToken || typeof idToken !== 'string') {
+    res.status(401).json({ error: 'Verified Google or Firebase authentication token is required.' });
+    return;
+  }
+
+  let verifiedAccount: {
+    localId: string;
+    email: string;
+    emailVerified: boolean;
+    displayName: string;
+    isPasswordProvider: boolean;
+  };
+  try {
+    verifiedAccount = await verifyFirebaseIdToken(idToken, { allowPasswordProvider: true });
+  } catch (err: any) {
+    res.status(err?.status || 401).json({ error: err?.message || 'Firebase verification failed.' });
+    return;
+  }
+
+  const emailLower = verifiedAccount.email.toLowerCase();
+  const phoneDigits = String(phone || '').replace(/\D/g, '');
+  const phone10 = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : '';
+
+  const matches: Array<{
+    committeeId: string;
+    storageCommitteeId?: string;
+    committeeName: string;
+    village: string;
+    role: string;
+    loginId: string;
+    fullName: string;
+    email?: string;
+    ownerContactName?: string;
+    ownerContactPhone?: string;
+    source: 'firestore' | 'registry' | 'member_directory';
+  }> = [];
+  const seenKeys = new Set<string>();
+
+  const pushMatch = (item: (typeof matches)[number]) => {
+    const key = `${item.committeeId.toUpperCase()}::${item.loginId.toLowerCase()}::${item.role}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    matches.push(item);
+  };
+
+  // 1. Query Firebase Cloud Firestore for all committees owned by this verified UID
+  const cloudOwned = await fetchOwnedCommitteesFromFirestoreRest(idToken, verifiedAccount.localId);
+  for (const c of cloudOwned) {
+    const cid = normalizeCommitteeId(String(c.activeCommitteeId || c.committeeId || ''));
+    if (!cid) continue;
+    pushMatch({
+      committeeId: cid,
+      storageCommitteeId: normalizeCommitteeId(String(c.storageCommitteeId || c.committeeId || cid)),
+      committeeName: String(c.committeeName || 'Committee Workspace'),
+      village: String(c.village || ''),
+      role: 'owner',
+      loginId: String(c.ownerUniqueId || emailLower),
+      fullName: String(c.ownerName || verifiedAccount.displayName),
+      email: emailLower,
+      ownerContactName: String(c.ownerName || ''),
+      source: 'firestore',
+    });
+  }
+
+  // 2. Check /users/{uid} and /admins/{uid} in Firestore for primary legacy committee linkage
+  const [fbUserDoc, fbAdminDoc] = await Promise.all([
+    fetchFirestoreDocRest(`users/${verifiedAccount.localId}`, idToken),
+    fetchFirestoreDocRest(`admins/${verifiedAccount.localId}`, idToken),
+  ]);
+  const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
+  const activeLegacyId = legacyRec?.committeeId || LEGACY_COMMITTEE_ID;
+
+  if (fbAdminDoc && (fbAdminDoc.email?.toLowerCase() === emailLower || fbAdminDoc.uid === verifiedAccount.localId)) {
+    pushMatch({
+      committeeId: activeLegacyId,
+      storageCommitteeId: LEGACY_COMMITTEE_ID,
+      committeeName: legacyRec?.committeeName || 'Amanat Committee',
+      village: legacyRec?.village || '',
+      role: String(fbAdminDoc.role || 'admin_main'),
+      loginId: String(fbAdminDoc.email || emailLower),
+      fullName: String(fbAdminDoc.fullName || verifiedAccount.displayName),
+      email: emailLower,
+      ownerContactName: legacyRec?.ownerName || '',
+      ownerContactPhone: legacyRec?.ownerMobile || '',
+      source: 'firestore',
+    });
+  }
+  if (fbUserDoc && (fbUserDoc.email?.toLowerCase() === emailLower || fbUserDoc.uid === verifiedAccount.localId)) {
+    pushMatch({
+      committeeId: activeLegacyId,
+      storageCommitteeId: LEGACY_COMMITTEE_ID,
+      committeeName: legacyRec?.committeeName || 'Amanat Committee',
+      village: legacyRec?.village || '',
+      role: String(fbUserDoc.role || 'member'),
+      loginId: String(fbUserDoc.memberCode || fbUserDoc.email || emailLower),
+      fullName: String(fbUserDoc.displayName || verifiedAccount.displayName),
+      email: emailLower,
+      ownerContactName: legacyRec?.ownerName || '',
+      ownerContactPhone: legacyRec?.ownerMobile || '',
+      source: 'firestore',
+    });
+  }
+
+  // 3. Search all local registered committees for this verified email / UID (Owner, Admin, or Member)
+  const allCommittees = listAllCommitteesForRecovery();
+  for (const c of allCommittees) {
+    const isPrimaryOwner =
+      (c.ownerUid && c.ownerUid === verifiedAccount.localId) ||
+      (c.ownerEmail && c.ownerEmail.toLowerCase() === emailLower) ||
+      (c.isLegacy && emailLower === PRIMARY_OWNER_EMAIL && verifiedAccount.emailVerified);
+
+    if (isPrimaryOwner) {
+      pushMatch({
+        committeeId: c.committeeId,
+        storageCommitteeId: c.storageCommitteeId,
+        committeeName: c.committeeName,
+        village: c.village,
+        role: 'owner',
+        loginId: c.ownerUniqueId || emailLower,
+        fullName: c.ownerName,
+        email: c.ownerEmail || emailLower,
+        ownerContactName: c.ownerName,
+        ownerContactPhone: c.ownerMobile,
+        source: 'registry',
+      });
+    }
+
+    try {
+      runWithCommitteeDb(c.committeeId, () => {
+        const userRows = db
+          .prepare(
+            `SELECT id, username, full_name, role, firebase_email, phone
+             FROM users
+             WHERE is_active = 1
+               AND (
+                 LOWER(firebase_email) = ?
+                 OR LOWER(username) = ?
+                 OR (? != '' AND phone != '' AND REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', '') LIKE '%' || ?)
+               )`
+          )
+          .all(emailLower, emailLower, phone10, phone10) as Array<any>;
+
+        for (const u of userRows) {
+          pushMatch({
+            committeeId: c.committeeId,
+            storageCommitteeId: c.storageCommitteeId,
+            committeeName: c.committeeName,
+            village: c.village,
+            role: String(u.role || 'member'),
+            loginId: String(u.username || emailLower),
+            fullName: String(u.full_name || verifiedAccount.displayName),
+            email: String(u.firebase_email || emailLower),
+            ownerContactName: c.ownerName,
+            ownerContactPhone: c.ownerMobile,
+            source: 'registry',
+          });
+        }
+
+        if (phone10) {
+          const memberRows = db
+            .prepare(
+              `SELECT member_code, full_name, phone
+               FROM members
+               WHERE status = 'active'
+                 AND phone != ''
+                 AND REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', '') LIKE '%' || ?`
+            )
+            .all(phone10) as Array<any>;
+          for (const m of memberRows) {
+            pushMatch({
+              committeeId: c.committeeId,
+              storageCommitteeId: c.storageCommitteeId,
+              committeeName: c.committeeName,
+              village: c.village,
+              role: 'member',
+              loginId: String(m.member_code),
+              fullName: String(m.full_name),
+              email: emailLower,
+              ownerContactName: c.ownerName,
+              ownerContactPhone: c.ownerMobile,
+              source: 'member_directory',
+            });
+          }
+        }
+      });
+    } catch {
+      // Skip any unreadable tenant DB cleanly
+    }
+  }
+
+  res.json({
+    ok: true,
+    verifiedEmail: emailLower,
+    matches,
+  });
+});
+
+// Safe, rate-limited lookup when a user doesn't use Google login (never leaks unmasked private IDs to strangers)
+app.post('/api/auth/recover-committee-id-lookup', (req, res) => {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1').split(',')[0].trim();
+  if (!checkRecoveryLookupRateLimit(ip)) {
+    res.status(429).json({
+      error: 'Too many recovery attempts. Please wait 15 minutes or use Instant Google Account Recovery.',
+    });
+    return;
+  }
+
+  const rawIdentifier = String(req.body?.identifier || req.body?.email || req.body?.phone || '').trim();
+  if (!rawIdentifier || rawIdentifier.length < 4) {
+    res.status(400).json({ error: 'कृपया अपना रजिस्टर्ड Email या 10-अंकों का Mobile Number दर्ज करें।' });
+    return;
+  }
+
+  const isEmail = rawIdentifier.includes('@');
+  const emailLower = isEmail ? rawIdentifier.toLowerCase() : '';
+  const digits = rawIdentifier.replace(/\D/g, '');
+  const phone10 = !isEmail && digits.length >= 10 ? digits.slice(-10) : '';
+
+  if (!isEmail && !phone10) {
+    res.status(400).json({ error: 'कृपया मान्य Email Address या 10-अंकों का Mobile Number दर्ज करें।' });
+    return;
+  }
+
+  const allCommittees = listAllCommitteesForRecovery();
+  for (const c of allCommittees) {
+    let matched = false;
+    let hasEmail = false;
+
+    if (isEmail && c.ownerEmail && c.ownerEmail.toLowerCase() === emailLower) {
+      matched = true;
+      hasEmail = true;
+    } else if (phone10 && c.ownerMobile.replace(/\D/g, '').endsWith(phone10)) {
+      matched = true;
+      hasEmail = Boolean(c.ownerEmail);
+    }
+
+    let fallbackContact: {
+      sadarName?: string;
+      sadarPhone?: string;
+      secretaryName?: string;
+      secretaryPhone?: string;
+      ownerName?: string;
+      ownerPhone?: string;
+    } = {
+      ownerName: c.ownerName || undefined,
+      ownerPhone: c.ownerMobile || undefined,
+    };
+
+    try {
+      runWithCommitteeDb(c.committeeId, () => {
+        if (!matched) {
+          const u = db
+            .prepare(
+              `SELECT firebase_email FROM users
+               WHERE is_active = 1
+                 AND (
+                   (? != '' AND (LOWER(firebase_email) = ? OR LOWER(username) = ?))
+                   OR (? != '' AND phone != '' AND REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', '') LIKE '%' || ?)
+                 )
+               LIMIT 1`
+            )
+            .get(emailLower, emailLower, emailLower, phone10, phone10) as any;
+          if (u) {
+            matched = true;
+            hasEmail = Boolean(u.firebase_email || isEmail);
+          } else if (phone10) {
+            const m = db
+              .prepare(
+                `SELECT id FROM members
+                 WHERE status = 'active'
+                   AND phone != ''
+                   AND REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), ' ', ''), '-', ''), '(', '') LIKE '%' || ?
+                 LIMIT 1`
+              )
+              .get(phone10) as any;
+            if (m) {
+              matched = true;
+              hasEmail = false;
+            }
+          }
+        }
+
+        if (matched) {
+          const leadership = resolveCommitteeLeadership();
+          fallbackContact = {
+            sadarName: leadership.sadar.fullName || undefined,
+            sadarPhone: leadership.sadar.phone || undefined,
+            secretaryName: leadership.secretary.fullName || undefined,
+            secretaryPhone: leadership.secretary.phone || undefined,
+            ownerName: c.ownerName || undefined,
+            ownerPhone: c.ownerMobile || undefined,
+          };
+        }
+      });
+    } catch {
+      // Ignore inaccessible DB
+    }
+
+    if (matched) {
+      res.json({
+        found: true,
+        hasEmail,
+        maskedCommitteeIdHint: maskCommitteeIdHint(c.committeeId),
+        committeeName: c.committeeName,
+        village: c.village,
+        fallbackContact,
+        message: hasEmail
+          ? 'आपका अकाउंट मिल गया है! सुरक्षा के लिए पूरी Committee ID देखने हेतु "Recover via Google Account" या Email/Password सत्यापन का उपयोग करें।'
+          : 'आपका मोबाइल नंबर इस कमिटी में रजिस्टर्ड है, लेकिन Email लिंक नहीं है। कृपया अपनी Committee ID पाने के लिए नीचे दिए गए कमिटी सदर / सेक्रेटरी / ओनर से संपर्क करें या Google से वेरिफाई करें।',
+      });
+      return;
+    }
+  }
+
+  // Provide safe non-enumerating guidance + primary committee contact fallback
+  const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
+  let primaryContact: any = {};
+  if (legacyRec) {
+    try {
+      runWithCommitteeDb(legacyRec.committeeId, () => {
+        const leadership = resolveCommitteeLeadership();
+        primaryContact = {
+          sadarName: leadership.sadar.fullName || undefined,
+          sadarPhone: leadership.sadar.phone || undefined,
+          secretaryName: leadership.secretary.fullName || undefined,
+          secretaryPhone: leadership.secretary.phone || undefined,
+          ownerName: legacyRec.ownerName || undefined,
+          ownerPhone: legacyRec.ownerMobile || undefined,
+        };
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  res.json({
+    found: false,
+    hasEmail: isEmail,
+    fallbackContact: primaryContact,
+    message:
+      'स्थानीय सर्वर पर इस Email/Mobile से डायरेक्ट रिकॉर्ड नहीं मिला। यदि आपने पहले Google या Firebase से कमिटी बनाई थी, तो कृपया "Recover via Google Account" बटन दबाएं — वह सीधे Firebase Cloud से आपकी Committee ID निकाल देगा।',
   });
 });
 
@@ -1402,6 +2343,35 @@ app.post('/api/auth/firebase-login', async (req, res) => {
       c = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
     }
     if (!c) {
+      const cloudRes = await fetchCommitteeIdReservationFromFirestoreRest(requestedCommitteeId);
+      if (cloudRes?.status === 'retired') {
+        res.status(403).json({
+          error: 'यह पुरानी Committee ID बदल दी गई है। कृपया नई Committee ID से Login करें।',
+          code: 'COMMITTEE_ID_RETIRED',
+        });
+        return;
+      }
+      if (cloudRes?.status === 'active' && cloudRes.storageCommitteeId === LEGACY_COMMITTEE_ID) {
+        c = tryBootstrapCommitteeFromFirestoreMeta({
+          committeeId: requestedCommitteeId,
+          activeCommitteeId: requestedCommitteeId,
+          storageCommitteeId: LEGACY_COMMITTEE_ID,
+          ownerUid: verifiedAccount.localId,
+        });
+      }
+      if (!c) {
+        const ownedCloud = await fetchOwnedCommitteesFromFirestoreRest(idToken, verifiedAccount.localId);
+        const matchedCloud = ownedCloud.find(
+          (item) =>
+            normalizeCommitteeId(String(item.activeCommitteeId || item.committeeId || '')) === requestedCommitteeId ||
+            normalizeCommitteeId(String(item.storageCommitteeId || '')) === requestedCommitteeId
+        );
+        if (matchedCloud) {
+          c = tryBootstrapCommitteeFromFirestoreMeta(matchedCloud);
+        }
+      }
+    }
+    if (!c) {
       const reservation = getCommitteeIdReservation(requestedCommitteeId);
       if (reservation && reservation.status === 'retired') {
         res.status(403).json({
@@ -1433,7 +2403,13 @@ app.post('/api/auth/firebase-login', async (req, res) => {
     if (ownedByEmail) {
       targetCommitteeId = ownedByEmail.committeeId;
     } else {
-      const bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
+      let bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
+      if (!bootstrapped) {
+        const ownedCloud = await fetchOwnedCommitteesFromFirestoreRest(idToken, verifiedAccount.localId);
+        if (ownedCloud.length > 0) {
+          bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(ownedCloud[0]);
+        }
+      }
       if (bootstrapped) {
         targetCommitteeId = bootstrapped.committeeId;
       } else {
@@ -1869,6 +2845,8 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     monthlyChart.push({ monthKey: mk, label, income: inc, expense: exp });
   }
 
+  const leadership = resolveCommitteeLeadership();
+
   res.json({
     summary: {
       totalBankBalance,
@@ -1894,9 +2872,11 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
       monthlyChart,
       currentMonthKey: curMonth,
       reconciliation,
+      leadership,
     },
     funds,
     settings,
+    leadership,
   });
 });
 
@@ -4267,6 +5247,7 @@ app.get('/api/committee', requireAuth, (_req, res) => {
     .prepare(`SELECT * FROM committee_members ORDER BY is_active DESC, appointment_date DESC`)
     .all() as Array<any>;
 
+  const leadership = resolveCommitteeLeadership();
   res.json({
     positions: rows.map((r) => ({
       id: r.id,
@@ -4276,6 +5257,12 @@ app.get('/api/committee', requireAuth, (_req, res) => {
       designationUr: r.designation_ur,
       fullName: r.full_name,
       phone: r.phone,
+      photoUrl:
+        r.role_key === 'sadar'
+          ? leadership.sadar.photoUrl
+          : r.role_key === 'secretary'
+          ? leadership.secretary.photoUrl
+          : '',
       appointmentDate: r.appointment_date,
       termStart: r.term_start,
       termEnd: r.term_end,
@@ -4284,6 +5271,126 @@ app.get('/api/committee', requireAuth, (_req, res) => {
       updatedAt: r.updated_at,
       isDemo: Boolean(r.is_demo),
     })),
+    leadership,
+  });
+});
+
+// Dedicated Sadar & Secretary leadership editor (Owner / Primary Admin only — zero impact on accounting or members)
+app.put('/api/committee/leadership', requireAuth, (req, res) => {
+  if (!isPrimaryAdminOrOwner(req.user!.role)) {
+    res.status(403).json({
+      error: 'Forbidden: Only the Committee Owner or Primary Admin (Sadar) can update Sadar & Secretary leadership details.',
+    });
+    return;
+  }
+
+  const body = req.body || {};
+  const sadarName = String(body.sadarName ?? '').trim().slice(0, 120);
+  const sadarPhone = String(body.sadarPhone ?? '').trim().slice(0, 24);
+  const sadarPhotoUrl = isSafePhotoOrLogoUrl(body.sadarPhotoUrl);
+  const secretaryName = String(body.secretaryName ?? '').trim().slice(0, 120);
+  const secretaryPhone = String(body.secretaryPhone ?? '').trim().slice(0, 24);
+  const secretaryPhotoUrl = isSafePhotoOrLogoUrl(body.secretaryPhotoUrl);
+
+  const beforeLeadership = resolveCommitteeLeadership();
+  const now = new Date().toISOString();
+  const todayISO = getTodayISO();
+  const defaultTermEnd = `${Number(todayISO.slice(0, 4)) + 2}${todayISO.slice(4)}`;
+
+  const updatedPositions: Array<any> = [];
+
+  const saveTx = db.transaction(() => {
+    const upsertSetting = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
+    upsertSetting.run('sadarName', sadarName);
+    upsertSetting.run('sadarPhone', sadarPhone);
+    upsertSetting.run('sadarPhotoUrl', sadarPhotoUrl);
+    upsertSetting.run('secretaryName', secretaryName);
+    upsertSetting.run('secretaryPhone', secretaryPhone);
+    upsertSetting.run('secretaryPhotoUrl', secretaryPhotoUrl);
+
+    const syncRolePosition = (
+      roleKey: 'sadar' | 'secretary',
+      fullName: string,
+      phone: string,
+      en: string,
+      hi: string,
+      ur: string
+    ) => {
+      if (!fullName) return;
+      const active = db
+        .prepare(`SELECT * FROM committee_members WHERE role_key = ? AND is_active = 1 ORDER BY updated_at DESC LIMIT 1`)
+        .get(roleKey) as any;
+
+      if (active) {
+        db.prepare(
+          `UPDATE committee_members
+           SET full_name = ?, phone = ?, updated_by_name = ?, updated_at = ?, is_demo = 0
+           WHERE id = ?`
+        ).run(fullName, phone, req.user!.fullName, now, active.id);
+        updatedPositions.push(db.prepare(`SELECT * FROM committee_members WHERE id = ?`).get(active.id));
+      } else {
+        const newId = `pos_${roleKey}_${crypto.randomUUID().slice(0, 6)}`;
+        db.prepare(
+          `INSERT INTO committee_members (
+             id, role_key, designation_en, designation_hi, designation_ur, full_name, phone,
+             appointment_date, term_start, term_end, is_active, updated_by_name, updated_at, is_demo
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0)`
+        ).run(newId, roleKey, en, hi, ur, fullName, phone, todayISO, todayISO, defaultTermEnd, req.user!.fullName, now);
+        updatedPositions.push(db.prepare(`SELECT * FROM committee_members WHERE id = ?`).get(newId));
+      }
+    };
+
+    syncRolePosition('sadar', sadarName, sadarPhone, 'Sadar (President)', 'सदर (अध्यक्ष)', 'صدر (پریزیڈنٹ)');
+    syncRolePosition('secretary', secretaryName, secretaryPhone, 'Secretary', 'सेक्रेटरी (सचिव)', 'سیکریٹری');
+
+    addAuditLog({
+      adminId: req.user!.id,
+      adminName: req.user!.fullName,
+      action: 'COMMITTEE_LEADERSHIP_UPDATED',
+      entityType: 'committee_members',
+      entityId: 'leadership_sadar_secretary',
+      beforeData: {
+        sadarName: beforeLeadership.sadar.fullName,
+        sadarPhone: beforeLeadership.sadar.phone,
+        secretaryName: beforeLeadership.secretary.fullName,
+        secretaryPhone: beforeLeadership.secretary.phone,
+      },
+      afterData: { sadarName, sadarPhone, secretaryName, secretaryPhone },
+      reason: String(body.reason || 'Updated Sadar & Secretary leadership card').slice(0, 300),
+    });
+  });
+
+  saveTx();
+  broadcastUpdate('committee');
+  broadcastUpdate('settings');
+
+  const leadership = resolveCommitteeLeadership();
+  const settings = getAppSettings();
+  const positions = updatedPositions
+    .filter(Boolean)
+    .map((r: any) => ({
+      id: r.id,
+      roleKey: r.role_key,
+      designationEn: r.designation_en,
+      designationHi: r.designation_hi,
+      designationUr: r.designation_ur,
+      fullName: r.full_name,
+      phone: r.phone,
+      photoUrl: r.role_key === 'sadar' ? leadership.sadar.photoUrl : leadership.secretary.photoUrl,
+      appointmentDate: r.appointment_date,
+      termStart: r.term_start,
+      termEnd: r.term_end,
+      isActive: Boolean(r.is_active),
+      updatedByName: r.updated_by_name,
+      updatedAt: r.updated_at,
+      isDemo: Boolean(r.is_demo),
+    }));
+
+  res.json({
+    ok: true,
+    leadership,
+    settings,
+    positions,
   });
 });
 
@@ -6250,6 +7357,18 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
         ['reminderFrequency', (v) => (v === 'monthly' || v === 'weekly' || v === 'biweekly' ? v : null)],
         ['defaultMonthlyContribution', (v) => (Number.isFinite(Number(v)) && Number(v) >= 10 ? String(Number(v)) : null)],
         ['hideMemberPhonesForMembers', (v) => (typeof v === 'boolean' ? String(v) : null)],
+        ['sadarName', (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null)],
+        ['sadarPhone', (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 24) : null)],
+        ['sadarPhotoUrl', (v) => {
+          const safe = isSafePhotoOrLogoUrl(v);
+          return safe || null;
+        }],
+        ['secretaryName', (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 120) : null)],
+        ['secretaryPhone', (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, 24) : null)],
+        ['secretaryPhotoUrl', (v) => {
+          const safe = isSafePhotoOrLogoUrl(v);
+          return safe || null;
+        }],
       ];
       for (const [k, normalize] of allowedKeys) {
         const val = normalize(settingsIn[k]);
@@ -6399,9 +7518,19 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
     for (const p of positionsIn) {
       const id = String(p?.id || '').trim().slice(0, 80);
       if (!id) continue;
-      const roleKey = ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(p.roleKey)
+      const rawTitle = String(p.designationEn || p.roleTitle || '').toLowerCase();
+      const inferredRoleKey = ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(p.roleKey)
         ? p.roleKey
+        : rawTitle.includes('sadar') || rawTitle.includes('president')
+        ? 'sadar'
+        : rawTitle.includes('secretary') || rawTitle.includes('सेक्रेटरी')
+        ? 'secretary'
+        : rawTitle.includes('treasurer') || rawTitle.includes('khazanchi')
+        ? 'treasurer'
+        : rawTitle.includes('vice') || rawTitle.includes('naib')
+        ? 'vice_president'
         : 'member';
+      const roleKey = inferredRoleKey;
       const info = insertPos.run(
         id,
         roleKey,

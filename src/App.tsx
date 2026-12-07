@@ -2243,6 +2243,7 @@ export default function App() {
               summary={summary}
               funds={funds}
               recentTransactions={transactions}
+              positions={positions}
               settings={settings}
               committee={committee}
               onNavigate={handleNavigate}
@@ -2440,7 +2441,13 @@ export default function App() {
               dark={dark}
               setDark={setDark}
               mode={activeTab}
+              initialSubTab={
+                subContext === 'config' || subContext === 'security' || subContext === 'audit'
+                  ? subContext
+                  : undefined
+              }
               settings={settings}
+              leadership={summary?.leadership || null}
               auditLogs={auditLogs}
               onRefresh={loadAllData}
               onCommitteeUpdated={(updated) => setCommittee(updated)}

@@ -220,7 +220,11 @@ service cloud.firestore {
 
     function isValidCommitteeTenantSettings(data, committeeId) {
       return data.keys().hasAll(['committeeId', 'committeeName', 'village', 'address', 'updatedAt'])
-        && data.keys().hasOnly(['committeeId', 'committeeName', 'village', 'address', 'logoUrl', 'defaultLanguage', 'updatedAt'])
+        && data.keys().hasOnly([
+          'committeeId', 'committeeName', 'village', 'address', 'logoUrl', 'defaultLanguage',
+          'sadarName', 'sadarPhone', 'sadarPhotoUrl', 'secretaryName', 'secretaryPhone', 'secretaryPhotoUrl',
+          'updatedAt'
+        ])
         && data.committeeId == committeeId
         && isValidCommitteeId(data.committeeId)
         && data.committeeName is string && data.committeeName.size() >= 2 && data.committeeName.size() <= 200
@@ -228,6 +232,12 @@ service cloud.firestore {
         && data.address is string && data.address.size() >= 3 && data.address.size() <= 300
         && isOptionalString(data, 'logoUrl', 500)
         && (!('defaultLanguage' in data) || data.defaultLanguage in ['en', 'hi', 'ur'])
+        && isOptionalString(data, 'sadarName', 120)
+        && isOptionalString(data, 'sadarPhone', 24)
+        && isOptionalString(data, 'sadarPhotoUrl', 500)
+        && isOptionalString(data, 'secretaryName', 120)
+        && isOptionalString(data, 'secretaryPhone', 24)
+        && isOptionalString(data, 'secretaryPhotoUrl', 500)
         && data.updatedAt is timestamp;
     }
 
@@ -490,15 +500,19 @@ service cloud.firestore {
           'isCurrent', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'committeeId', 'ownerUid', 'roleTitle', 'fullName', 'phoneMasked',
+          'id', 'committeeId', 'ownerUid', 'roleKey', 'roleTitle', 'fullName',
+          'phone', 'photoUrl', 'phoneMasked',
           'tenureStart', 'tenureEnd', 'isCurrent', 'updatedAt'
         ])
         && data.id == positionId
         && data.committeeId == committeeId
         && isValidCommitteeId(data.committeeId)
         && isNonEmptyString(data.ownerUid, 128)
+        && (!('roleKey' in data) || data.roleKey in ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'])
         && isNonEmptyString(data.roleTitle, 100)
         && isNonEmptyString(data.fullName, 120)
+        && isOptionalString(data, 'phone', 24)
+        && isOptionalString(data, 'photoUrl', 500)
         && isOptionalString(data, 'phoneMasked', 32)
         && data.tenureStart is string && data.tenureStart.size() == 10
         && isOptionalString(data, 'tenureEnd', 16)
@@ -970,7 +984,7 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'roleKey', 'designationEn', 'fullName', 'isActive', 'isDemo', 'updatedAt'])
         && data.keys().hasOnly([
           'id', 'roleKey', 'designationEn', 'designationHi', 'designationUr',
-          'fullName', 'appointmentDate', 'termStart', 'termEnd', 'isActive',
+          'fullName', 'phone', 'photoUrl', 'appointmentDate', 'termStart', 'termEnd', 'isActive',
           'updatedByName', 'isDemo', 'updatedAt'
         ])
         && data.id == posId
@@ -979,6 +993,8 @@ service cloud.firestore {
         && isOptionalString(data, 'designationHi', 120)
         && isOptionalString(data, 'designationUr', 120)
         && isNonEmptyString(data.fullName, 120)
+        && isOptionalString(data, 'phone', 24)
+        && isOptionalString(data, 'photoUrl', 500)
         && isOptionalString(data, 'appointmentDate', 32)
         && isOptionalString(data, 'termStart', 32)
         && isOptionalString(data, 'termEnd', 32)
@@ -998,7 +1014,9 @@ service cloud.firestore {
           'appMainName', 'appMainNameLocked', 'committeeName', 'committeeAddress', 'appLogoUrl', 'defaultLanguage',
           'memberLoginEnabled', 'autoBackupEnabled', 'dualApprovalEnabled', 'dualApprovalLimit',
           'reminderDayOfMonth', 'reminderFrequency', 'defaultMonthlyContribution',
-          'hideMemberPhonesForMembers', 'allowMemberPhotoChange', 'activeCommitteeId', 'isDemoDataActive', 'lastSyncedBy', 'updatedAt'
+          'hideMemberPhonesForMembers', 'allowMemberPhotoChange', 'activeCommitteeId',
+          'sadarName', 'sadarPhone', 'sadarPhotoUrl', 'secretaryName', 'secretaryPhone', 'secretaryPhotoUrl',
+          'isDemoDataActive', 'lastSyncedBy', 'updatedAt'
         ])
         && isOptionalString(data, 'appMainName', 100)
         && (!('appMainNameLocked' in data) || data.appMainNameLocked is bool)
@@ -1016,6 +1034,12 @@ service cloud.firestore {
         && data.hideMemberPhonesForMembers is bool
         && (!('allowMemberPhotoChange' in data) || data.allowMemberPhotoChange is bool)
         && (!('activeCommitteeId' in data) || isValidCommitteeId(data.activeCommitteeId))
+        && isOptionalString(data, 'sadarName', 120)
+        && isOptionalString(data, 'sadarPhone', 24)
+        && isOptionalString(data, 'sadarPhotoUrl', 500)
+        && isOptionalString(data, 'secretaryName', 120)
+        && isOptionalString(data, 'secretaryPhone', 24)
+        && isOptionalString(data, 'secretaryPhotoUrl', 500)
         && data.isDemoDataActive is bool
         && isOptionalString(data, 'lastSyncedBy', 128)
         && data.updatedAt is timestamp;
@@ -2006,8 +2030,8 @@ service cloud.firestore {
           && incoming().ownerUid == existing().ownerUid
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'roleTitle', 'fullName', 'phoneMasked', 'tenureStart',
-            'tenureEnd', 'isCurrent', 'updatedAt'
+            'roleKey', 'roleTitle', 'fullName', 'phone', 'photoUrl', 'phoneMasked',
+            'tenureStart', 'tenureEnd', 'isCurrent', 'updatedAt'
           ]);
         allow delete: if false;
       }

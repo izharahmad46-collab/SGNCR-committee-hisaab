@@ -315,6 +315,7 @@ export interface CommitteeMemberRecord {
   designationUr: string;
   fullName: string;
   phone: string;
+  photoUrl?: string;
   appointmentDate: string;
   termStart: string;
   termEnd: string;
@@ -322,6 +323,54 @@ export interface CommitteeMemberRecord {
   updatedByName: string;
   updatedAt: string;
   isDemo: boolean;
+}
+
+export interface CommitteeLeadershipPerson {
+  roleKey: 'sadar' | 'secretary';
+  designationEn: string;
+  designationHi: string;
+  designationUr: string;
+  fullName: string;
+  phone: string;
+  photoUrl: string;
+  source: 'position' | 'settings' | 'admin' | 'unassigned';
+  updatedAt?: string;
+}
+
+export interface CommitteeLeadership {
+  sadar: CommitteeLeadershipPerson;
+  secretary: CommitteeLeadershipPerson;
+}
+
+export interface RecoveredCommitteeMatch {
+  committeeId: string;
+  storageCommitteeId?: string;
+  committeeName: string;
+  village: string;
+  role: string;
+  loginId: string;
+  fullName: string;
+  email?: string;
+  ownerContactName?: string;
+  ownerContactPhone?: string;
+  source: 'firestore' | 'registry' | 'member_directory';
+}
+
+export interface CommitteeIdLookupFallback {
+  found: boolean;
+  hasEmail: boolean;
+  maskedCommitteeIdHint?: string;
+  committeeName?: string;
+  village?: string;
+  fallbackContact?: {
+    sadarName?: string;
+    sadarPhone?: string;
+    secretaryName?: string;
+    secretaryPhone?: string;
+    ownerName?: string;
+    ownerPhone?: string;
+  };
+  message: string;
 }
 
 export interface MonthlyClosingRecord {
@@ -405,6 +454,12 @@ export interface AppSettings {
   defaultMonthlyContribution: number;
   hideMemberPhonesForMembers: boolean;
   allowMemberPhotoChange?: boolean;
+  sadarName?: string;
+  sadarPhone?: string;
+  sadarPhotoUrl?: string;
+  secretaryName?: string;
+  secretaryPhone?: string;
+  secretaryPhotoUrl?: string;
   isDemoDataActive: boolean;
   lastBackupAt: string | null;
 }
@@ -472,6 +527,7 @@ export interface DashboardSummary {
   }[];
   currentMonthKey: string;
   reconciliation?: ReconciliationSummary;
+  leadership?: CommitteeLeadership;
 }
 
 export interface ReconciliationSummary {

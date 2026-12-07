@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -20,11 +20,18 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   ArrowLeftRight,
+  Phone,
+  MessageCircle,
+  Shield,
+  Pencil,
 } from 'lucide-react';
 import {
   isAdminRole,
+  isPrimaryAdminOrOwner,
   type AppSettings,
   type AuthUser,
+  type CommitteeLeadershipPerson,
+  type CommitteeMemberRecord,
   type CommitteeProfile,
   type DashboardSummary,
   type FundSummary,
@@ -52,9 +59,36 @@ interface DashboardViewProps {
   summary: DashboardSummary | null;
   funds: FundSummary[];
   recentTransactions: TransactionRecord[];
+  positions?: CommitteeMemberRecord[];
   settings?: AppSettings | null;
   committee?: CommitteeProfile | null;
   onNavigate: (tab: string, subContext?: string) => void;
+}
+
+function getInitials(name: string, fallback: string): string {
+  const parts = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return fallback;
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function sanitizePhoneHref(phone: string): { tel: string | null; wa: string | null } {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length < 7) return { tel: null, wa: null };
+  const waDigits = digits.length === 10 ? `91${digits}` : digits;
+  return {
+    tel: `tel:+${waDigits}`,
+    wa: `https://wa.me/${waDigits}`,
+  };
+}
+
+function isSafeImageSrc(url?: string): boolean {
+  const s = String(url || '').trim();
+  if (!s) return false;
+  return s.startsWith('https://') || s.startsWith('http://') || s.startsWith('/');
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -64,15 +98,95 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   summary,
   funds,
   recentTransactions,
+  positions = [],
   settings,
   committee,
   onNavigate,
 }) => {
   const isAdmin = isAdminRole(user.role);
+  const canEditLeadership = isPrimaryAdminOrOwner(user.role);
+  const [failedPhotos, setFailedPhotos] = useState<Record<string, boolean>>({});
   const displayAppName = settings?.appMainName || APP_MAIN_NAME;
   const displayLogoUrl = committee?.logoUrl || settings?.appLogoUrl || COMMITTEE_LOGO_URL;
   const displayCommitteeName = committee?.committeeName || settings?.committeeName || COMMITTEE_TITLE;
   const displayCommitteeAddress = committee?.address || settings?.committeeAddress || COMMITTEE_ADDRESS;
+
+  // Resolve Sadar & Secretary cleanly from backend summary.leadership -> active positions -> app_settings
+  const activeSadarPos = positions.find((p) => p.isActive && p.roleKey === 'sadar');
+  const activeSecretaryPos = positions.find((p) => p.isActive && p.roleKey === 'secretary');
+
+  const sadar: CommitteeLeadershipPerson = {
+    roleKey: 'sadar',
+    designationEn: summary?.leadership?.sadar?.designationEn || activeSadarPos?.designationEn || 'Sadar (President)',
+    designationHi: summary?.leadership?.sadar?.designationHi || activeSadarPos?.designationHi || 'सदर (अध्यक्ष)',
+    designationUr: summary?.leadership?.sadar?.designationUr || activeSadarPos?.designationUr || 'صدر',
+    fullName:
+      (summary?.leadership?.sadar?.fullName || activeSadarPos?.fullName || settings?.sadarName || '').trim(),
+    phone: (summary?.leadership?.sadar?.phone || activeSadarPos?.phone || settings?.sadarPhone || '').trim(),
+    photoUrl: (
+      summary?.leadership?.sadar?.photoUrl ||
+      activeSadarPos?.photoUrl ||
+      settings?.sadarPhotoUrl ||
+      ''
+    ).trim(),
+    source:
+      summary?.leadership?.sadar?.source ||
+      (activeSadarPos ? 'position' : settings?.sadarName ? 'settings' : 'unassigned'),
+  };
+
+  const secretary: CommitteeLeadershipPerson = {
+    roleKey: 'secretary',
+    designationEn: summary?.leadership?.secretary?.designationEn || activeSecretaryPos?.designationEn || 'Secretary',
+    designationHi: summary?.leadership?.secretary?.designationHi || activeSecretaryPos?.designationHi || 'सेक्रेटरी (सचिव)',
+    designationUr: summary?.leadership?.secretary?.designationUr || activeSecretaryPos?.designationUr || 'سیکریٹری',
+    fullName: (
+      summary?.leadership?.secretary?.fullName ||
+      activeSecretaryPos?.fullName ||
+      settings?.secretaryName ||
+      ''
+    ).trim(),
+    phone: (
+      summary?.leadership?.secretary?.phone ||
+      activeSecretaryPos?.phone ||
+      settings?.secretaryPhone ||
+      ''
+    ).trim(),
+    photoUrl: (
+      summary?.leadership?.secretary?.photoUrl ||
+      activeSecretaryPos?.photoUrl ||
+      settings?.secretaryPhotoUrl ||
+      ''
+    ).trim(),
+    source:
+      summary?.leadership?.secretary?.source ||
+      (activeSecretaryPos ? 'position' : settings?.secretaryName ? 'settings' : 'unassigned'),
+  };
+
+  const leadershipCards: Array<{
+    person: CommitteeLeadershipPerson;
+    badgeLabel: string;
+    subtitleLabel: string;
+    initialsFallback: string;
+    accentBg: string;
+    badgeCls: string;
+  }> = [
+    {
+      person: sadar,
+      badgeLabel: lang === 'ur' ? 'صدر' : lang === 'hi' ? 'सदर (अध्यक्ष)' : 'Sadar · सदर',
+      subtitleLabel: 'Committee President / Head',
+      initialsFallback: 'SD',
+      accentBg: 'bg-[#0B4F32] text-white',
+      badgeCls: 'bg-emerald-50 text-[#0B4F32] border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800/70',
+    },
+    {
+      person: secretary,
+      badgeLabel: lang === 'ur' ? 'سیکریٹری' : lang === 'hi' ? 'सेक्रेटरी (सचिव)' : 'Secretary · सेक्रेटरी',
+      subtitleLabel: 'Committee General Secretary',
+      initialsFallback: 'SC',
+      accentBg: 'bg-amber-700 text-white',
+      badgeCls: 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70',
+    },
+  ];
 
   if (!summary) {
     return (
@@ -216,6 +330,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {committee?.village ? `${committee.village} — ` : ''}
               {displayCommitteeAddress}
             </p>
+            {(sadar.fullName || secretary.fullName) && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] sm:text-xs text-emerald-100/90 mt-1.5">
+                {sadar.fullName && (
+                  <span>
+                    <span className="text-amber-200/95 font-semibold">Sadar:</span> {sadar.fullName}
+                  </span>
+                )}
+                {sadar.fullName && secretary.fullName && <span aria-hidden="true" className="opacity-50">·</span>}
+                {secretary.fullName && (
+                  <span>
+                    <span className="text-amber-200/95 font-semibold">Secretary:</span> {secretary.fullName}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -258,6 +387,126 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
             </>
           )}
+        </div>
+      </section>
+
+      {/* Dedicated Sadar & Secretary (सदर और सेक्रेटरी) Committee Leadership Card */}
+      <section
+        aria-label="Sadar and Secretary Committee Leadership"
+        className="rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-4 sm:p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200/80 dark:border-emerald-800/60 flex items-center justify-center text-[#0B4F32] dark:text-emerald-400 shrink-0">
+              <Shield className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 leading-tight">
+                Sadar &amp; Secretary{' '}
+                <span className="font-semibold text-[#0B4F32] dark:text-emerald-400">
+                  (सदर और सेक्रेटरी)
+                </span>
+              </h2>
+              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
+                Official committee leadership &amp; direct member contact
+              </p>
+            </div>
+          </div>
+
+          {canEditLeadership && (
+            <button
+              type="button"
+              onClick={() => onNavigate('settings', 'config')}
+              className="min-h-[34px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-[#0B4F32] dark:hover:border-emerald-500 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 transition-colors shrink-0"
+            >
+              <Pencil className="w-3.5 h-3.5 text-[#0B4F32] dark:text-emerald-400" />
+              <span>Edit</span>
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {leadershipCards.map(({ person, badgeLabel, subtitleLabel, initialsFallback, accentBg, badgeCls }) => {
+            const hasPhoto = isSafeImageSrc(person.photoUrl) && !failedPhotos[person.roleKey];
+            const { tel, wa } = sanitizePhoneHref(person.phone);
+            const displayName = person.fullName || 'Not assigned yet';
+
+            return (
+              <div
+                key={person.roleKey}
+                className="p-3.5 sm:p-4 rounded-xl bg-[#F6F8F7] dark:bg-[#0D1612] border border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-xl overflow-hidden shrink-0 border border-slate-200 dark:border-slate-700 flex items-center justify-center bg-white dark:bg-slate-900">
+                    {hasPhoto ? (
+                      <img
+                        src={person.photoUrl}
+                        alt={displayName}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setFailedPhotos((prev) => ({ ...prev, [person.roleKey]: true }))
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div
+                        className={`w-full h-full flex items-center justify-center text-sm font-bold tracking-wide ${accentBg}`}
+                      >
+                        {getInitials(person.fullName, initialsFallback)}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-w-0">
+                    <span
+                      className={`inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border ${badgeCls}`}
+                    >
+                      {badgeLabel}
+                    </span>
+                    <div
+                      className={`text-sm sm:text-base font-bold truncate mt-1 ${
+                        person.fullName
+                          ? 'text-slate-900 dark:text-slate-100'
+                          : 'text-slate-400 dark:text-slate-500 italic font-medium'
+                      }`}
+                    >
+                      {displayName}
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-400 font-data truncate mt-0.5">
+                      {person.phone ? toDisplayDigits(person.phone, numerals) : subtitleLabel}
+                    </div>
+                  </div>
+                </div>
+
+                {(tel || wa) && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {tel && (
+                      <a
+                        href={tel}
+                        title={`Call ${person.fullName || badgeLabel}`}
+                        aria-label={`Call ${person.fullName || badgeLabel}`}
+                        className="w-9 h-9 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-[#0B4F32] dark:hover:border-emerald-500 text-[#0B4F32] dark:text-emerald-400 flex items-center justify-center transition-colors"
+                      >
+                        <Phone className="w-4 h-4" />
+                      </a>
+                    )}
+                    {wa && (
+                      <a
+                        href={wa}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`WhatsApp ${person.fullName || badgeLabel}`}
+                        aria-label={`WhatsApp ${person.fullName || badgeLabel}`}
+                        className="w-9 h-9 rounded-lg bg-[#0B4F32] hover:bg-[#093F28] text-white flex items-center justify-center transition-colors"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </section>
 

@@ -1242,6 +1242,20 @@ export async function syncSettingsToFirestore(settings: AppSettings): Promise<bo
   if (settings.appLogoUrl && settings.appLogoUrl.length <= 500 && !settings.appLogoUrl.startsWith('data:')) {
     payload.appLogoUrl = clip(settings.appLogoUrl, 500);
   }
+  if (settings.sadarName) payload.sadarName = clip(settings.sadarName, 120);
+  if (settings.sadarPhone) payload.sadarPhone = clip(settings.sadarPhone, 24);
+  if (settings.sadarPhotoUrl && settings.sadarPhotoUrl.length <= 500 && !settings.sadarPhotoUrl.startsWith('data:')) {
+    payload.sadarPhotoUrl = clip(settings.sadarPhotoUrl, 500);
+  }
+  if (settings.secretaryName) payload.secretaryName = clip(settings.secretaryName, 120);
+  if (settings.secretaryPhone) payload.secretaryPhone = clip(settings.secretaryPhone, 24);
+  if (
+    settings.secretaryPhotoUrl &&
+    settings.secretaryPhotoUrl.length <= 500 &&
+    !settings.secretaryPhotoUrl.startsWith('data:')
+  ) {
+    payload.secretaryPhotoUrl = clip(settings.secretaryPhotoUrl, 500);
+  }
   try {
     await setDoc(doc(db, 'app_settings', 'default'), payload);
     if (isPrimaryFirebaseAdmin(fbUser)) {
@@ -2548,6 +2562,12 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
           committeeAddress: rawSettings.address,
           village: rawSettings.village,
           defaultLanguage: rawSettings.defaultLanguage,
+          sadarName: rawSettings.sadarName || '',
+          sadarPhone: rawSettings.sadarPhone || '',
+          sadarPhotoUrl: rawSettings.sadarPhotoUrl || '',
+          secretaryName: rawSettings.secretaryName || '',
+          secretaryPhone: rawSettings.secretaryPhone || '',
+          secretaryPhotoUrl: rawSettings.secretaryPhotoUrl || '',
         }
       : null;
 
@@ -2560,14 +2580,29 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
     const positions = posSnap
       ? posSnap.docs.map((d) => {
           const data = d.data();
+          const rawTitle = String(data.roleTitle || '').toLowerCase();
+          const inferredRoleKey = ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(
+            String(data.roleKey || '')
+          )
+            ? String(data.roleKey)
+            : rawTitle.includes('sadar') || rawTitle.includes('president')
+            ? 'sadar'
+            : rawTitle.includes('secretary') || rawTitle.includes('सेक्रेटरी')
+            ? 'secretary'
+            : rawTitle.includes('treasurer') || rawTitle.includes('khazanchi')
+            ? 'treasurer'
+            : rawTitle.includes('vice') || rawTitle.includes('naib')
+            ? 'vice_president'
+            : 'member';
           return {
             id: d.id,
-            roleKey: 'member',
+            roleKey: inferredRoleKey,
             designationEn: String(data.roleTitle || 'Committee Member'),
             designationHi: String(data.roleTitle || 'Committee Member'),
             designationUr: String(data.roleTitle || 'Committee Member'),
             fullName: String(data.fullName || 'Committee Member'),
-            phone: String(data.phoneMasked || ''),
+            phone: String(data.phone || data.phoneMasked || ''),
+            photoUrl: String(data.photoUrl || ''),
             appointmentDate: String(data.tenureStart || ''),
             termStart: String(data.tenureStart || ''),
             termEnd: String(data.tenureEnd || ''),
@@ -3004,6 +3039,20 @@ export async function writeDirectSettingsToFirestore(
     if (safeLogo && safeLogo.length <= 500 && !safeLogo.startsWith('data:')) {
       settingsPayload.logoUrl = clip(safeLogo, 500);
     }
+    if (settings.sadarName) settingsPayload.sadarName = clip(settings.sadarName, 120);
+    if (settings.sadarPhone) settingsPayload.sadarPhone = clip(settings.sadarPhone, 24);
+    if (settings.sadarPhotoUrl && settings.sadarPhotoUrl.length <= 500 && !settings.sadarPhotoUrl.startsWith('data:')) {
+      settingsPayload.sadarPhotoUrl = clip(settings.sadarPhotoUrl, 500);
+    }
+    if (settings.secretaryName) settingsPayload.secretaryName = clip(settings.secretaryName, 120);
+    if (settings.secretaryPhone) settingsPayload.secretaryPhone = clip(settings.secretaryPhone, 24);
+    if (
+      settings.secretaryPhotoUrl &&
+      settings.secretaryPhotoUrl.length <= 500 &&
+      !settings.secretaryPhotoUrl.startsWith('data:')
+    ) {
+      settingsPayload.secretaryPhotoUrl = clip(settings.secretaryPhotoUrl, 500);
+    }
     await setDoc(doc(db, 'committees', cid, 'settings', 'default'), settingsPayload);
     return true;
   } catch {
@@ -3197,6 +3246,7 @@ export function buildUiStateFromFirestoreSnapshot(
     designationUr: String(p.designationUr || p.designationEn || ''),
     fullName: String(p.fullName || 'Committee Member'),
     phone: String(p.phone || p.phoneMasked || ''),
+    photoUrl: p.photoUrl ? String(p.photoUrl) : '',
     appointmentDate: String(p.appointmentDate || p.termStart || ''),
     termStart: String(p.termStart || p.tenureStart || ''),
     termEnd: String(p.termEnd || p.tenureEnd || ''),
@@ -3234,6 +3284,10 @@ export function buildUiStateFromFirestoreSnapshot(
     .filter((tx) => tx.monthKey === nowMonthKey && tx.type === 'expense')
     .reduce((s, tx) => s + tx.amount, 0);
 
+  const sRaw = snapshot.settings as Record<string, any> | null;
+  const activeSadarPos = positions.find((p) => p.isActive && p.roleKey === 'sadar');
+  const activeSecretaryPos = positions.find((p) => p.isActive && p.roleKey === 'secretary');
+
   const summary: DashboardSummary = {
     totalBankBalance,
     totalCashBalance,
@@ -3260,9 +3314,30 @@ export function buildUiStateFromFirestoreSnapshot(
     pendingVerificationsCount: 0,
     monthlyChart: [{ monthKey: nowMonthKey, label: nowMonthKey, income: monthlyIncome, expense: monthlyExpense }],
     currentMonthKey: nowMonthKey,
+    leadership: {
+      sadar: {
+        roleKey: 'sadar',
+        designationEn: activeSadarPos?.designationEn || 'Sadar (President)',
+        designationHi: activeSadarPos?.designationHi || 'सदर (अध्यक्ष)',
+        designationUr: activeSadarPos?.designationUr || 'صدر',
+        fullName: String(activeSadarPos?.fullName || sRaw?.sadarName || '').trim(),
+        phone: String(activeSadarPos?.phone || sRaw?.sadarPhone || '').trim(),
+        photoUrl: String(activeSadarPos?.photoUrl || sRaw?.sadarPhotoUrl || '').trim(),
+        source: activeSadarPos ? 'position' : sRaw?.sadarName ? 'settings' : 'unassigned',
+      },
+      secretary: {
+        roleKey: 'secretary',
+        designationEn: activeSecretaryPos?.designationEn || 'Secretary',
+        designationHi: activeSecretaryPos?.designationHi || 'सेक्रेटरी (सचिव)',
+        designationUr: activeSecretaryPos?.designationUr || 'سیکریٹری',
+        fullName: String(activeSecretaryPos?.fullName || sRaw?.secretaryName || '').trim(),
+        phone: String(activeSecretaryPos?.phone || sRaw?.secretaryPhone || '').trim(),
+        photoUrl: String(activeSecretaryPos?.photoUrl || sRaw?.secretaryPhotoUrl || '').trim(),
+        source: activeSecretaryPos ? 'position' : sRaw?.secretaryName ? 'settings' : 'unassigned',
+      },
+    },
   };
 
-  const sRaw = snapshot.settings as Record<string, any> | null;
   const settings: AppSettings | null = sRaw
     ? {
         appMainName: 'AMANAT',
@@ -3284,6 +3359,12 @@ export function buildUiStateFromFirestoreSnapshot(
         hideMemberPhonesForMembers: Boolean(sRaw.hideMemberPhonesForMembers),
         isDemoDataActive: Boolean(sRaw.isDemoDataActive),
         lastBackupAt: null,
+        sadarName: String(sRaw.sadarName || ''),
+        sadarPhone: String(sRaw.sadarPhone || ''),
+        sadarPhotoUrl: String(sRaw.sadarPhotoUrl || ''),
+        secretaryName: String(sRaw.secretaryName || ''),
+        secretaryPhone: String(sRaw.secretaryPhone || ''),
+        secretaryPhotoUrl: String(sRaw.secretaryPhotoUrl || ''),
       }
     : null;
 
@@ -3703,7 +3784,7 @@ export async function writeDirectCommitteePositionToFirestore(
 
   if (isLegacy) {
     await ensureLegacyAdminOrThrow(fbUser);
-    await setDoc(doc(db, 'committee_members', id), {
+    const legacyPos: Record<string, unknown> = {
       id,
       roleKey: ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(String(pos.roleKey))
         ? pos.roleKey
@@ -3719,7 +3800,12 @@ export async function writeDirectCommitteePositionToFirestore(
       updatedByName: clip(pos.updatedByName || fbUser.displayName || 'Administrator', 120),
       isDemo: Boolean(pos.isDemo),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (pos.phone) legacyPos.phone = clip(pos.phone, 24);
+    if (pos.photoUrl && pos.photoUrl.length <= 500 && !pos.photoUrl.startsWith('data:')) {
+      legacyPos.photoUrl = clip(pos.photoUrl, 500);
+    }
+    await setDoc(doc(db, 'committee_members', id), legacyPos);
     return true;
   }
 
@@ -3731,10 +3817,14 @@ export async function writeDirectCommitteePositionToFirestore(
     clip(pos.termStart || pos.appointmentDate, 10).length === 10
       ? clip(pos.termStart || pos.appointmentDate, 10)
       : new Date().toISOString().slice(0, 10);
+  const validRoleKey = ['sadar', 'secretary', 'treasurer', 'vice_president', 'member'].includes(String(pos.roleKey))
+    ? String(pos.roleKey)
+    : 'member';
   const posDoc: Record<string, unknown> = {
     id,
     committeeId: cid,
     ownerUid: fbUser.uid,
+    roleKey: validRoleKey,
     roleTitle: clip(pos.designationEn || pos.roleKey || 'Committee Member', 100),
     fullName: clip(pos.fullName || 'Committee Member', 120),
     phoneMasked: maskPhone(pos.phone || ''),
@@ -3742,6 +3832,10 @@ export async function writeDirectCommitteePositionToFirestore(
     isCurrent: pos.isActive !== false,
     updatedAt: serverTimestamp(),
   };
+  if (pos.phone) posDoc.phone = clip(pos.phone, 24);
+  if (pos.photoUrl && pos.photoUrl.length <= 500 && !pos.photoUrl.startsWith('data:')) {
+    posDoc.photoUrl = clip(pos.photoUrl, 500);
+  }
   if (pos.termEnd) posDoc.tenureEnd = clip(pos.termEnd, 16);
   await setDoc(doc(db, 'committees', cid, 'committee_members', id), posDoc);
   return true;
@@ -4114,7 +4208,20 @@ async function executeCommitApiMutationToFirestore(
     return { committed: true, entity: 'bank_accounts' };
   }
 
-  // 8. Committee Positions
+  // 8. Committee Positions & Sadar/Secretary Leadership
+  if (path === '/api/committee/leadership' && method === 'PUT') {
+    if (Array.isArray(resObj.positions)) {
+      for (const pos of resObj.positions) {
+        if (pos?.id) {
+          await writeDirectCommitteePositionToFirestore(committee, pos, fbUser);
+        }
+      }
+    }
+    if (resObj.settings) {
+      await writeDirectSettingsToFirestore(committee, resObj.settings, fbUser);
+    }
+    return { committed: true, entity: 'committee_leadership' };
+  }
   if (path === '/api/committee' && method === 'POST') {
     if (resObj.previousPosition?.id) {
       await writeDirectCommitteePositionToFirestore(committee, resObj.previousPosition, fbUser);
@@ -4184,6 +4291,108 @@ async function executeCommitApiMutationToFirestore(
 
   return { committed: false, entity: 'other' };
 }
+
+/**
+ * Direct client-side Firestore recovery lookup for "Forgot Committee ID?"
+ * Searches authenticated user's owned committees, /admins/{uid}, and /users/{uid}.
+ */
+export async function recoverCommitteesFromFirestore(fbUser: FirebaseUser): Promise<
+  Array<{
+    committeeId: string;
+    storageCommitteeId?: string;
+    committeeName: string;
+    village: string;
+    role: string;
+    loginId: string;
+    fullName: string;
+    email?: string;
+    source: 'firestore';
+  }>
+> {
+  if (!fbUser) return [];
+  const results: Array<{
+    committeeId: string;
+    storageCommitteeId?: string;
+    committeeName: string;
+    village: string;
+    role: string;
+    loginId: string;
+    fullName: string;
+    email?: string;
+    source: 'firestore';
+  }> = [];
+  const seen = new Set<string>();
+  const add = (item: (typeof results)[number]) => {
+    const key = `${item.committeeId.toUpperCase()}::${item.loginId.toLowerCase()}::${item.role}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(item);
+  };
+
+  try {
+    const owned = await fetchOwnedCommitteesFromFirestore(fbUser);
+    for (const c of owned) {
+      add({
+        committeeId: String(c.committeeId || '').toUpperCase(),
+        storageCommitteeId: String(c.storageCommitteeId || c.committeeId || '').toUpperCase(),
+        committeeName: c.committeeName || 'Committee Workspace',
+        village: c.village || '',
+        role: 'owner',
+        loginId: c.ownerUniqueId || fbUser.email || '',
+        fullName: c.ownerName || fbUser.displayName || 'Committee Owner',
+        email: fbUser.email || undefined,
+        source: 'firestore',
+      });
+    }
+  } catch {
+    // Continue to check /admins and /users
+  }
+
+  try {
+    const [adminSnap, userSnap, legacySettingsSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', fbUser.uid)).catch(() => null),
+      getDoc(doc(db, 'users', fbUser.uid)).catch(() => null),
+      getDoc(doc(db, 'app_settings', 'default')).catch(() => null),
+    ]);
+    const legacySettings = legacySettingsSnap && legacySettingsSnap.exists() ? legacySettingsSnap.data() : null;
+    const activeLegacyCid = String(legacySettings?.activeCommitteeId || 'CMT-SGN-0001').toUpperCase();
+    const legacyName = String(legacySettings?.committeeName || 'Amanat Committee');
+
+    if (adminSnap && adminSnap.exists()) {
+      const a = adminSnap.data();
+      add({
+        committeeId: activeLegacyCid,
+        storageCommitteeId: 'CMT-SGN-0001',
+        committeeName: legacyName,
+        village: String(legacySettings?.committeeAddress || ''),
+        role: String(a.role || 'admin_main'),
+        loginId: String(a.email || fbUser.email || ''),
+        fullName: String(a.fullName || fbUser.displayName || 'Admin'),
+        email: fbUser.email || undefined,
+        source: 'firestore',
+      });
+    }
+    if (userSnap && userSnap.exists()) {
+      const u = userSnap.data();
+      add({
+        committeeId: activeLegacyCid,
+        storageCommitteeId: 'CMT-SGN-0001',
+        committeeName: legacyName,
+        village: String(legacySettings?.committeeAddress || ''),
+        role: String(u.role || 'member'),
+        loginId: String(u.memberCode || u.email || fbUser.email || ''),
+        fullName: String(u.displayName || fbUser.displayName || 'Member'),
+        email: fbUser.email || undefined,
+        source: 'firestore',
+      });
+    }
+  } catch {
+    // Ignore permission errors on legacy docs for tenant-only users
+  }
+
+  return results;
+}
+
 
 
 

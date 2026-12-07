@@ -1586,6 +1586,12 @@ export function getAppSettings() {
     defaultMonthlyContribution: Number(s.defaultMonthlyContribution || 500),
     hideMemberPhonesForMembers: s.hideMemberPhonesForMembers === 'true',
     allowMemberPhotoChange: s.allowMemberPhotoChange !== 'false',
+    sadarName: s.sadarName || '',
+    sadarPhone: s.sadarPhone || '',
+    sadarPhotoUrl: s.sadarPhotoUrl || '',
+    secretaryName: s.secretaryName || '',
+    secretaryPhone: s.secretaryPhone || '',
+    secretaryPhotoUrl: s.secretaryPhotoUrl || '',
     isDemoDataActive: s.isDemoDataActive === 'true',
     lastBackupAt: s.lastBackupAt || null,
   };
