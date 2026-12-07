@@ -1,4 +1,4 @@
-import { deleteApp, initializeApp } from 'firebase/app';
+import { deleteApp, getApps, initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
@@ -498,6 +498,7 @@ export interface ProvisionFirebaseAdminResult {
   email: string;
   role: 'admin_main' | 'admin_secondary' | 'committee_admin';
   authUserCreated: boolean;
+  existingAuthUser?: boolean;
   firestoreAssignedByFunction: boolean;
   resetEmailSent: boolean;
   dispatchedVia: 'cloud_function' | 'secondary_auth_app';
@@ -515,19 +516,42 @@ function generateStrongTemporaryPassword(): string {
 }
 
 /**
+ * Attempts Firebase Email/Password sign-in for an Admin or Member using their email
+ * so Render cold-start login recovery can verify their identity against Cloud Firestore.
+ */
+export async function trySignInFirebaseEmailPassword(
+  email: string,
+  password: string
+): Promise<{ user: FirebaseUser; idToken: string } | null> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || !cleanEmail.includes('@') || !password || password.length < 6) {
+    return null;
+  }
+  await firebasePersistenceReady;
+  try {
+    const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+    const idToken = await cred.user.getIdToken(true);
+    return { user: cred.user, idToken };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Creates a Firebase Authentication user for a newly appointed Admin without
- * interrupting the currently signed-in Owner's Firebase session.
+ * interrupting the currently signed-in Owner's Firebase session, using an isolated
+ * secondary Firebase App instance ('SecondaryAdminCreator') with inMemoryPersistence.
  *
- * 1) Tries the deployed Callable Cloud Function `createAdminAccount` first.
- * 2) Falls back to an isolated ephemeral secondary Firebase App instance using
- *    in-memory persistence so the Owner stays signed in on the primary app.
+ * - If the email already exists in Firebase Auth (`auth/email-already-in-use`), does NOT fail:
+ *   returns `existingAuthUser: true` so the Owner can still link that account as Admin in Firestore.
+ * - Only reports "Email/Password not enabled" on exact `auth/operation-not-allowed`.
+ * - Surfaces exact Firebase error code and message for all other errors.
  */
 export async function provisionFirebaseAuthAdminUser(
   params: ProvisionFirebaseAdminParams
 ): Promise<ProvisionFirebaseAdminResult> {
   const cleanName = String(params.fullName || '').trim().slice(0, 120);
   const cleanEmail = String(params.email || '').trim().toLowerCase().slice(0, 254);
-  const cleanPhone = String(params.phone || '').trim().slice(0, 24);
   const cleanRole = params.role;
 
   if (!cleanName || cleanName.length < 2) {
@@ -539,96 +563,66 @@ export async function provisionFirebaseAuthAdminUser(
   if (cleanEmail === PRIMARY_ADMIN_EMAIL.toLowerCase()) {
     throw new Error('The Primary Owner email cannot be created as a secondary Admin.');
   }
-  if (!auth.currentUser || !auth.currentUser.emailVerified) {
-    throw new Error('Please connect your verified Owner Firebase account before creating a Firebase Admin.');
+  if (!auth.currentUser) {
+    throw new Error('Please connect your Owner Firebase account before creating a Firebase Admin.');
   }
 
-  // 1) Prefer Callable Cloud Function when deployed
-  try {
-    const createAdminFn = httpsCallable<
-      ProvisionFirebaseAdminParams,
-      {
-        ok: boolean;
-        uid: string;
-        email: string;
-        role: 'admin_main' | 'admin_secondary' | 'committee_admin';
-        authUserCreated: boolean;
-        resetEmailSent: boolean;
-      }
-    >(functions, 'createAdminAccount');
-
-    const res = await createAdminFn({
-      fullName: cleanName,
-      email: cleanEmail,
-      phone: cleanPhone,
-      role: cleanRole,
-      initialPassword: params.initialPassword || undefined,
-      sendResetEmail: params.sendResetEmail !== false,
-    });
-
-    if (res.data?.ok && res.data?.uid) {
-      return {
-        uid: res.data.uid,
-        email: res.data.email || cleanEmail,
-        role: res.data.role || cleanRole,
-        authUserCreated: Boolean(res.data.authUserCreated),
-        firestoreAssignedByFunction: true,
-        resetEmailSent: Boolean(res.data.resetEmailSent),
-        dispatchedVia: 'cloud_function',
-      };
-    }
-  } catch (err: any) {
-    const code = String(err?.code || '');
-    if (
-      code === 'functions/permission-denied' ||
-      code === 'functions/invalid-argument' ||
-      code === 'functions/unauthenticated'
-    ) {
-      throw new Error(err?.message || 'Cloud Function rejected Admin creation.');
-    }
-    // Otherwise fall through to isolated secondary Firebase App client provisioning
-  }
-
-  // 2) Secondary isolated Firebase App with inMemoryPersistence (keeps Owner session untouched)
   const passwordToUse =
     params.initialPassword && params.initialPassword.length >= 8
       ? params.initialPassword
       : generateStrongTemporaryPassword();
 
-  const tempAppName = `admin-provisioner-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const secondaryApp = initializeApp(firebaseConfig, tempAppName);
+  // Clean up any leftover SecondaryAdminCreator app instance before creating a fresh isolated one
+  const SECONDARY_APP_NAME = 'SecondaryAdminCreator';
+  const existingSecondary = getApps().find((a) => a.name === SECONDARY_APP_NAME);
+  if (existingSecondary) {
+    try {
+      await deleteApp(existingSecondary);
+    } catch {
+      // Proceed even if prior app cleanup already ran
+    }
+  }
+
+  const secondaryApp = initializeApp(firebaseConfig, SECONDARY_APP_NAME);
   const secondaryAuth = getAuth(secondaryApp);
 
   let createdUid = '';
+  let authUserCreated = false;
+  let existingAuthUser = false;
+
   try {
     await setPersistence(secondaryAuth, inMemoryPersistence);
     const cred = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, passwordToUse);
     createdUid = cred.user.uid;
+    authUserCreated = true;
     try {
       await updateProfile(cred.user, { displayName: cleanName });
     } catch {
       // Non-fatal: Firestore profile stores authoritative fullName
     }
-    await signOut(secondaryAuth);
+    try {
+      await signOut(secondaryAuth);
+    } catch {
+      // Non-fatal cleanup
+    }
   } catch (err: any) {
     const code = String(err?.code || '');
     if (code === 'auth/email-already-in-use') {
+      // Do NOT fail when the Firebase Auth account already exists — link this user as Admin in Firestore!
+      existingAuthUser = true;
+      authUserCreated = false;
+    } else if (code === 'auth/operation-not-allowed') {
       throw new Error(
-        `A Firebase Auth account already exists for "${cleanEmail}". If this user already has a Firebase account, link their email via Edit Account or send them a Password Reset Email.`
+        '[auth/operation-not-allowed] Email/Password sign-in is disabled in Firebase Console. Enable it under Authentication → Sign-in method → Email/Password.'
       );
+    } else if (code === 'auth/weak-password') {
+      throw new Error('[auth/weak-password] Password is too weak. Please enter at least 8 characters.');
+    } else if (code === 'auth/invalid-email') {
+      throw new Error('[auth/invalid-email] The Admin email address format is invalid.');
+    } else {
+      const detail = err?.message || 'Failed to create Firebase Auth account for the new Admin.';
+      throw new Error(code ? `[${code}] ${detail}` : detail);
     }
-    if (code === 'auth/operation-not-allowed') {
-      throw new Error(
-        'Email/Password authentication is not enabled yet in Firebase Console. Enable it at Firebase Console → Authentication → Sign-in method → Email/Password, then try again.'
-      );
-    }
-    if (code === 'auth/weak-password') {
-      throw new Error('Password is too weak. Please enter a stronger password (at least 8 characters).');
-    }
-    if (code === 'auth/invalid-email') {
-      throw new Error('The Admin email address format is invalid.');
-    }
-    throw new Error(err?.message || 'Failed to create Firebase Auth account for the new Admin.');
   } finally {
     try {
       await deleteApp(secondaryApp);
@@ -651,7 +645,8 @@ export async function provisionFirebaseAuthAdminUser(
     uid: createdUid,
     email: cleanEmail,
     role: cleanRole,
-    authUserCreated: true,
+    authUserCreated,
+    existingAuthUser,
     firestoreAssignedByFunction: false,
     resetEmailSent,
     dispatchedVia: 'secondary_auth_app',

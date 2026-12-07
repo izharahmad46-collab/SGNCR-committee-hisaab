@@ -325,9 +325,170 @@ export async function ensureFirebaseUserProfile(
 }
 
 /**
- * Atomically assigns a newly created Firebase Auth user's Admin role in Firestore
- * by writing `/users/{uid}`, `/admins/{uid}`, and an immutable `/audit_logs/{id}`
- * entry under the currently signed-in Owner's verified session.
+ * Builds a deterministic, Firestore-safe document ID from an email when an existing
+ * Firebase Auth user's UID is not exposed to the client SDK.
+ */
+function buildDeterministicAdminDocId(email: string): string {
+  const slug = String(email || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 72);
+  return sanitizeId(`adm_${slug || 'user'}`);
+}
+
+/**
+ * Writes or updates a Committee Admin record directly in Cloud Firestore
+ * (`/committees/{storageCommitteeId}/admins/{adminId}` for tenant committees,
+ * and `/admins/{adminId}` when invoked by the verified Primary Owner on legacy).
+ */
+export async function writeDirectCommitteeAdminToFirestore(
+  committee: CommitteeProfile | null,
+  account: {
+    id: string;
+    username: string;
+    fullName: string;
+    email?: string | null;
+    firebaseEmail?: string | null;
+    firebaseUid?: string | null;
+    phone?: string | null;
+    role: string;
+    accountStatus?: string;
+    isActive?: boolean;
+  },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const cleanRole: 'admin_main' | 'admin_secondary' | 'committee_admin' =
+    account.role === 'admin_main'
+      ? 'admin_main'
+      : account.role === 'admin_secondary'
+      ? 'admin_secondary'
+      : 'committee_admin';
+  const cleanStatus: 'active' | 'suspended' | 'pending' =
+    account.accountStatus === 'suspended' || account.isActive === false
+      ? 'suspended'
+      : account.accountStatus === 'pending'
+      ? 'pending'
+      : 'active';
+  const cleanName = clip(account.fullName || 'Committee Admin', 120);
+  const cleanEmail = clip(account.firebaseEmail || account.email || (account.username?.includes('@') ? account.username : ''), 254).toLowerCase();
+  const cleanUsername = clip(account.username || cleanEmail || account.id, 64).padEnd(3, '_');
+  const cleanPhone = clip(account.phone || '', 32);
+  const adminDocId = sanitizeId(account.firebaseUid || account.id || buildDeterministicAdminDocId(cleanEmail || cleanUsername));
+
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+
+  if (!isLegacy && isValidCommitteeIdFormat(cid)) {
+    if (committee) {
+      await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+    }
+    const ref = doc(db, 'committees', cid, 'admins', adminDocId);
+    const existing = await getDoc(ref).catch(() => null);
+    if (existing && existing.exists()) {
+      const upd: Record<string, unknown> = {
+        fullName: cleanName.length >= 2 ? cleanName : 'Committee Admin',
+        role: cleanRole,
+        status: cleanStatus,
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanPhone) upd.phoneMasked = maskPhone(cleanPhone);
+      if (cleanEmail) upd.email = cleanEmail;
+      if (account.firebaseUid) upd.firebaseUid = clip(account.firebaseUid, 128);
+      await updateDoc(ref, upd);
+    } else {
+      const payload: Record<string, unknown> = {
+        id: adminDocId,
+        committeeId: cid,
+        ownerUid: fbUser.uid,
+        fullName: cleanName.length >= 2 ? cleanName : 'Committee Admin',
+        username: cleanUsername,
+        role: cleanRole,
+        status: cleanStatus,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanPhone) payload.phoneMasked = maskPhone(cleanPhone);
+      if (cleanEmail) payload.email = cleanEmail;
+      if (account.firebaseUid) payload.firebaseUid = clip(account.firebaseUid, 128);
+      await setDoc(ref, payload);
+    }
+    return true;
+  }
+
+  // Legacy Primary Owner committee: sync into root /admins/{adminDocId} if Primary Owner
+  if (isLegacy && fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser) && cleanEmail) {
+    const ref = doc(db, 'admins', adminDocId);
+    const existing = await getDoc(ref).catch(() => null);
+    if (existing && existing.exists()) {
+      await updateDoc(ref, {
+        fullName: cleanName,
+        role: cleanRole,
+        ...(cleanPhone ? { phone: clip(cleanPhone, 24) } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      let nextSlot = 2;
+      try {
+        const adminsSnap = await getDocs(collection(db, 'admins'));
+        const usedSlots = new Set<number>();
+        adminsSnap.forEach((docSnap) => {
+          const s = Number(docSnap.data()?.slot || 0);
+          if (s >= 1 && s <= 20) usedSlots.add(s);
+        });
+        while (usedSlots.has(nextSlot) && nextSlot < 20) nextSlot += 1;
+      } catch {
+        nextSlot = 2;
+      }
+      const adminPayload: Record<string, unknown> = {
+        uid: adminDocId,
+        email: cleanEmail,
+        fullName: cleanName,
+        role: cleanRole,
+        slot: nextSlot,
+        assignedByUid: fbUser.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanPhone) adminPayload.phone = clip(cleanPhone, 24);
+      await setDoc(ref, adminPayload);
+    }
+    return true;
+  }
+
+  return false;
+}
+
+export async function deleteDirectCommitteeAdminInFirestore(
+  committee: CommitteeProfile | null,
+  adminId: string,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Firebase Cloud session is not connected.');
+  }
+  const cleanId = sanitizeId(adminId);
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  if (!isLegacy && isValidCommitteeIdFormat(cid)) {
+    await deleteDoc(doc(db, 'committees', cid, 'admins', cleanId)).catch(() => {});
+    return true;
+  }
+  if (isLegacy && fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser)) {
+    await deleteDoc(doc(db, 'admins', cleanId)).catch(() => {});
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Assigns a newly created or existing Firebase Auth user's Admin role in Firestore:
+ * - For tenant committees: writes `/committees/{committeeId}/admins/{adminDocId}`
+ * - For Primary Owner: ALSO writes `/users/{uid}`, `/admins/{uid}`, and `/audit_logs/{id}`
+ * Works cleanly for both Google-verified Owners and Email/Password tenant Owners, and handles
+ * existing Firebase Auth users (`existingAuthUser: true`) without failing.
  */
 export async function assignFirestoreAdminRole(params: {
   uid: string;
@@ -336,98 +497,147 @@ export async function assignFirestoreAdminRole(params: {
   phone?: string;
   role: 'admin_main' | 'admin_secondary' | 'committee_admin';
   assignedByName?: string;
-}): Promise<{ slot: number; auditLogId: string }> {
+  committee?: CommitteeProfile | null;
+  existingAuthUser?: boolean;
+}): Promise<{ slot: number; auditLogId: string; adminDocId: string }> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified || !isPrimaryFirebaseAdmin(fbUser)) {
-    throw new Error('Only the verified Primary App Owner can assign Admin roles in Firestore.');
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    throw new Error('Please sign in with your Committee Owner Firebase account before assigning Admin roles in Firestore.');
   }
 
-  const targetUid = sanitizeId(params.uid);
   const cleanEmail = clip(params.email, 254).toLowerCase();
   const cleanName = clip(params.fullName, 120);
   const cleanPhone = clip(params.phone || '', 24);
   const cleanRole: 'admin_main' | 'admin_secondary' | 'committee_admin' =
     params.role === 'admin_main' || params.role === 'admin_secondary' ? params.role : 'committee_admin';
 
-  // Determine next available slot (2..20) in /admins
-  let nextSlot = 2;
-  try {
-    const adminsSnap = await getDocs(collection(db, 'admins'));
-    const usedSlots = new Set<number>();
-    adminsSnap.forEach((docSnap) => {
-      const s = Number(docSnap.data()?.slot || 0);
-      if (s >= 1 && s <= 20) usedSlots.add(s);
-    });
-    while (usedSlots.has(nextSlot) && nextSlot < 20) {
-      nextSlot += 1;
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, 'admins');
-  }
-
-  const triggeredAt = new Date().toISOString();
+  const targetUid = params.uid ? sanitizeId(params.uid) : buildDeterministicAdminDocId(cleanEmail);
+  const { cid, isLegacy } = resolveCommitteeScope(params.committee || null);
   const auditLogId = sanitizeId(`aud_admin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
 
-  const userPayload: Record<string, unknown> = {
-    uid: targetUid,
-    email: cleanEmail,
-    displayName: cleanName,
-    role: cleanRole,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-  if (cleanPhone) {
-    userPayload.phone = cleanPhone;
-  }
-
-  const adminPayload: Record<string, unknown> = {
-    uid: targetUid,
-    email: cleanEmail,
-    fullName: cleanName,
-    role: cleanRole,
-    slot: nextSlot,
-    assignedByUid: fbUser.uid,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-  if (cleanPhone) {
-    adminPayload.phone = cleanPhone;
-  }
-
-  const auditPayload: Record<string, unknown> = {
-    id: auditLogId,
-    timestamp: triggeredAt,
-    adminId: clip(fbUser.uid, 128),
-    adminName: clip(params.assignedByName || fbUser.displayName || fbUser.email || 'App Owner', 120),
-    action: 'OWNER_FIREBASE_ADMIN_PROVISIONED',
-    entityType: 'admins',
-    entityId: targetUid,
-    reason: clip(`Owner created Firebase Auth Admin (${cleanEmail}) and assigned Firestore role ${cleanRole}`, 500),
-    afterData: clip(
-      JSON.stringify({
-        uid: targetUid,
-        email: cleanEmail,
+  // 1) Always save inside `/committees/{storageCommitteeId}/admins/{targetUid}` for tenant committees
+  if (!isLegacy && isValidCommitteeIdFormat(cid)) {
+    await writeDirectCommitteeAdminToFirestore(
+      params.committee || null,
+      {
+        id: targetUid,
+        username: cleanEmail,
         fullName: cleanName,
+        email: cleanEmail,
+        firebaseEmail: cleanEmail,
+        firebaseUid: params.uid || undefined,
         phone: cleanPhone,
         role: cleanRole,
-        slot: nextSlot,
-        assignedByUid: fbUser.uid,
-      }),
-      4000
-    ),
-    createdAt: serverTimestamp(),
-  };
-
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'users', targetUid), userPayload);
-    batch.set(doc(db, 'admins', targetUid), adminPayload);
-    batch.set(doc(db, 'audit_logs', auditLogId), auditPayload);
-    await batch.commit();
-    return { slot: nextSlot, auditLogId };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${targetUid},admins/${targetUid}`);
+        accountStatus: 'active',
+        isActive: true,
+      },
+      fbUser
+    );
   }
+
+  // 2) For Primary Owner (Google-verified), ALSO persist in root `/users/{uid}`, `/admins/{uid}`, and `/audit_logs/{id}`
+  let nextSlot = 2;
+  if (fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser)) {
+    try {
+      const adminsSnap = await getDocs(collection(db, 'admins'));
+      const usedSlots = new Set<number>();
+      adminsSnap.forEach((docSnap) => {
+        const s = Number(docSnap.data()?.slot || 0);
+        if (s >= 1 && s <= 20) usedSlots.add(s);
+      });
+      while (usedSlots.has(nextSlot) && nextSlot < 20) {
+        nextSlot += 1;
+      }
+    } catch {
+      nextSlot = 2;
+    }
+
+    const triggeredAt = new Date().toISOString();
+    const existingUserSnap = await getDoc(doc(db, 'users', targetUid)).catch(() => null);
+    const existingAdminSnap = await getDoc(doc(db, 'admins', targetUid)).catch(() => null);
+
+    const auditPayload: Record<string, unknown> = {
+      id: auditLogId,
+      timestamp: triggeredAt,
+      adminId: clip(fbUser.uid, 128),
+      adminName: clip(params.assignedByName || fbUser.displayName || fbUser.email || 'App Owner', 120),
+      action: params.existingAuthUser ? 'OWNER_FIREBASE_ADMIN_LINKED' : 'OWNER_FIREBASE_ADMIN_PROVISIONED',
+      entityType: 'admins',
+      entityId: targetUid,
+      reason: clip(
+        `Owner ${params.existingAuthUser ? 'linked existing' : 'created'} Firebase Auth Admin (${cleanEmail}) and assigned Firestore role ${cleanRole}`,
+        500
+      ),
+      afterData: clip(
+        JSON.stringify({
+          uid: targetUid,
+          email: cleanEmail,
+          fullName: cleanName,
+          phone: cleanPhone,
+          role: cleanRole,
+          slot: nextSlot,
+          committeeId: cid,
+          assignedByUid: fbUser.uid,
+        }),
+        4000
+      ),
+      createdAt: serverTimestamp(),
+    };
+
+    try {
+      const batch = writeBatch(db);
+      if (existingUserSnap && existingUserSnap.exists()) {
+        batch.update(doc(db, 'users', targetUid), {
+          displayName: cleanName,
+          role: cleanRole,
+          ...(cleanPhone ? { phone: cleanPhone } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const userPayload: Record<string, unknown> = {
+          uid: targetUid,
+          email: cleanEmail,
+          displayName: cleanName,
+          role: cleanRole,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (cleanPhone) userPayload.phone = cleanPhone;
+        batch.set(doc(db, 'users', targetUid), userPayload);
+      }
+
+      if (existingAdminSnap && existingAdminSnap.exists()) {
+        batch.update(doc(db, 'admins', targetUid), {
+          fullName: cleanName,
+          role: cleanRole,
+          ...(cleanPhone ? { phone: cleanPhone } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const adminPayload: Record<string, unknown> = {
+          uid: targetUid,
+          email: cleanEmail,
+          fullName: cleanName,
+          role: cleanRole,
+          slot: nextSlot,
+          assignedByUid: fbUser.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (cleanPhone) adminPayload.phone = cleanPhone;
+        batch.set(doc(db, 'admins', targetUid), adminPayload);
+      }
+
+      batch.set(doc(db, 'audit_logs', auditLogId), auditPayload);
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `users/${targetUid},admins/${targetUid}`);
+    }
+  } else if (isLegacy) {
+    throw new Error('Only the verified Primary App Owner can assign Admin roles on the default committee.');
+  }
+
+  return { slot: nextSlot, auditLogId, adminDocId: targetUid };
 }
 
 export async function syncCommitteeLedgerToFirestore(
@@ -1043,27 +1253,105 @@ export function subscribeToFirestoreUpdates(
     return () => {};
   }
 
-  const targetRef = isLegacy
-    ? doc(db, 'app_settings', 'default')
-    : doc(db, 'committees', cid, 'settings', 'default');
-
-  let initialSkipped = false;
-  return onSnapshot(
-    targetRef,
-    (snap) => {
-      if (!initialSkipped) {
-        initialSkipped = true;
-        return;
-      }
-      if (snap.exists()) {
-        onChange();
-      }
-    },
-    (error) => {
-      // Never crash the app or clear existing UI state on transient offline/permission listener errors
-      console.warn('[FirestoreListener] Non-fatal listener warning:', error?.message || error);
+  let debounceTimer: number | null = null;
+  const triggerDebounced = () => {
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
     }
-  );
+    debounceTimer = window.setTimeout(() => {
+      debounceTimer = null;
+      onChange();
+    }, 450);
+  };
+
+  const unsubs: Unsubscribe[] = [];
+
+  const attachDocListener = (ref: ReturnType<typeof doc>) => {
+    let initialSkipped = false;
+    unsubs.push(
+      onSnapshot(
+        ref,
+        (snap) => {
+          if (!initialSkipped) {
+            initialSkipped = true;
+            return;
+          }
+          if (snap.exists()) {
+            triggerDebounced();
+          }
+        },
+        (error) => {
+          console.warn('[FirestoreListener] Non-fatal doc listener warning:', error?.message || error);
+        }
+      )
+    );
+  };
+
+  const attachQueryListener = (q: ReturnType<typeof query>) => {
+    let initialSkipped = false;
+    unsubs.push(
+      onSnapshot(
+        q,
+        () => {
+          if (!initialSkipped) {
+            initialSkipped = true;
+            return;
+          }
+          triggerDebounced();
+        },
+        (error) => {
+          console.warn('[FirestoreListener] Non-fatal collection listener warning:', error?.message || error);
+        }
+      )
+    );
+  };
+
+  if (isLegacy) {
+    attachDocListener(doc(db, 'app_settings', 'default'));
+    attachQueryListener(query(collection(db, 'transactions'), limit(50)));
+    attachQueryListener(query(collection(db, 'members'), limit(200)));
+    attachQueryListener(query(collection(db, 'funds'), limit(50)));
+  } else {
+    attachDocListener(doc(db, 'committees', cid, 'settings', 'default'));
+    attachQueryListener(
+      query(
+        collection(db, 'committees', cid, 'transactions'),
+        where('ownerUid', '==', fbUser.uid),
+        where('committeeId', '==', cid),
+        limit(50)
+      )
+    );
+    attachQueryListener(
+      query(
+        collection(db, 'committees', cid, 'members'),
+        where('ownerUid', '==', fbUser.uid),
+        where('committeeId', '==', cid),
+        limit(200)
+      )
+    );
+    attachQueryListener(
+      query(
+        collection(db, 'committees', cid, 'funds'),
+        where('ownerUid', '==', fbUser.uid),
+        where('committeeId', '==', cid),
+        limit(50)
+      )
+    );
+  }
+
+  return () => {
+    if (debounceTimer !== null) {
+      window.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    for (const u of unsubs) {
+      try {
+        u();
+      } catch {
+        // Ignore individual listener cleanup error
+      }
+    }
+  };
 }
 
 export async function syncPaymentSubmissionToFirestore(sub: {
@@ -2053,6 +2341,7 @@ export interface FirestoreHydrationSnapshot {
   closings: Array<Record<string, unknown>>;
   meetings?: Array<Record<string, unknown>>;
   marriageFund?: Array<Record<string, unknown>>;
+  admins?: Array<Record<string, unknown>>;
   loadError?: string | null;
   failedCollections?: string[];
   partialError?: boolean;
@@ -2459,6 +2748,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         closingsSnap,
         meetingsSnap,
         marriageSnap,
+        adminsSnap,
       ] = await Promise.all([
         safeFetch('app_settings', () => getDoc(doc(db, 'app_settings', 'default')), failed, errorMessages),
         safeFetch('funds', () => getDocs(collection(db, 'funds')), failed, errorMessages),
@@ -2476,6 +2766,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
           errorMessages
         ),
         safeFetch('marriage_fund', () => getDocs(collection(db, 'marriage_fund')), failed, errorMessages),
+        safeFetch('admins', () => getDocs(collection(db, 'admins')), failed, errorMessages),
       ]);
 
       const settings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
@@ -2489,6 +2780,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
       const meetings = meetingsSnap ? meetingsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
       const marriageFund = marriageSnap ? marriageSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const admins = adminsSnap ? adminsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
 
       const hasData =
         members.length > 0 ||
@@ -2499,6 +2791,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         bankAccounts.length > 0 ||
         meetings.length > 0 ||
         marriageFund.length > 0 ||
+        admins.length > 0 ||
         funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
       const coreFailed = ['funds', 'members', 'transactions'].some((k) => failed.includes(k));
@@ -2522,6 +2815,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
           closings,
           meetings,
           marriageFund,
+          admins,
           loadError,
           failedCollections: failed,
           partialError: failed.length > 0,
@@ -2552,6 +2846,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       closingsSnap,
       meetingsSnap,
       marriageSnap,
+      adminsSnap,
     ] = await Promise.all([
       safeFetch('settings', () => getDoc(doc(db, 'committees', cid, 'settings', 'default')), failed, errorMessages),
       safeFetch('funds', () => getDocs(tenantQuery('funds')), failed, errorMessages),
@@ -2569,6 +2864,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         errorMessages
       ),
       safeFetch('marriage_fund', () => getDocs(tenantQuery('marriage_fund')), failed, errorMessages),
+      safeFetch('admins', () => getDocs(tenantQuery('admins')), failed, errorMessages),
     ]);
 
     const rawSettings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
@@ -2630,6 +2926,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
     const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
     const meetings = meetingsSnap ? meetingsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
     const marriageFund = marriageSnap ? marriageSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+    const admins = adminsSnap ? adminsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
 
     const hasData =
       members.length > 0 ||
@@ -2640,6 +2937,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       bankAccounts.length > 0 ||
       meetings.length > 0 ||
       marriageFund.length > 0 ||
+      admins.length > 0 ||
       funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
     const coreFailed = ['funds', 'members', 'transactions'].some((k) => failed.includes(k));
@@ -2663,6 +2961,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         closings,
         meetings,
         marriageFund,
+        admins,
         loadError,
         failedCollections: failed,
         partialError: failed.length > 0,
@@ -4058,6 +4357,8 @@ export function isCloudDataMutationPath(method: string, path: string): boolean {
     path.startsWith('/api/funds') ||
     path.startsWith('/api/members') ||
     path.startsWith('/api/admin/members/') ||
+    path.startsWith('/api/admin/roles/') ||
+    path.startsWith('/api/owner/accounts') ||
     path.startsWith('/api/transactions') ||
     path.startsWith('/api/salaries') ||
     path.startsWith('/api/banks') ||
@@ -4328,7 +4629,162 @@ async function executeCommitApiMutationToFirestore(
     return { committed: true, entity: 'committee_profile' };
   }
 
+  // 14. Owner Control Panel Accounts & Admin Role Promotions/Revocations
+  if (path.startsWith('/api/owner/accounts')) {
+    if (method === 'DELETE') {
+      const targetId = path.split('/').pop() || '';
+      if (targetId) {
+        await deleteDirectCommitteeAdminInFirestore(committee, targetId, fbUser).catch(() => {});
+      }
+      return { committed: true, entity: 'committee_admins' };
+    }
+    const acct = resObj.account || resObj.user;
+    if (acct && acct.id) {
+      const roleStr = String(acct.role || '');
+      if (roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin') {
+        await writeDirectCommitteeAdminToFirestore(committee, acct, fbUser);
+        return { committed: true, entity: 'committee_admins' };
+      }
+      if (resObj.member?.id) {
+        await writeDirectMemberToFirestore(committee, resObj.member, fbUser);
+        return { committed: true, entity: 'members' };
+      }
+    }
+  }
+  if (path.startsWith('/api/admin/roles/')) {
+    const acct = resObj.account || resObj.user;
+    if (acct && acct.id) {
+      const roleStr = String(acct.role || '');
+      if (roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin') {
+        await writeDirectCommitteeAdminToFirestore(committee, acct, fbUser);
+        return { committed: true, entity: 'committee_admins' };
+      } else {
+        await deleteDirectCommitteeAdminInFirestore(committee, String(acct.id), fbUser).catch(() => {});
+        return { committed: true, entity: 'committee_admins' };
+      }
+    }
+  }
+
   return { committed: false, entity: 'other' };
+}
+
+/**
+ * Resolves a committee's profile and the signed-in Admin/Member's Firestore access record
+ * directly from Cloud Firestore so Render cold-start/sleep NEVER causes false login errors.
+ */
+export async function lookupCommitteeAccessFromFirestore(
+  committeeId: string,
+  fbUser: FirebaseUser
+): Promise<{
+  committeeBootstrap?: Record<string, unknown>;
+  userBootstrap?: { role: string; fullName: string; email: string; username?: string; phone?: string };
+} | null> {
+  const cleanCid = String(committeeId || '').trim().toUpperCase();
+  if (!cleanCid || !fbUser) return null;
+
+  let storageCid = cleanCid;
+  try {
+    const regSnap = await getDoc(doc(db, 'committee_id_registry', cleanCid));
+    if (regSnap.exists()) {
+      const regData = regSnap.data();
+      if (regData?.storageCommitteeId) {
+        storageCid = String(regData.storageCommitteeId).trim().toUpperCase();
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to cleanCid
+  }
+
+  let committeeBootstrap: Record<string, unknown> | undefined;
+  let userBootstrap: { role: string; fullName: string; email: string; username?: string; phone?: string } | undefined;
+
+  if (storageCid === 'CMT-SGN-0001') {
+    const [adminSnap, userSnap, settingsSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', fbUser.uid)).catch(() => null),
+      getDoc(doc(db, 'users', fbUser.uid)).catch(() => null),
+      getDoc(doc(db, 'app_settings', 'default')).catch(() => null),
+    ]);
+    if (settingsSnap && settingsSnap.exists()) {
+      const s = settingsSnap.data();
+      committeeBootstrap = {
+        committeeId: cleanCid,
+        activeCommitteeId: cleanCid,
+        storageCommitteeId: 'CMT-SGN-0001',
+        committeeName: s.committeeName || 'Amanat Committee',
+        address: s.committeeAddress || '',
+        isLegacy: true,
+      };
+    }
+    if (adminSnap && adminSnap.exists()) {
+      const a = adminSnap.data();
+      userBootstrap = {
+        role: String(a.role || 'admin_main'),
+        fullName: String(a.fullName || fbUser.displayName || 'Committee Admin'),
+        email: String(a.email || fbUser.email || ''),
+        phone: String(a.phone || ''),
+      };
+    } else if (userSnap && userSnap.exists()) {
+      const u = userSnap.data();
+      userBootstrap = {
+        role: String(u.role || 'member'),
+        fullName: String(u.displayName || fbUser.displayName || 'Committee Member'),
+        email: String(u.email || fbUser.email || ''),
+        username: String(u.memberCode || u.email || ''),
+        phone: String(u.phone || ''),
+      };
+    }
+    return committeeBootstrap || userBootstrap ? { committeeBootstrap, userBootstrap } : null;
+  }
+
+  const emailDocId = fbUser.email ? buildDeterministicAdminDocId(fbUser.email) : '';
+  const [cmtSnap, adminByUidSnap, adminByEmailSnap, profileSnap] = await Promise.all([
+    getDoc(doc(db, 'committees', storageCid)).catch(() => null),
+    getDoc(doc(db, 'committees', storageCid, 'admins', fbUser.uid)).catch(() => null),
+    emailDocId ? getDoc(doc(db, 'committees', storageCid, 'admins', emailDocId)).catch(() => null) : Promise.resolve(null),
+    getDoc(doc(db, 'committees', storageCid, 'user_profiles', fbUser.uid)).catch(() => null),
+  ]);
+
+  if (cmtSnap && cmtSnap.exists()) {
+    committeeBootstrap = {
+      ...cmtSnap.data(),
+      committeeId: cleanCid,
+      activeCommitteeId: cleanCid,
+      storageCommitteeId: storageCid,
+    };
+  }
+
+  const activeAdminSnap =
+    adminByUidSnap && adminByUidSnap.exists()
+      ? adminByUidSnap
+      : adminByEmailSnap && adminByEmailSnap.exists()
+      ? adminByEmailSnap
+      : null;
+
+  if (activeAdminSnap) {
+    const a = activeAdminSnap.data();
+    if (a.status !== 'suspended') {
+      userBootstrap = {
+        role: String(a.role || 'committee_admin'),
+        fullName: String(a.fullName || fbUser.displayName || 'Committee Admin'),
+        email: String(a.email || fbUser.email || ''),
+        username: String(a.username || a.email || fbUser.email || ''),
+        phone: String(a.phoneMasked || ''),
+      };
+    }
+  } else if (profileSnap && profileSnap.exists()) {
+    const p = profileSnap.data();
+    if (p.accountStatus !== 'suspended' && p.accountStatus !== 'inactive') {
+      userBootstrap = {
+        role: String(p.role || 'member'),
+        fullName: String(p.fullName || fbUser.displayName || 'Committee Member'),
+        email: String(fbUser.email || ''),
+        username: String(p.memberCode || fbUser.email || ''),
+        phone: String(p.phone || ''),
+      };
+    }
+  }
+
+  return committeeBootstrap || userBootstrap ? { committeeBootstrap, userBootstrap } : null;
 }
 
 /**

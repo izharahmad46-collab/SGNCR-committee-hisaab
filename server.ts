@@ -471,6 +471,101 @@ async function fetchOwnedCommitteesFromFirestoreRest(
   }
 }
 
+function buildDeterministicAdminDocIdServer(email: string): string {
+  const slug = String(email || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 72);
+  return `adm_${slug || 'user'}`;
+}
+
+async function verifyFirestoreMemberOrAdminAccessRest(params: {
+  storageCommitteeId: string;
+  idToken: string;
+  uid: string;
+  email: string;
+}): Promise<{
+  role: 'admin_main' | 'admin_secondary' | 'committee_admin' | 'member';
+  fullName: string;
+  email: string;
+  username: string;
+  phone: string;
+} | null> {
+  const { storageCommitteeId, idToken, uid, email } = params;
+  if (!storageCommitteeId || !idToken || !uid) return null;
+  const cleanEmail = String(email || '').trim().toLowerCase();
+
+  if (storageCommitteeId === LEGACY_COMMITTEE_ID) {
+    const [adminDoc, userDoc] = await Promise.all([
+      fetchFirestoreDocRest(`admins/${uid}`, idToken),
+      fetchFirestoreDocRest(`users/${uid}`, idToken),
+    ]);
+    if (adminDoc && adminDoc.role) {
+      const r = String(adminDoc.role);
+      const role =
+        r === 'admin_main' || r === 'admin_secondary' || r === 'committee_admin' ? r : 'admin_main';
+      return {
+        role,
+        fullName: String(adminDoc.fullName || cleanEmail || 'Committee Admin').slice(0, 120),
+        email: String(adminDoc.email || cleanEmail).toLowerCase(),
+        username: String(adminDoc.email || cleanEmail || uid).slice(0, 64),
+        phone: String(adminDoc.phone || '').slice(0, 24),
+      };
+    }
+    if (userDoc && userDoc.role && userDoc.role !== 'owner') {
+      const r = String(userDoc.role);
+      const role =
+        r === 'admin_main' || r === 'admin_secondary' || r === 'committee_admin' ? r : 'member';
+      return {
+        role,
+        fullName: String(userDoc.displayName || cleanEmail || 'Committee Member').slice(0, 120),
+        email: String(userDoc.email || cleanEmail).toLowerCase(),
+        username: String(userDoc.memberCode || userDoc.email || cleanEmail || uid).slice(0, 64),
+        phone: String(userDoc.phone || '').slice(0, 24),
+      };
+    }
+    return null;
+  }
+
+  const emailDocId = cleanEmail ? buildDeterministicAdminDocIdServer(cleanEmail) : '';
+  const [adminByUid, adminByEmail, profileDoc] = await Promise.all([
+    fetchFirestoreDocRest(`committees/${storageCommitteeId}/admins/${uid}`, idToken),
+    emailDocId ? fetchFirestoreDocRest(`committees/${storageCommitteeId}/admins/${emailDocId}`, idToken) : Promise.resolve(null),
+    fetchFirestoreDocRest(`committees/${storageCommitteeId}/user_profiles/${uid}`, idToken),
+  ]);
+
+  const activeAdmin = adminByUid || adminByEmail;
+  if (activeAdmin && activeAdmin.status !== 'suspended') {
+    const r = String(activeAdmin.role || 'committee_admin');
+    const role =
+      r === 'admin_main' || r === 'admin_secondary' || r === 'committee_admin' ? r : 'committee_admin';
+    return {
+      role,
+      fullName: String(activeAdmin.fullName || cleanEmail || 'Committee Admin').slice(0, 120),
+      email: String(activeAdmin.email || cleanEmail).toLowerCase(),
+      username: String(activeAdmin.username || activeAdmin.email || cleanEmail || uid).slice(0, 64),
+      phone: String(activeAdmin.phoneMasked || '').slice(0, 24),
+    };
+  }
+
+  if (profileDoc && profileDoc.accountStatus !== 'suspended' && profileDoc.accountStatus !== 'inactive') {
+    const r = String(profileDoc.role || 'member');
+    const role =
+      r === 'admin_main' || r === 'admin_secondary' || r === 'committee_admin' ? r : 'member';
+    return {
+      role,
+      fullName: String(profileDoc.fullName || cleanEmail || 'Committee Member').slice(0, 120),
+      email: cleanEmail,
+      username: String(profileDoc.memberCode || cleanEmail || uid).slice(0, 64),
+      phone: String(profileDoc.phone || '').slice(0, 24),
+    };
+  }
+
+  return null;
+}
+
 function isSafePhotoOrLogoUrl(raw: unknown): string {
   const str = String(raw || '').trim();
   if (!str) return '';
@@ -492,14 +587,23 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
   verifiedEmailVerified: boolean;
   verifiedDisplayName: string;
   overridePasswordPlain?: string;
+  allowNonOwnerMemberRestore?: boolean;
 }): CommitteeRegistryRecord | null {
-  const { boot, verifiedUid, verifiedEmail, verifiedEmailVerified, verifiedDisplayName, overridePasswordPlain } = params;
+  const {
+    boot,
+    verifiedUid,
+    verifiedEmail,
+    verifiedEmailVerified,
+    verifiedDisplayName,
+    overridePasswordPlain,
+    allowNonOwnerMemberRestore,
+  } = params;
   if (!boot || typeof boot !== 'object') return null;
   const bootCid = normalizeCommitteeId(String(boot.activeCommitteeId || boot.committeeId || ''));
   const bootStorageCid = normalizeCommitteeId(String(boot.storageCommitteeId || boot.committeeId || bootCid));
   const bootOwnerUid = String(boot.ownerUid || '').trim();
   if (!isValidCommitteeId(bootCid)) return null;
-  if (bootOwnerUid && bootOwnerUid !== verifiedUid) return null;
+  if (!allowNonOwnerMemberRestore && bootOwnerUid && bootOwnerUid !== verifiedUid) return null;
 
   // Handle legacy committee (or renamed legacy committee like SGNCR -> CMT-SGN-0001)
   if (bootStorageCid === LEGACY_COMMITTEE_ID) {
@@ -509,14 +613,13 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
     if (
       bootCid !== legacyRec.committeeId &&
       CUSTOM_COMMITTEE_ID_REGEX.test(bootCid) &&
-      verifiedEmail === PRIMARY_OWNER_EMAIL &&
-      verifiedEmailVerified
+      (allowNonOwnerMemberRestore || (verifiedEmail === PRIMARY_OWNER_EMAIL && verifiedEmailVerified))
     ) {
       try {
         activeRec = renameCommitteeIdInRegistry({
           currentCommitteeId: legacyRec.committeeId,
           newCommitteeId: bootCid,
-          ownerUid: verifiedUid,
+          ownerUid: bootOwnerUid || verifiedUid,
         }).committee;
       } catch {
         activeRec = legacyRec;
@@ -526,7 +629,7 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
   }
 
   if (bootCid === LEGACY_COMMITTEE_ID) return null;
-  if (bootOwnerUid && bootOwnerUid !== verifiedUid) return null;
+  if (!allowNonOwnerMemberRestore && bootOwnerUid && bootOwnerUid !== verifiedUid) return null;
 
   const existing = getCommitteeById(bootCid) || getCommitteeByStorageId(bootStorageCid);
   if (existing) {
@@ -536,13 +639,13 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
         activeRec = renameCommitteeIdInRegistry({
           currentCommitteeId: existing.committeeId,
           newCommitteeId: bootCid,
-          ownerUid: verifiedUid,
+          ownerUid: bootOwnerUid || verifiedUid,
         }).committee;
       } catch {
         activeRec = existing;
       }
     }
-    if (overridePasswordPlain && overridePasswordPlain.length >= 6) {
+    if (!allowNonOwnerMemberRestore && overridePasswordPlain && overridePasswordPlain.length >= 6) {
       runWithCommitteeDb(activeRec.committeeId, () => {
         const ownerRow = db.prepare(`SELECT id FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
         if (ownerRow) {
@@ -555,7 +658,10 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
     return activeRec;
   }
 
-  const cleanName = String(boot.committeeName || `${verifiedDisplayName}'s Committee`).trim().slice(0, 200);
+  const effectiveOwnerUid = allowNonOwnerMemberRestore && bootOwnerUid ? bootOwnerUid : verifiedUid;
+  const effectiveOwnerName = String(boot.ownerName || (allowNonOwnerMemberRestore ? 'Committee Owner' : verifiedDisplayName)).trim().slice(0, 120);
+  const effectiveOwnerEmail = String(boot.ownerEmail || (allowNonOwnerMemberRestore ? '' : verifiedEmail)).trim().toLowerCase().slice(0, 254);
+  const cleanName = String(boot.committeeName || `${effectiveOwnerName}'s Committee`).trim().slice(0, 200);
   const cleanVillage = String(boot.village || 'Committee Workspace').trim().slice(0, 160);
   const cleanAddress = String(boot.address || 'Synced from Firebase Cloud Firestore').trim().slice(0, 300);
   const cleanLogo = isSafePhotoOrLogoUrl(boot.logoUrl) || '/assets/amanat-logo.png';
@@ -563,10 +669,10 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
   const candidateOwnerId =
     OWNER_UNIQUE_ID_REGEX.test(rawOwnerUniqueId) && isOwnerUniqueIdAvailable(rawOwnerUniqueId)
       ? rawOwnerUniqueId
-      : generateSuggestedOwnerId(verifiedDisplayName);
+      : generateSuggestedOwnerId(effectiveOwnerName);
 
   const passwordHash = bcrypt.hashSync(
-    overridePasswordPlain && overridePasswordPlain.length >= 6
+    !allowNonOwnerMemberRestore && overridePasswordPlain && overridePasswordPlain.length >= 6
       ? overridePasswordPlain
       : crypto.randomBytes(24).toString('hex'),
     10
@@ -579,11 +685,11 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
     village: cleanVillage,
     address: cleanAddress,
     logoUrl: cleanLogo,
-    ownerName: String(boot.ownerName || verifiedDisplayName).trim().slice(0, 120),
+    ownerName: effectiveOwnerName,
     ownerMobile: String(boot.ownerMobile || '').trim().slice(0, 24),
     ownerUniqueId: candidateOwnerId,
-    ownerEmail: verifiedEmail,
-    ownerUid: verifiedUid,
+    ownerEmail: effectiveOwnerEmail,
+    ownerUid: effectiveOwnerUid,
     passwordHash,
   });
   return restored.committee;
@@ -1478,6 +1584,8 @@ app.post('/api/auth/login', async (req, res) => {
 
   let targetCommittee: CommitteeRegistryRecord | null = null;
 
+  let verifiedCloudMemberAccess: Awaited<ReturnType<typeof verifyFirestoreMemberOrAdminAccessRest>> = null;
+
   // CASE A: Owner left Committee ID blank -> auto-detect from local registry OR Firebase Cloud Firestore
   if (!requestedCommitteeId && isOwnerLoginMode) {
     targetCommittee =
@@ -1595,6 +1703,18 @@ app.post('/api/auth/login', async (req, res) => {
 
       // If still missing and client passed a verified Firebase token, pull committee profile directly from Firestore REST / bootstrap
       if (!targetCommittee && verifiedFirebase) {
+        const storageLookupId = cloudRes?.storageCommitteeId || requestedCommitteeId;
+
+        // First check if this Firebase user is an active Admin or Member of this committee in Cloud Firestore
+        if (!isOwnerLoginMode && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+          verifiedCloudMemberAccess = await verifyFirestoreMemberOrAdminAccessRest({
+            storageCommitteeId: storageLookupId,
+            idToken: firebaseIdToken.trim(),
+            uid: verifiedFirebase.localId,
+            email: verifiedFirebase.email,
+          });
+        }
+
         if (
           committeeBootstrap &&
           (normalizeCommitteeId(String(committeeBootstrap.activeCommitteeId || committeeBootstrap.committeeId || '')) ===
@@ -1608,13 +1728,16 @@ app.post('/api/auth/login', async (req, res) => {
             verifiedEmailVerified: verifiedFirebase.emailVerified,
             verifiedDisplayName: verifiedFirebase.displayName,
             overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+            allowNonOwnerMemberRestore: Boolean(verifiedCloudMemberAccess),
           });
         }
 
         if (!targetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
-          const storageLookupId = cloudRes?.storageCommitteeId || requestedCommitteeId;
           const directDoc = await fetchFirestoreDocRest(`committees/${storageLookupId}`, firebaseIdToken.trim());
-          if (directDoc && (!directDoc.ownerUid || directDoc.ownerUid === verifiedFirebase.localId)) {
+          if (
+            directDoc &&
+            (Boolean(verifiedCloudMemberAccess) || !directDoc.ownerUid || directDoc.ownerUid === verifiedFirebase.localId)
+          ) {
             targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
               boot: {
                 ...directDoc,
@@ -1627,8 +1750,9 @@ app.post('/api/auth/login', async (req, res) => {
               verifiedEmailVerified: verifiedFirebase.emailVerified,
               verifiedDisplayName: verifiedFirebase.displayName,
               overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+              allowNonOwnerMemberRestore: Boolean(verifiedCloudMemberAccess),
             });
-          } else {
+          } else if (isOwnerLoginMode) {
             const ownedList = await fetchOwnedCommitteesFromFirestoreRest(firebaseIdToken.trim(), verifiedFirebase.localId);
             const matchedCloud = ownedList.find(
               (c) =>
@@ -1642,7 +1766,7 @@ app.post('/api/auth/login', async (req, res) => {
                 verifiedEmail: verifiedFirebase.email,
                 verifiedEmailVerified: verifiedFirebase.emailVerified,
                 verifiedDisplayName: verifiedFirebase.displayName,
-                overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+                overridePasswordPlain: String(password),
               });
             }
           }
@@ -1666,6 +1790,24 @@ app.post('/api/auth/login', async (req, res) => {
         return;
       }
     }
+  }
+
+  // If committee already exists in local SQLite (e.g. just restored), still verify Cloud Firestore Admin/Member access
+  // for Firebase-verified non-Owner logins so a freshly restored SQLite never rejects a valid Cloud Admin/Member!
+  if (
+    targetCommittee &&
+    !isOwnerLoginMode &&
+    !verifiedCloudMemberAccess &&
+    verifiedFirebase &&
+    typeof firebaseIdToken === 'string' &&
+    firebaseIdToken.trim()
+  ) {
+    verifiedCloudMemberAccess = await verifyFirestoreMemberOrAdminAccessRest({
+      storageCommitteeId: targetCommittee.storageCommitteeId || targetCommittee.committeeId,
+      idToken: firebaseIdToken.trim(),
+      uid: verifiedFirebase.localId,
+      email: verifiedFirebase.email,
+    });
   }
 
   // Optional Owner UID cross-verification when client supplies an active Firebase session token
@@ -1722,6 +1864,32 @@ app.post('/api/auth/login', async (req, res) => {
       user = db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
     }
 
+    // If Render cold-start cleared local SQLite Admin/Member rows, restore the Firebase-verified Admin/Member cleanly!
+    if (!user && !isOwnerLoginMode && verifiedCloudMemberAccess && verifiedFirebase?.isPasswordProvider && String(password).length >= 6) {
+      const restoredId = `usr_fb_${verifiedFirebase.localId.slice(0, 24)}`;
+      const restoredHash = bcrypt.hashSync(String(password), 10);
+      const restoredUsername = verifiedCloudMemberAccess.username || verifiedCloudMemberAccess.email || normalizedId;
+      db.prepare(
+        `INSERT OR IGNORE INTO users (
+           id, username, full_name, password_hash, role, phone, firebase_email,
+           is_active, account_status, credentials_claimed, permissions_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'active', 1, ?, ?)`
+      ).run(
+        restoredId,
+        restoredUsername,
+        verifiedCloudMemberAccess.fullName,
+        restoredHash,
+        verifiedCloudMemberAccess.role,
+        verifiedCloudMemberAccess.phone || '',
+        verifiedCloudMemberAccess.email || verifiedFirebase.email || '',
+        JSON.stringify(DEFAULT_ADMIN_PERMISSIONS),
+        new Date().toISOString()
+      );
+      user = db
+        .prepare(`SELECT * FROM users WHERE id = ? OR LOWER(username) = LOWER(?) OR LOWER(firebase_email) = LOWER(?) LIMIT 1`)
+        .get(restoredId, restoredUsername, verifiedFirebase.email || '') as any;
+    }
+
     // Check if an unapproved or rejected self-signup request matches this mobile number in THIS committee only
     if (!user && normalizedPhone) {
       const pendingReq = db
@@ -1764,14 +1932,15 @@ app.post('/api/auth/login', async (req, res) => {
         res.status(403).json({ error: 'This account is inactive or disabled. Please contact your Committee Owner.' });
         return;
       }
-      // If Owner verified via Firebase Email+Password after Render sleep reset local SQLite password hash,
-      // safely sync their verified password hash into SQLite so login never fails on Render cold start!
-      if (
-        user.role === 'owner' &&
-        firebaseOwnsTargetCommittee &&
+      // If Owner OR verified Cloud Admin/Member verified via Firebase Email+Password after Render sleep
+      // reset local SQLite password hash, safely sync their verified password hash into SQLite!
+      const canRefreshFromFirebasePassword =
         verifiedFirebase?.isPasswordProvider &&
-        String(password).length >= 6
-      ) {
+        String(password).length >= 6 &&
+        ((user.role === 'owner' && firebaseOwnsTargetCommittee) ||
+          (user.role !== 'owner' && Boolean(verifiedCloudMemberAccess)));
+
+      if (canRefreshFromFirebasePassword) {
         const refreshedHash = bcrypt.hashSync(String(password), 10);
         db.prepare(
           `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
@@ -7442,6 +7611,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
   const closingsIn = Array.isArray(body.closings) ? body.closings.slice(0, 360) : [];
   const meetingsIn = Array.isArray(body.meetings) ? body.meetings.slice(0, 1000) : [];
   const marriageFundIn = Array.isArray(body.marriageFund) ? body.marriageFund.slice(0, 5000) : [];
+  const adminsIn = isAdminActor && Array.isArray(body.admins) ? body.admins.slice(0, 100) : [];
 
   const restored = {
     settings: 0,
@@ -7455,6 +7625,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
     closings: 0,
     meetings: 0,
     marriageFund: 0,
+    admins: 0,
   };
 
   const todayISO = getTodayISO();
@@ -7925,6 +8096,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
 
     if (marriageFundIn.length > 0) {
       const activeCid = getActiveCommitteeId();
+      const storageCid = String(req.committee?.storageCommitteeId || activeCid).trim().toUpperCase();
       const insertMarriage = db.prepare(
         `INSERT OR IGNORE INTO marriage_fund_entries (
            id, receipt_no, entry_type, date, month_key, amount, payment_method,
@@ -7938,8 +8110,9 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
         const receiptNo = String(mf?.receiptNo || '').trim().slice(0, 64);
         const amount = Number(mf?.amount || 0);
         if (!id || !receiptNo || !Number.isFinite(amount) || amount <= 0) continue;
-        // Cross-committee isolation check
-        if (mf.committeeId && String(mf.committeeId).trim().toUpperCase() !== activeCid) continue;
+        // Cross-committee isolation check (allow active custom ID or immutable storageCommitteeId)
+        const mfCid = mf.committeeId ? String(mf.committeeId).trim().toUpperCase() : '';
+        if (mfCid && mfCid !== activeCid && mfCid !== storageCid) continue;
         const entryType = mf.entryType === 'payout' ? 'payout' : 'collection';
         const mDate = typeof mf.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(mf.date) ? mf.date : todayISO;
         const monthKey = typeof mf.monthKey === 'string' && /^\d{4}-\d{2}$/.test(mf.monthKey) ? mf.monthKey : mDate.slice(0, 7);
@@ -7976,6 +8149,46 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       }
     }
 
+    if (adminsIn.length > 0) {
+      const checkAdmin = db.prepare(
+        `SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR (firebase_email != '' AND LOWER(firebase_email) = LOWER(?)) LIMIT 1`
+      );
+      const insertAdmin = db.prepare(
+        `INSERT OR IGNORE INTO users (
+           id, username, full_name, password_hash, role, phone, firebase_email,
+           is_active, account_status, credentials_claimed, permissions_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      );
+      for (const adm of adminsIn) {
+        const cleanEmail = String(adm?.email || '').trim().toLowerCase().slice(0, 254);
+        const cleanUsername = String(adm?.username || cleanEmail || adm?.id || '').trim().slice(0, 64);
+        if (!cleanUsername || cleanUsername.length < 3) continue;
+        if (checkAdmin.get(cleanUsername, cleanEmail || cleanUsername)) continue;
+        const roleStr = String(adm?.role || 'committee_admin');
+        const safeRole =
+          roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin'
+            ? roleStr
+            : 'committee_admin';
+        const isSuspended = adm?.status === 'suspended';
+        const placeholderHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
+        const admId = String(adm?.id || `usr_adm_${crypto.randomUUID().slice(0, 12)}`).trim().slice(0, 80);
+        const info = insertAdmin.run(
+          admId,
+          cleanUsername,
+          String(adm?.fullName || 'Committee Admin').trim().slice(0, 120),
+          placeholderHash,
+          safeRole,
+          String(adm?.phone || adm?.phoneMasked || '').trim().slice(0, 24),
+          cleanEmail,
+          isSuspended ? 0 : 1,
+          isSuspended ? 'suspended' : 'active',
+          JSON.stringify(DEFAULT_ADMIN_PERMISSIONS),
+          nowISO
+        );
+        if (info.changes > 0) restored.admins += 1;
+      }
+    }
+
     if (
       (hasNonDemoData || incomingHasRealData || clearedDemoBeforeHydrate) &&
       (restored.members > 0 ||
@@ -7986,6 +8199,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
         restored.staff > 0 ||
         restored.positions > 0 ||
         restored.bankAccounts > 0 ||
+        restored.admins > 0 ||
         clearedDemoBeforeHydrate)
     ) {
       db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES ('isDemoDataActive', 'false')`).run();

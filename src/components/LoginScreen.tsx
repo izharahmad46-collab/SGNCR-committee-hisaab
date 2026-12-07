@@ -30,12 +30,14 @@ import {
   auth,
   signInWithGoogle,
   triggerFirebasePasswordResetEmail,
+  trySignInFirebaseEmailPassword,
   trySignInOwnerFirebaseEmailPassword,
 } from '../firebase';
 import {
   ensureFirebaseUserProfile,
   fetchOwnedCommitteesFromFirestore,
   getLastCommitteeMetaForUid,
+  lookupCommitteeAccessFromFirestore,
   recoverCommitteesFromFirestore,
   registerCommitteeInFirestore,
   saveLastCommitteeMetaForUid,
@@ -317,7 +319,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       // local server memory resets NEVER reject valid Owner credentials.
       if (loginType === 'owner') {
         let fbUser = auth.currentUser;
-        if (!fbUser) {
+        if (!fbUser || (username.includes('@') && fbUser.email?.toLowerCase() !== username.trim().toLowerCase())) {
           const fbAuth = await Promise.race([
             trySignInOwnerFirebaseEmailPassword({
               loginId: username.trim(),
@@ -359,11 +361,43 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             // Fall back cleanly to cachedMeta / server-side Firestore REST recovery
           }
         }
-      } else if (auth.currentUser) {
-        try {
-          optionalFbToken = await auth.currentUser.getIdToken(false);
-        } catch {
-          optionalFbToken = undefined;
+      } else {
+        // For Admin & Member logins: if signing in with an email address (or existing Firebase session),
+        // also obtain a verified Firebase ID token and Firestore committee access metadata so Render
+        // cold-start/sleep NEVER rejects valid Admin/Member credentials.
+        let fbUser = auth.currentUser;
+        const trimmedUser = username.trim();
+        if (trimmedUser.includes('@') && (!fbUser || fbUser.email?.toLowerCase() !== trimmedUser.toLowerCase())) {
+          const fbAuth = await Promise.race([
+            trySignInFirebaseEmailPassword(trimmedUser, password).catch(() => null),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+          ]);
+          if (fbAuth?.user) {
+            fbUser = fbAuth.user;
+            optionalFbToken = fbAuth.idToken || undefined;
+          }
+        }
+        if (fbUser) {
+          if (!optionalFbToken) {
+            try {
+              optionalFbToken = await fbUser.getIdToken(false);
+            } catch {
+              optionalFbToken = undefined;
+            }
+          }
+          if (cleanCommitteeId) {
+            try {
+              const accessLookup = await Promise.race([
+                lookupCommitteeAccessFromFirestore(cleanCommitteeId, fbUser).catch(() => null),
+                new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4000)),
+              ]);
+              if (accessLookup?.committeeBootstrap) {
+                committeeBootstrap = accessLookup.committeeBootstrap as Record<string, any>;
+              }
+            } catch {
+              // Server-side Firestore REST check will also recover if needed
+            }
+          }
         }
       }
 
@@ -395,15 +429,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       if (res.token && res.user) {
         setAuthToken(res.token);
-        if (isOwnerRole(res.user.role) && !auth.currentUser) {
-          await Promise.race([
-            trySignInOwnerFirebaseEmailPassword({
-              loginId: username,
-              password,
-              email: res.user.firebaseEmail || undefined,
-            }).catch(() => null),
-            new Promise((resolve) => window.setTimeout(resolve, 4000)),
-          ]);
+        if (!auth.currentUser) {
+          if (isOwnerRole(res.user.role)) {
+            await Promise.race([
+              trySignInOwnerFirebaseEmailPassword({
+                loginId: username,
+                password,
+                email: res.user.firebaseEmail || undefined,
+              }).catch(() => null),
+              new Promise((resolve) => window.setTimeout(resolve, 4000)),
+            ]);
+          } else if (res.user.firebaseEmail) {
+            await Promise.race([
+              trySignInFirebaseEmailPassword(res.user.firebaseEmail, password).catch(() => null),
+              new Promise((resolve) => window.setTimeout(resolve, 4000)),
+            ]);
+          }
         }
         if (auth.currentUser && res.committee) {
           saveLastCommitteeMetaForUid(auth.currentUser.uid, res.committee);

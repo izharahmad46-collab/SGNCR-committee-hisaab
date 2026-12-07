@@ -593,6 +593,8 @@
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "username": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "email": { "type": "string", "maxLength": 254 },
+        "firebaseUid": { "type": "string", "maxLength": 128 },
         "phoneMasked": { "type": "string", "maxLength": 32 },
         "role": { "type": "string", "enum": ["admin_main", "admin_secondary", "committee_admin"] },
         "status": { "type": "string", "enum": ["active", "suspended", "pending"] },

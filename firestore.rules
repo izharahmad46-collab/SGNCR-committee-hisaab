@@ -271,7 +271,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'committeeId', 'ownerUid', 'fullName', 'username',
-          'phoneMasked', 'role', 'status', 'createdAt', 'updatedAt'
+          'email', 'firebaseUid', 'phoneMasked', 'role', 'status', 'createdAt', 'updatedAt'
         ])
         && data.id == adminId
         && data.committeeId == committeeId
@@ -279,6 +279,8 @@ service cloud.firestore {
         && isNonEmptyString(data.ownerUid, 128)
         && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
         && data.username is string && data.username.size() >= 3 && data.username.size() <= 64
+        && isOptionalString(data, 'email', 254)
+        && isOptionalString(data, 'firebaseUid', 128)
         && isOptionalString(data, 'phoneMasked', 32)
         && data.role in ['admin_main', 'admin_secondary', 'committee_admin']
         && data.status in ['active', 'suspended', 'pending']
@@ -1543,7 +1545,7 @@ service cloud.firestore {
     match /committees/{committeeId} {
       allow get: if isValidCommitteeId(committeeId)
         && isTenantAuthenticated()
-        && existing().ownerUid == request.auth.uid;
+        && (existing().ownerUid == request.auth.uid || isCommitteeMemberOrManager(committeeId));
 
       // Pillar 8 Secure List Query: Forces query where('ownerUid', '==', request.auth.uid)
       allow list: if isTenantAuthenticated() && resource.data.ownerUid == request.auth.uid;
@@ -1627,8 +1629,17 @@ service cloud.firestore {
       match /admins/{adminId} {
         allow get: if isValidId(adminId)
           && isValidCommitteeId(committeeId)
-          && (isCommitteeOwner(committeeId) || (isVerified() && request.auth.uid == adminId));
-        allow list: if isVerified()
+          && (
+            isCommitteeOwner(committeeId)
+            || (
+              isTenantAuthenticated()
+              && (
+                request.auth.uid == adminId
+                || (request.auth.token.email is string && 'email' in existing() && existing().email == request.auth.token.email)
+              )
+            )
+          );
+        allow list: if isTenantAuthenticated()
           && resource.data.ownerUid == request.auth.uid
           && resource.data.committeeId == committeeId;
         allow create: if isValidId(adminId)
@@ -1647,7 +1658,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'fullName', 'role', 'status', 'phoneMasked', 'updatedAt'
+            'fullName', 'role', 'status', 'phoneMasked', 'email', 'firebaseUid', 'updatedAt'
           ]);
         allow delete: if isValidId(adminId)
           && isValidCommitteeId(committeeId)

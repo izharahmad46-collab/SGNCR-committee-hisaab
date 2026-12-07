@@ -1078,16 +1078,16 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
 
     setCreatingFirebaseAdmin(true);
     try {
-      // 1) Ensure verified Owner Firebase session is active before provisioning
+      // 1) Ensure active Owner Firebase session (supports both Google-verified and Email/Password Owners)
       let activeFbUser = firebaseUser;
-      if (!activeFbUser || !activeFbUser.emailVerified) {
+      if (!activeFbUser) {
         activeFbUser = await onConnectFirebase();
       }
-      if (!activeFbUser || !activeFbUser.emailVerified) {
-        throw new Error('Verified Owner Firebase sign-in is required to create a Firebase Admin.');
+      if (!activeFbUser) {
+        throw new Error('Please connect your Owner Firebase account before creating a Firebase Admin.');
       }
 
-      // 2) Create Firebase Auth user (Cloud Function first, isolated secondary app fallback)
+      // 2) Create Firebase Auth user via isolated SecondaryAdminCreator app (or gracefully link if email-already-in-use)
       const provisioned = await provisionFirebaseAuthAdminUser({
         fullName: cleanName,
         email: cleanEmail,
@@ -1097,7 +1097,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         sendResetEmail: createAdminForm.sendResetEmail,
       });
 
-      // 3) Assign Firestore Admin role atomically (/users/{uid}, /admins/{uid}, /audit_logs/{id})
+      // 3) Assign Firestore Admin role (/committees/{committeeId}/admins/{id}, and /users + /admins for Primary Owner)
       let assignedSlot: number | null = null;
       if (!provisioned.firestoreAssignedByFunction) {
         const fsRes = await assignFirestoreAdminRole({
@@ -1107,6 +1107,8 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
           phone: cleanPhone,
           role: createAdminForm.role,
           assignedByName: user.fullName,
+          committee,
+          existingAuthUser: provisioned.existingAuthUser,
         });
         assignedSlot = fsRes.slot;
       }
@@ -1133,7 +1135,6 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
           },
         });
       } catch (localErr: any) {
-        // If local SQLite account already exists with this email/ID, update it instead
         const msg = String(localErr?.message || '');
         if (!msg.toLowerCase().includes('already exists')) {
           localSynced = false;
@@ -1145,16 +1146,21 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         : '';
       const slotNote = assignedSlot ? ` (Admin Slot #${assignedSlot})` : '';
       const syncNote = localSynced ? '' : ' (Note: Refresh accounts to review local sync.)';
+      const actionVerb = provisioned.existingAuthUser
+        ? `Existing Firebase account "${cleanEmail}" linked as "${cleanName}"`
+        : `New Admin "${cleanName}" (${cleanEmail}) created in Firebase Auth`;
 
       onNotify(
-        `New Admin "${cleanName}" (${cleanEmail}) created in Firebase Auth and assigned "${roleLabel(createAdminForm.role)}" in Firestore${slotNote}.${resetNote}${syncNote}`,
+        `${actionVerb} and assigned "${roleLabel(createAdminForm.role)}" in Firestore${slotNote}.${resetNote}${syncNote}`,
         'success'
       );
 
       setShowCreateAdminModal(false);
       await Promise.all([fetchOverview(), onRefresh()]);
     } catch (err: any) {
-      const msg = err?.message || 'Failed to create Firebase Admin account.';
+      const code = typeof err?.code === 'string' && err.code ? `[${err.code}] ` : '';
+      const rawMsg = err?.message || 'Failed to create Firebase Admin account.';
+      const msg = rawMsg.startsWith('[') ? rawMsg : `${code}${rawMsg}`;
       setCreateAdminError(msg);
       onNotify(msg, 'error');
     } finally {
