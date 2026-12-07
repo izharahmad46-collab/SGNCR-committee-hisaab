@@ -358,7 +358,12 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
     try {
       const token = localStorage.getItem('sgn_committee_auth_token') || '';
       const res = await fetch('/api/backup/export-json', {
-        headers: { Authorization: `Bearer ${token}` },
+        method: 'GET',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
       });
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);

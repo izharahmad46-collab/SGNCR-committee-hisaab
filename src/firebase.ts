@@ -9,6 +9,7 @@ import {
   onAuthStateChanged,
   sendPasswordResetEmail,
   setPersistence,
+  signInAnonymously,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -27,50 +28,55 @@ import {
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
-import firebaseConfig from '../firebase-applet-config.json';
+import { FIREBASE_APP_CONFIG as firebaseConfig } from './firebaseConfig';
 
 const app = initializeApp(firebaseConfig);
-const DEFAULT_FIRESTORE_DATABASE_ID =
-  'ai-studio-sgncommitteehisa-4450e72e-1580-4194-88a0-bed4a688229b';
-const configuredFirestoreDatabaseId =
-  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
-  DEFAULT_FIRESTORE_DATABASE_ID;
+const configuredFirestoreDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+const isDefaultFirestoreDb = !configuredFirestoreDatabaseId || configuredFirestoreDatabaseId === '(default)';
 
 // Enable Firestore Offline Persistence (IndexedDB persistentLocalCache + multi-tab sync)
 // so data stays saved locally during temporary internet drops and syncs automatically to Cloud Firestore.
 function initPersistentFirestore(): { db: Firestore; offlinePersistenceEnabled: boolean } {
   try {
-    const instance = initializeFirestore(
-      app,
-      {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      configuredFirestoreDatabaseId
-    );
+    const instance = isDefaultFirestoreDb
+      ? initializeFirestore(app, {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        })
+      : initializeFirestore(
+          app,
+          {
+            localCache: persistentLocalCache({
+              tabManager: persistentMultipleTabManager(),
+            }),
+          },
+          configuredFirestoreDatabaseId
+        );
     return { db: instance, offlinePersistenceEnabled: true };
   } catch {
     try {
-      const singleTabInstance = initializeFirestore(
-        app,
-        {
-          localCache: persistentLocalCache(),
-        },
-        configuredFirestoreDatabaseId
-      );
+      const singleTabInstance = isDefaultFirestoreDb
+        ? initializeFirestore(app, {
+            localCache: persistentLocalCache(),
+          })
+        : initializeFirestore(
+            app,
+            {
+              localCache: persistentLocalCache(),
+            },
+            configuredFirestoreDatabaseId
+          );
       return { db: singleTabInstance, offlinePersistenceEnabled: true };
     } catch {
       try {
-        const memInstance = initializeFirestore(
-          app,
-          { localCache: memoryLocalCache() },
-          configuredFirestoreDatabaseId
-        );
+        const memInstance = isDefaultFirestoreDb
+          ? initializeFirestore(app, { localCache: memoryLocalCache() })
+          : initializeFirestore(app, { localCache: memoryLocalCache() }, configuredFirestoreDatabaseId);
         return { db: memInstance, offlinePersistenceEnabled: false };
       } catch {
         return {
-          db: getFirestore(app, configuredFirestoreDatabaseId),
+          db: isDefaultFirestoreDb ? getFirestore(app) : getFirestore(app, configuredFirestoreDatabaseId),
           offlinePersistenceEnabled: false,
         };
       }
@@ -240,6 +246,105 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export interface FirestoreWriteErrorBannerEvent {
+  code: string;
+  message: string;
+  operation: string;
+  path: string | null;
+  timestamp: number;
+}
+
+type FirestoreWriteErrorListener = (event: FirestoreWriteErrorBannerEvent) => void;
+const firestoreWriteErrorListeners = new Set<FirestoreWriteErrorListener>();
+
+export function extractFirebaseErrorCode(error: unknown): string {
+  if (!error) return 'unknown';
+  const rawCode = typeof (error as any)?.code === 'string' ? String((error as any).code).trim() : '';
+  if (rawCode) return rawCode;
+  const rawMsg = error instanceof Error ? error.message : String(error);
+  // Check if message is JSON-encoded FirestoreErrorInfo
+  try {
+    if (rawMsg.trim().startsWith('{')) {
+      const parsed = JSON.parse(rawMsg);
+      if (parsed && typeof parsed.error === 'string') {
+        const inner = extractFirebaseErrorCode(parsed.error);
+        if (inner !== 'unknown') return inner;
+      }
+    }
+  } catch {
+    // Not JSON
+  }
+  const bracketMatch = rawMsg.match(/\[([a-z0-9_-]+\/[a-z0-9_-]+|permission-denied|unauthenticated|unavailable|failed-precondition|invalid-argument|not-found|already-exists|resource-exhausted)\]/i);
+  if (bracketMatch?.[1]) return bracketMatch[1].toLowerCase();
+  const parenMatch = rawMsg.match(/\(([a-z0-9_-]+\/[a-z0-9_-]+)\)/i);
+  if (parenMatch?.[1]) return parenMatch[1].toLowerCase();
+  if (/missing or insufficient permissions|permission[-_ ]denied/i.test(rawMsg)) return 'permission-denied';
+  if (/unauthenticated|not signed in|not authenticated|auth session/i.test(rawMsg)) return 'unauthenticated';
+  if (/operation-not-allowed/i.test(rawMsg)) return 'auth/operation-not-allowed';
+  if (/admin-restricted-operation/i.test(rawMsg)) return 'auth/admin-restricted-operation';
+  if (/client is offline|unavailable|network-request-failed/i.test(rawMsg)) return 'unavailable';
+  if (/quota exceeded|resource-exhausted/i.test(rawMsg)) return 'resource-exhausted';
+  return 'firestore-error';
+}
+
+export function formatReadableFirestoreError(error: unknown, path?: string | null): string {
+  const code = extractFirebaseErrorCode(error);
+  let baseMsg = error instanceof Error ? error.message : String(error || 'Unknown Firebase error');
+  try {
+    if (baseMsg.trim().startsWith('{')) {
+      const parsed = JSON.parse(baseMsg);
+      if (parsed && typeof parsed.error === 'string') {
+        baseMsg = parsed.error;
+      }
+    }
+  } catch {
+    // Keep baseMsg
+  }
+  const pathSuffix = path ? ` [path: ${path}]` : '';
+  if (code === 'auth/admin-restricted-operation' || code === 'auth/operation-not-allowed') {
+    return `[${code}] Firebase Authentication provider (Anonymous / Email-Password) is disabled in Firebase Console (${FIREBASE_PROJECT_ID}). Enable it in Authentication → Sign-in method or sign in with Google.${pathSuffix}`;
+  }
+  if (code === 'permission-denied') {
+    return `[permission-denied] Firestore rejected the write (${baseMsg}). Ensure you are signed into Firebase Auth as this committee's Owner/Admin.${pathSuffix}`;
+  }
+  if (code === 'unauthenticated') {
+    return `[unauthenticated] Firebase Authentication session is missing (${baseMsg}). Sign in with Google or enable Email/Password & Anonymous Auth.${pathSuffix}`;
+  }
+  return baseMsg.includes(`[${code}]`) ? `${baseMsg}${pathSuffix}` : `[${code}] ${baseMsg}${pathSuffix}`;
+}
+
+export function emitFirestoreWriteError(
+  error: unknown,
+  operation: string,
+  path: string | null
+): FirestoreWriteErrorBannerEvent {
+  const code = extractFirebaseErrorCode(error);
+  const message = formatReadableFirestoreError(error, path);
+  const evt: FirestoreWriteErrorBannerEvent = {
+    code,
+    message,
+    operation,
+    path,
+    timestamp: Date.now(),
+  };
+  console.error(`[Firebase ${operation} FAILED]`, evt);
+  firestoreWriteErrorListeners.forEach((listener) => {
+    try {
+      listener(evt);
+    } catch {
+      // Never break caller
+    }
+  });
+  return evt;
+}
+
+export function subscribeToFirestoreWriteErrors(listener: FirestoreWriteErrorListener): () => void {
+  firestoreWriteErrorListeners.add(listener);
+  return () => {
+    firestoreWriteErrorListeners.delete(listener);
+  };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -264,6 +369,7 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+  emitFirestoreWriteError(error, operationType, path);
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
@@ -295,7 +401,7 @@ export function buildOwnerAuthEmail(ownerUniqueId: string, providedEmail?: strin
 /**
  * Optionally registers a new Owner's credentials in Firebase Authentication
  * under browserLocalPersistence. Returns null cleanly if Email/Password auth
- * is not enabled in Firebase Console (never blocks local Owner registration).
+ * is not enabled in Firebase Console (caller falls back to signInAnonymously).
  */
 export async function tryRegisterOwnerFirebaseEmailPassword(params: {
   ownerUniqueId: string;
@@ -325,7 +431,6 @@ export async function tryRegisterOwnerFirebaseEmailPassword(params: {
         return null;
       }
     }
-    // Gracefully fall back if Email/Password provider is disabled in Firebase Console
     return null;
   }
 }
@@ -347,6 +452,129 @@ export async function trySignInOwnerFirebaseEmailPassword(params: {
     return { user: cred.user, idToken };
   } catch {
     return null;
+  }
+}
+
+export interface EnsureFirebaseAuthResult {
+  user: FirebaseUser | null;
+  idToken: string | null;
+  method: 'existing' | 'email_password' | 'anonymous' | 'failed';
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+/**
+ * Guarantees an active Firebase Authentication session (`request.auth != null`)
+ * for EVERY login method (Owner ID/Password, Admin ID/Password, Member ID/Password,
+ * and New Committee Registration) BEFORE any Firestore read/write is attempted.
+ *
+ * Order:
+ *  1. Reuse active Firebase session (unless switching to a different explicit email).
+ *  2. Try Email/Password (`createUserWithEmailAndPassword` for registration or `signInWithEmailAndPassword` for login).
+ *  3. Fall back to `signInAnonymously(auth)` so custom ID logins still get a real Firebase Auth UID.
+ *  4. If all providers fail (e.g. `auth/admin-restricted-operation` / `auth/operation-not-allowed`),
+ *     emit a visible red Firebase error alert with the exact error code (never silent!).
+ */
+export async function ensureFirebaseAuthSession(params: {
+  mode: 'login' | 'register' | 'anonymous';
+  loginId?: string;
+  email?: string;
+  password?: string;
+  fullName?: string;
+  emitErrorOnFailure?: boolean;
+}): Promise<EnsureFirebaseAuthResult> {
+  await firebasePersistenceReady;
+
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  const hasExplicitEmail = Boolean(cleanEmail && cleanEmail.includes('@'));
+
+  // 1. Reuse existing Firebase Auth user if already authenticated (and matching explicit email if provided)
+  if (
+    auth.currentUser &&
+    (!hasExplicitEmail ||
+      auth.currentUser.isAnonymous ||
+      auth.currentUser.email?.toLowerCase() === cleanEmail)
+  ) {
+    // If currently anonymous and user now provided real email + password, try upgrading to Email/Password first
+    if (!(auth.currentUser.isAnonymous && params.password && (params.loginId || hasExplicitEmail))) {
+      try {
+        const idToken = await auth.currentUser.getIdToken(false);
+        return { user: auth.currentUser, idToken, method: 'existing' };
+      } catch {
+        // Continue to fresh sign-in
+      }
+    }
+  }
+
+  let emailPasswordError: unknown = null;
+
+  // 2. Try Email/Password authentication when credentials are provided
+  if (params.mode === 'register' && params.password && (params.loginId || hasExplicitEmail)) {
+    const authEmail = buildOwnerAuthEmail(params.loginId || cleanEmail, hasExplicitEmail ? cleanEmail : undefined);
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, authEmail, params.password);
+      if (params.fullName) {
+        try {
+          await updateProfile(cred.user, { displayName: params.fullName.trim().slice(0, 120) });
+        } catch {
+          // Non-fatal
+        }
+      }
+      const idToken = await cred.user.getIdToken(true);
+      return { user: cred.user, idToken, method: 'email_password' };
+    } catch (err: any) {
+      if (String(err?.code || '') === 'auth/email-already-in-use') {
+        try {
+          const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
+          const idToken = await cred.user.getIdToken(true);
+          return { user: cred.user, idToken, method: 'email_password' };
+        } catch (signInErr) {
+          emailPasswordError = signInErr;
+        }
+      } else {
+        emailPasswordError = err;
+      }
+    }
+  } else if (params.mode === 'login' && params.password && (params.loginId || hasExplicitEmail)) {
+    const authEmail = buildOwnerAuthEmail(params.loginId || cleanEmail, hasExplicitEmail ? cleanEmail : undefined);
+    try {
+      const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
+      const idToken = await cred.user.getIdToken(true);
+      return { user: cred.user, idToken, method: 'email_password' };
+    } catch (err) {
+      emailPasswordError = err;
+    }
+  }
+
+  // If already signed in (even anonymously) and Email/Password attempt failed, keep current active session
+  if (auth.currentUser) {
+    try {
+      const idToken = await auth.currentUser.getIdToken(false);
+      return { user: auth.currentUser, idToken, method: 'existing' };
+    } catch {
+      // Proceed to anonymous fallback
+    }
+  }
+
+  // 3. Fallback to Anonymous Firebase Authentication so custom ID logins have request.auth != null
+  try {
+    const anonCred = await signInAnonymously(auth);
+    const idToken = await anonCred.user.getIdToken(true);
+    return { user: anonCred.user, idToken, method: 'anonymous' };
+  } catch (anonErr) {
+    const primaryErr = anonErr || emailPasswordError || new Error('Firebase Authentication failed.');
+    const errorCode = extractFirebaseErrorCode(primaryErr);
+    const errorMessage = formatReadableFirestoreError(primaryErr, 'firebase/auth');
+    if (params.emitErrorOnFailure !== false) {
+      emitFirestoreWriteError(primaryErr, 'AUTH', 'firebase/auth');
+    }
+    return {
+      user: null,
+      idToken: null,
+      method: 'failed',
+      errorCode,
+      errorMessage,
+    };
   }
 }
 

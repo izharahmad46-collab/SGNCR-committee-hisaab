@@ -448,7 +448,7 @@ export function AdminControlPanelView({
         initialPassword: string;
       }>('/api/members', {
         method: 'POST',
-        body: JSON.stringify({
+        body: {
           fullName: newMember.fullName.trim(),
           phone: newMember.phone.trim(),
           village: newMember.village.trim(),
@@ -458,7 +458,7 @@ export function AdminControlPanelView({
           contributionPeriodMonths: selectedPlan.months,
           joiningDate: newMember.joiningDate,
           password: newMember.password.trim() || undefined,
-        }),
+        },
       });
       onNotify(
         `Member ${res.memberCode} added successfully! Login ID: ${res.memberCode} | Initial Password: ${res.initialPassword}`
@@ -493,7 +493,7 @@ export function AdminControlPanelView({
         CONTRIBUTION_PERIOD_OPTIONS[0];
       await apiRequest(`/api/members/${editingMember.id}`, {
         method: 'PUT',
-        body: JSON.stringify({
+        body: {
           fullName: editMemberForm.fullName.trim(),
           phone: editMemberForm.phone.trim(),
           village: editMemberForm.village.trim(),
@@ -502,7 +502,7 @@ export function AdminControlPanelView({
           contributionPeriodMonths: selectedPlan.months,
           status: editMemberForm.status,
           newPassword: editMemberForm.newPassword.trim() || undefined,
-        }),
+        },
       });
       onNotify(`Member ${editingMember.memberCode} updated.`);
       setEditingMember(null);
@@ -520,7 +520,7 @@ export function AdminControlPanelView({
     try {
       await apiRequest(`/api/members/${m.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ status: nextStatus }),
+        body: { status: nextStatus },
       });
       onNotify(`Member ${m.memberCode} marked ${nextStatus.toUpperCase()}.`);
       await onRefresh();
@@ -536,10 +536,10 @@ export function AdminControlPanelView({
     try {
       await apiRequest(`/api/admin/members/${accessModalMember.id}/access`, {
         method: 'POST',
-        body: JSON.stringify({
+        body: {
           isActive,
           resetPassword: accessPassword.trim() || undefined,
-        }),
+        },
       });
       onNotify(
         isActive
@@ -587,7 +587,7 @@ export function AdminControlPanelView({
     try {
       const res = await apiRequest<{ ok: boolean; fund: FundSummary }>('/api/funds', {
         method: 'POST',
-        body: JSON.stringify(newFund),
+        body: newFund,
       });
       if (res.fund) {
         void syncFundToFirestore(res.fund).catch(() => {});
@@ -620,7 +620,7 @@ export function AdminControlPanelView({
     try {
       const res = await apiRequest<{ ok: boolean; fund: FundSummary }>(`/api/funds/${editingFund.id}`, {
         method: 'PUT',
-        body: JSON.stringify(editFundForm),
+        body: editFundForm,
       });
       if (res.fund) {
         void syncFundToFirestore(res.fund).catch(() => {});
@@ -641,7 +641,7 @@ export function AdminControlPanelView({
     try {
       const res = await apiRequest<{ ok: boolean; fund: FundSummary }>(`/api/funds/${f.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ isActive: nextActive }),
+        body: { isActive: nextActive },
       });
       if (res.fund) {
         void syncFundToFirestore(res.fund).catch(() => {});
@@ -660,7 +660,7 @@ export function AdminControlPanelView({
     try {
       const res = await apiRequest<{ ok: boolean; txnNumber: string; status: string }>('/api/transactions', {
         method: 'POST',
-        body: JSON.stringify({
+        body: {
           type: txnForm.type,
           fundId: txnForm.fundId,
           bankAccountId: txnForm.paymentMethod === 'Cash' ? null : primaryBank?.id || null,
@@ -670,7 +670,7 @@ export function AdminControlPanelView({
           paymentMethod: txnForm.paymentMethod,
           date: txnForm.date,
           description: txnForm.description.trim(),
-        }),
+        },
       });
       onNotify(
         res.status === 'pending_approval'
@@ -695,7 +695,7 @@ export function AdminControlPanelView({
     try {
       await apiRequest(`/api/transactions/${editingTxn.id}`, {
         method: 'PUT',
-        body: JSON.stringify(editTxnForm),
+        body: editTxnForm,
       });
       onNotify(`Metadata updated for ${editingTxn.txnNumber} and recorded in Audit Log.`);
       setEditingTxn(null);
@@ -717,7 +717,7 @@ export function AdminControlPanelView({
         `/api/transactions/${reversingTxn.id}/reverse`,
         {
           method: 'POST',
-          body: JSON.stringify({ reason: reverseReason.trim() }),
+          body: { reason: reverseReason.trim() },
         }
       );
       onNotify(`Reversal entry ${res.reversalTxnNumber} created for ${reversingTxn.txnNumber}.`);
@@ -739,10 +739,10 @@ export function AdminControlPanelView({
     try {
       await apiRequest(`/api/transactions/${approvalDecisionModal.txn.id}/approve`, {
         method: 'POST',
-        body: JSON.stringify({
+        body: {
           decision: approvalDecisionModal.decision,
           reason: approvalReason.trim() || undefined,
-        }),
+        },
       });
       onNotify(
         `Expense ${approvalDecisionModal.txn.txnNumber} ${
@@ -767,7 +767,7 @@ export function AdminControlPanelView({
       const dataUrl = await fileToDataUrl(file);
       const res = await apiRequest<{ ok: boolean; url: string }>('/api/uploads/image', {
         method: 'POST',
-        body: JSON.stringify({ dataUrl, purpose: 'app_logo' }),
+        body: { dataUrl, purpose: 'app_logo' },
       });
       setSettingsForm((prev) => ({ ...prev, appLogoUrl: res.url }));
       onNotify('App logo uploaded. Click "Save All App Settings" to apply everywhere.');
@@ -785,7 +785,7 @@ export function AdminControlPanelView({
       const dataUrl = await fileToDataUrl(file);
       const res = await apiRequest<{ ok: boolean; url: string }>('/api/uploads/image', {
         method: 'POST',
-        body: JSON.stringify({ dataUrl, purpose: 'upi_qr' }),
+        body: { dataUrl, purpose: 'upi_qr' },
       });
       setBankForm((prev) => ({ ...prev, qrCodeUrl: res.url }));
       onNotify('Official UPI QR Code uploaded. Click "Save Bank & UPI Settings" to publish.');
@@ -841,7 +841,7 @@ export function AdminControlPanelView({
     try {
       await apiRequest(`/api/banks/${primaryBank.id}`, {
         method: 'PUT',
-        body: JSON.stringify(bankForm),
+        body: bankForm,
       });
       void syncBankUpiToFirestore({ ...primaryBank, ...bankForm }).catch(() => {});
       onNotify('Bank Account, UPI ID & Official QR Code updated.');
@@ -915,7 +915,7 @@ export function AdminControlPanelView({
     try {
       const res = await apiRequest<{ ok: boolean; username: string }>('/api/admin/roles/promote', {
         method: 'POST',
-        body: JSON.stringify({ userId: promoteUserId, reason: roleActionReason.trim() || undefined }),
+        body: { userId: promoteUserId, reason: roleActionReason.trim() || undefined },
       });
       onNotify(`User ${res.username} promoted to Secondary Administrator.`);
       setPromoteUserId('');
@@ -935,10 +935,10 @@ export function AdminControlPanelView({
     try {
       await apiRequest('/api/admin/roles/revoke', {
         method: 'POST',
-        body: JSON.stringify({
+        body: {
           userId: revokeTarget.id,
           reason: roleActionReason.trim() || 'Secondary Administrator privileges revoked by Super Admin',
-        }),
+        },
       });
       onNotify(`Secondary Administrator privileges revoked for ${revokeTarget.username}.`);
       setRevokeTarget(null);

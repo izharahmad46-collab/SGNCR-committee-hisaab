@@ -28,13 +28,14 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
-    // Allows verified Google/OAuth users OR authenticated Firebase Email/Password users
-    // strictly inside ownerUid-locked tenant paths (/committees/{committeeId}/...).
+    // Allows verified Google/OAuth users, Firebase Email/Password users, OR Anonymous-fallback
+    // custom-ID login sessions strictly inside ownerUid-locked tenant paths (/committees/{committeeId}/...).
     function isTenantAuthenticated() {
       return isSignedIn()
         && (
           request.auth.token.email_verified == true
           || request.auth.token.firebase.sign_in_provider == 'password'
+          || request.auth.token.firebase.sign_in_provider == 'anonymous'
         );
     }
 
@@ -1612,7 +1613,7 @@ service cloud.firestore {
       // 17c. Tenant-Isolated Immutable Audit Trail (Append-Only)
       match /audit_logs/{logId} {
         allow get: if isValidId(logId) && isCommitteeOwner(committeeId);
-        allow list: if isVerified()
+        allow list: if isTenantAuthenticated()
           && isValidCommitteeId(committeeId)
           && resource.data.ownerUid == request.auth.uid
           && resource.data.committeeId == committeeId;

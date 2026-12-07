@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import { FIREBASE_APP_CONFIG } from './src/firebaseConfig';
 import {
   db,
   initSchema,
@@ -88,7 +89,62 @@ initializeCleanDefaultDatabase();
 
 const app = express();
 const SERVER_BOOT_ID = crypto.randomUUID();
-app.use(express.json({ limit: '8mb' }));
+
+// Resilient 10MB JSON & URL-encoded body parsers:
+// - Never reject empty/whitespace POST/PUT/PATCH/DELETE bodies (default req.body to {})
+// - Safely unwrap accidentally double-encoded JSON object strings from older cached bundles
+const jsonBodyParser = express.json({ limit: '10mb', strict: false });
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    req.body = {};
+    next();
+    return;
+  }
+  jsonBodyParser(req, res, (err: any) => {
+    if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+      const rawBody = typeof err.body === 'string' ? err.body.trim() : '';
+      if (!rawBody) {
+        req.body = {};
+        next();
+        return;
+      }
+      try {
+        const parsedOnce = JSON.parse(rawBody);
+        if (typeof parsedOnce === 'string') {
+          const parsedTwice = JSON.parse(parsedOnce);
+          if (parsedTwice && typeof parsedTwice === 'object') {
+            req.body = parsedTwice;
+            next();
+            return;
+          }
+        }
+      } catch {
+        // Genuine malformed JSON — pass to global 400 error handler
+      }
+      next(err);
+      return;
+    }
+    if (req.body === undefined || req.body === null) {
+      req.body = {};
+    } else if (typeof req.body === 'string') {
+      const trimmed = req.body.trim();
+      if (!trimmed) {
+        req.body = {};
+      } else {
+        try {
+          const unwrapped = JSON.parse(trimmed);
+          if (unwrapped && typeof unwrapped === 'object') {
+            req.body = unwrapped;
+          }
+        } catch {
+          // Leave string as-is
+        }
+      }
+    }
+    next();
+  });
+});
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use('/api', (_req, res, next) => {
   res.setHeader('X-Server-Boot-Id', SERVER_BOOT_ID);
   next();
@@ -256,22 +312,16 @@ initCommitteeRegistry();
 
 async function verifyFirebaseIdToken(
   idToken: string,
-  opts?: { allowPasswordProvider?: boolean }
+  opts?: { allowPasswordProvider?: boolean; allowAnonymous?: boolean }
 ): Promise<{
   localId: string;
   email: string;
   emailVerified: boolean;
   displayName: string;
   isPasswordProvider: boolean;
+  isAnonymous?: boolean;
 }> {
-  let firebaseApiKey = '';
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    firebaseApiKey = String(cfg.apiKey || '');
-  } catch {
-    throw Object.assign(new Error('Firebase configuration file not found on server.'), { status: 500 });
-  }
+  const firebaseApiKey = String(FIREBASE_APP_CONFIG.apiKey || '').trim();
   if (!firebaseApiKey) {
     throw Object.assign(new Error('Firebase API key missing in configuration.'), { status: 500 });
   }
@@ -303,6 +353,18 @@ async function verifyFirebaseIdToken(
     ? acct.providerUserInfo
     : [];
   const isPasswordProvider = providerList.some((p) => p?.providerId === 'password');
+  const isAnonymous = !email && providerList.length === 0;
+
+  if (isAnonymous && opts?.allowAnonymous) {
+    return {
+      localId: String(acct.localId || ''),
+      email: '',
+      emailVerified: false,
+      displayName: String(acct.displayName || 'Committee User').slice(0, 100),
+      isPasswordProvider: false,
+      isAnonymous: true,
+    };
+  }
 
   if (!email) {
     throw Object.assign(new Error('Firebase account email is required.'), { status: 403 });
@@ -321,25 +383,17 @@ async function verifyFirebaseIdToken(
     emailVerified,
     displayName: String(acct.displayName || email.split('@')[0]).slice(0, 100),
     isPasswordProvider,
+    isAnonymous: false,
   };
 }
 
 // ---------- SERVER-SIDE FIRESTORE REST HELPERS (RENDER COLD-START RESILIENCE) ----------
-let cachedFirebaseServerConfig: { apiKey: string; projectId: string; databaseId: string } | null = null;
 function getFirebaseServerConfig(): { apiKey: string; projectId: string; databaseId: string } | null {
-  if (cachedFirebaseServerConfig) return cachedFirebaseServerConfig;
-  try {
-    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    const apiKey = String(cfg.apiKey || '').trim();
-    const projectId = String(cfg.projectId || '').trim();
-    const databaseId = String(cfg.firestoreDatabaseId || '(default)').trim() || '(default)';
-    if (!apiKey || !projectId) return null;
-    cachedFirebaseServerConfig = { apiKey, projectId, databaseId };
-    return cachedFirebaseServerConfig;
-  } catch {
-    return null;
-  }
+  const apiKey = String(FIREBASE_APP_CONFIG.apiKey || '').trim();
+  const projectId = String(FIREBASE_APP_CONFIG.projectId || '').trim();
+  const databaseId = String(FIREBASE_APP_CONFIG.firestoreDatabaseId || '(default)').trim() || '(default)';
+  if (!apiKey || !projectId) return null;
+  return { apiKey, projectId, databaseId };
 }
 
 function decodeFirestoreRestValue(val: any): any {
@@ -1100,9 +1154,12 @@ app.post('/api/committees/register-owner', async (req, res) => {
 
   if (firebaseIdToken && typeof firebaseIdToken === 'string') {
     try {
-      const verified = await verifyFirebaseIdToken(firebaseIdToken, { allowPasswordProvider: true });
+      const verified = await verifyFirebaseIdToken(firebaseIdToken, {
+        allowPasswordProvider: true,
+        allowAnonymous: true,
+      });
       verifiedUid = verified.localId;
-      if (!verified.isPasswordProvider || !verified.email.endsWith('.amanat.local') || !cleanEmail) {
+      if (verified.email && (!verified.isPasswordProvider || !verified.email.endsWith('.amanat.local') || !cleanEmail)) {
         cleanEmail = verified.email;
       }
     } catch (err: any) {
@@ -1576,7 +1633,10 @@ app.post('/api/auth/login', async (req, res) => {
   } | null = null;
   if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim().length > 0) {
     try {
-      verifiedFirebase = await verifyFirebaseIdToken(firebaseIdToken.trim(), { allowPasswordProvider: true });
+      verifiedFirebase = await verifyFirebaseIdToken(firebaseIdToken.trim(), {
+        allowPasswordProvider: true,
+        allowAnonymous: true,
+      });
     } catch {
       verifiedFirebase = null;
     }
@@ -3594,7 +3654,13 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
     return;
   }
 
-  const id = `mem_${crypto.randomUUID().slice(0, 8)}`;
+  const rawClientMemberId = typeof req.body?.clientRecordId === 'string' ? req.body.clientRecordId.trim() : '';
+  const validClientMemberId =
+    /^[a-zA-Z0-9_-]{6,64}$/.test(rawClientMemberId) &&
+    !db.prepare(`SELECT 1 FROM members WHERE id = ?`).get(rawClientMemberId)
+      ? rawClientMemberId
+      : '';
+  const id = validClientMemberId || `mem_${crypto.randomUUID().slice(0, 8)}`;
   const userId = `usr_${id}`;
   const amt = Number(monthlyAmount || getAppSettings().defaultMonthlyContribution || 500);
   if (!Number.isFinite(amt) || amt < 1) {
@@ -4353,7 +4419,13 @@ app.post('/api/transactions', requireAuth, requirePermission('canManageAccountin
     type === 'expense' && settings.dualApprovalEnabled && numAmount > settings.dualApprovalLimit;
 
   const status = needsDualApproval ? 'pending_approval' : 'approved';
-  const id = crypto.randomUUID();
+  const rawClientTxnId = typeof req.body?.clientRecordId === 'string' ? req.body.clientRecordId.trim() : '';
+  const validClientTxnId =
+    /^[a-zA-Z0-9_-]{6,64}$/.test(rawClientTxnId) &&
+    !db.prepare(`SELECT 1 FROM transactions WHERE id = ?`).get(rawClientTxnId)
+      ? rawClientTxnId
+      : '';
+  const id = validClientTxnId || crypto.randomUUID();
   const txnNumber = generateTxnNumber(txnDate);
   const now = new Date().toISOString();
 
@@ -6880,7 +6952,13 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
   }
 
   const normalizedPerms = parseAdminPermissions(permissions, cleanRole);
-  const userId = `usr_${crypto.randomBytes(6).toString('hex')}`;
+  const rawClientUserId = typeof req.body?.clientRecordId === 'string' ? req.body.clientRecordId.trim() : '';
+  const validClientUserId =
+    /^[a-zA-Z0-9_-]{6,64}$/.test(rawClientUserId) &&
+    !db.prepare(`SELECT 1 FROM users WHERE id = ?`).get(rawClientUserId)
+      ? rawClientUserId
+      : '';
+  const userId = validClientUserId || `usr_${crypto.randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
   let linkedMemberId: string | null = null;
 
@@ -8232,7 +8310,8 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     next(err);
     return;
   }
-  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+  const errStatus = Number((err as { status?: unknown; statusCode?: unknown })?.status ?? (err as { statusCode?: unknown })?.statusCode);
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && 'body' in err && errStatus === 400)) {
     res.status(400).json({ error: 'Invalid JSON request payload.' });
     return;
   }

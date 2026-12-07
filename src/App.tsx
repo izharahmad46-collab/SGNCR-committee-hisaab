@@ -33,12 +33,23 @@ import {
   apiRequest,
   getAuthToken,
   registerCloudCommitHook,
+  registerPreFlightCloudSaveHook,
   setAuthToken,
   subscribeToLiveUpdates,
   subscribeToServerRestart,
 } from './lib/api';
 import { callingClient, type CallingClientState } from './lib/callingClient';
-import { auth, signInWithGoogle, signOutFirebase, waitForInitialFirebaseAuth } from './firebase';
+import {
+  auth,
+  emitFirestoreWriteError,
+  ensureFirebaseAuthSession,
+  formatReadableFirestoreError,
+  signInWithGoogle,
+  signOutFirebase,
+  subscribeToFirestoreWriteErrors,
+  waitForInitialFirebaseAuth,
+  type FirestoreWriteErrorBannerEvent,
+} from './firebase';
 import {
   buildUiStateFromFirestoreSnapshot,
   commitApiMutationToFirestore,
@@ -49,6 +60,7 @@ import {
   isFirebaseTenantAuthenticated,
   loadCommitteeSnapshotCache,
   loadLatestCommitteeSnapshotFromFirestore,
+  preCommitMutationToFirestore,
   registerCommitteeInFirestore,
   saveLastCommitteeMetaForUid,
   selectPrimaryCommitteeForOwner,
@@ -172,6 +184,7 @@ export default function App() {
   const [subContext, setSubContext] = useState<string | undefined>(undefined);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; type: 'success' | 'error' } | null>(null);
+  const [firestoreWriteError, setFirestoreWriteError] = useState<FirestoreWriteErrorBannerEvent | null>(null);
 
   // Domain Data State
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
@@ -271,6 +284,14 @@ export default function App() {
       setToast((prev) => (prev?.msg === msg ? null : prev));
     }, 4500);
   }, []);
+
+  // Global Firestore Write / Auth Error Subscriber: guarantees NO Firebase error ever fails silently
+  useEffect(() => {
+    return subscribeToFirestoreWriteErrors((evt) => {
+      setFirestoreWriteError(evt);
+      showToast(`Firebase Error [${evt.code}]: ${evt.message}`, 'error');
+    });
+  }, [showToast]);
 
   const buildKnownCountsFromSnapshot = useCallback((snapshot: FirestoreHydrationSnapshot): FirestoreKnownCounts => {
     return {
@@ -1055,10 +1076,34 @@ export default function App() {
     return () => unsub();
   }, [user, hydrateCommitteeFromFirestore, loadAllData, recoverSessionFromFirebase]);
 
-  // Rule 1 & Rule 9: AWAITED Cloud-First Direct Commit Hook on EVERY persistent data mutation.
-  // If Firebase Cloud Database rejects a write, apiRequest() rejects so the UI NEVER shows a fake Success message!
+  // Rule 1 & Rule 9: Firestore-First Direct Pre-Flight Save + AWAITED Post-Commit Hook.
+  // Writes Members, Admins, Contributions & Expenses directly to Firebase Cloud Firestore FIRST
+  // so data is permanently saved even if the backend API is waking up or returns a 5xx/network error!
   useEffect(() => {
     if (!user) return;
+
+    const unregisterPreFlight = registerPreFlightCloudSaveHook(async (evt) => {
+      const currentUser = userRef.current;
+      if (!currentUser || !isAdminRole(currentUser.role)) return null;
+      let activeFbUser = firebaseUserRef.current || auth.currentUser;
+      if (!activeFbUser) {
+        const ensured = await ensureFirebaseAuthSession({
+          mode: 'anonymous',
+          emitErrorOnFailure: true,
+        });
+        activeFbUser = ensured.user || auth.currentUser;
+        if (activeFbUser) {
+          firebaseUserRef.current = activeFbUser;
+          setFirebaseUser(activeFbUser);
+        }
+      }
+      if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return null;
+      const activeCommittee = committeeRef.current;
+      return preCommitMutationToFirestore(activeCommittee, evt, activeFbUser, {
+        id: currentUser.id,
+        fullName: currentUser.fullName,
+      });
+    });
 
     const unregister = registerCloudCommitHook(async (evt) => {
       const cleanPath = evt.path.split('?')[0];
@@ -1074,9 +1119,27 @@ export default function App() {
         return;
       }
 
-      const activeFbUser = firebaseUserRef.current || auth.currentUser;
+      let activeFbUser = firebaseUserRef.current || auth.currentUser;
       const activeCommittee = committeeRef.current;
       const activeCid = activeCommittee?.committeeId || currentUser.committeeId || 'CMT-SGN-0001';
+
+      // Guarantee an active Firebase Auth session (Email/Password or Anonymous fallback) BEFORE writing to Firestore
+      let authFailureMessage = '';
+      if (!activeFbUser) {
+        const ensured = await ensureFirebaseAuthSession({
+          mode: 'anonymous',
+          emitErrorOnFailure: true,
+        });
+        activeFbUser = ensured.user || auth.currentUser;
+        if (activeFbUser) {
+          firebaseUserRef.current = activeFbUser;
+          setFirebaseUser(activeFbUser);
+        } else {
+          authFailureMessage =
+            ensured.errorMessage ||
+            '[unauthenticated] Firebase Authentication session is not active (request.auth == null).';
+        }
+      }
 
       // Case A: Connected Firebase Cloud account -> AWAIT direct Firestore write before resolving
       if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
@@ -1092,59 +1155,62 @@ export default function App() {
               members: Math.max(0, firestoreKnownCountsRef.current.members - 1),
             };
           }
+          // Clear stale red error banner once a Firestore write succeeds cleanly
+          setFirestoreWriteError(null);
           immediateSyncPendingRef.current = true;
           return;
         } catch (err: any) {
-          const errMsg = String(err?.message || err || 'Unknown Cloud Database error');
+          const readableErr = formatReadableFirestoreError(err, cleanPath);
           const isOfflineErr =
             (typeof navigator !== 'undefined' && navigator.onLine === false) ||
-            /unavailable|network|offline|failed to get document|client is offline/i.test(errMsg);
+            /unavailable|network|offline|failed to get document|client is offline/i.test(readableErr);
 
           if (isOfflineErr && adminUser) {
             await enqueuePendingCloudMutation(
               activeCid,
               { method: evt.method, path: cleanPath, body: evt.body, response: evt.response },
-              errMsg
+              readableErr
             );
             const n = await countPendingCloudMutations(activeCid).catch(() => 1);
             setPendingCloudOutboxCount(n);
             showToast(
               lang === 'en'
-                ? 'Saved offline in device queue — will auto-sync to Cloud Database when internet returns.'
-                : lang === 'ur'
-                ? 'آف لائن محفوظ ہو گیا — انٹرنیٹ واپس آتے ہی کلاؤڈ ڈیٹابیس میں خود بخود سنک ہو جائے گا۔'
-                : 'ऑफ़लाइन डिवाइस में सेव हो गया — इंटरनेट आते ही स्थायी Cloud Database में अपने-आप सेव हो जाएगा।',
+                ? `Saved offline (${readableErr}) — will auto-sync to Firestore when internet returns.`
+                : `ऑफ़लाइन सेव (${readableErr}) — इंटरनेट आते ही Firestore में सिंक हो जाएगा।`,
               'error'
             );
             return;
           }
 
-          // Honest Error Handling (Rule 9): throw so apiRequest() rejects and NO fake Success Message is shown!
-          throw new Error(
-            lang === 'en'
-              ? `Cloud Database save failed (${errMsg}). Record is NOT confirmed in permanent Cloud storage.`
-              : lang === 'ur'
-              ? `کلاؤڈ ڈیٹابیس میں محفوظ نہیں ہو سکا (${errMsg})۔ براہِ کرم کلاؤڈ کنکشن چیک کر کے دوبارہ کوشش کریں۔`
-              : `Cloud Database में डेटा सेव नहीं हो सका (${errMsg})। कृपया Cloud कनेक्शन जांचें और दोबारा प्रयास करें।`
-          );
+          emitFirestoreWriteError(err, evt.method, cleanPath);
+          // Honest Error Handling: throw with exact Firebase error code so UI NEVER shows fake success!
+          throw new Error(`Firebase Firestore save failed: ${readableErr}`);
         }
       }
 
-      // Case B: Admin/Owner signed in with local ID + Password (Firebase Cloud session not linked yet)
-      // Safely persist the mutation into durable browser IndexedDB outbox and clearly notify the Admin
-      // so they can link Google Cloud Backup with 1 click and never lose data on server restart.
+      // Case B: Firebase Auth could not sign in (e.g. Anonymous & Email/Password Auth disabled in Firebase Console).
+      // Enqueue to local recovery outbox AND immediately show a red error alert + throw so it NEVER fails silently!
       if (adminUser) {
         await enqueuePendingCloudMutation(
           activeCid,
           { method: evt.method, path: cleanPath, body: evt.body, response: evt.response },
-          'Firebase Cloud Backup not connected yet'
+          authFailureMessage || 'Firebase Authentication session unavailable'
         );
         const n = await countPendingCloudMutations(activeCid).catch(() => 1);
         setPendingCloudOutboxCount(n);
+        const unauthErr = new Error(
+          authFailureMessage ||
+            '[unauthenticated] Cannot save to Firebase Firestore because Firebase Authentication is not signed in. Click "Connect Cloud Backup" (Google Sign-In) or enable Email/Password & Anonymous Auth in Firebase Console.'
+        );
+        emitFirestoreWriteError(unauthErr, evt.method, cleanPath);
+        throw unauthErr;
       }
     });
 
-    return () => unregister();
+    return () => {
+      unregisterPreFlight();
+      unregister();
+    };
   }, [user, lang, showToast]);
 
   // Rule 1 & Rule 2: Immediate post-mutation Firestore flush (300ms) + safe background sync (strictly guarded against empty overwrites)
@@ -1726,6 +1792,27 @@ export default function App() {
 
     return (
       <>
+        {firestoreWriteError && (
+          <div className="no-print fixed top-3 left-1/2 -translate-x-1/2 z-[100] w-[94%] max-w-2xl rounded-xl bg-rose-700 text-white shadow-2xl border border-rose-400 px-4 py-3 text-xs flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-100" />
+              <div className="min-w-0">
+                <p className="font-bold uppercase tracking-wide text-[11px] text-rose-100">
+                  Firebase Firestore Error ({firestoreWriteError.code})
+                </p>
+                <p className="mt-0.5 leading-snug break-words font-medium">{firestoreWriteError.message}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFirestoreWriteError(null)}
+              className="p-1 rounded-lg hover:bg-rose-800 shrink-0"
+              aria-label="Dismiss Firebase error"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         <LoginScreen
           lang={lang}
           setLang={setLang}
@@ -2109,6 +2196,29 @@ export default function App() {
                 Switch to Live
               </button>
             )}
+          </div>
+        )}
+
+        {/* High-Visibility Red Firebase Firestore Error Alert (NEVER fails silently) */}
+        {firestoreWriteError && (
+          <div className="no-print bg-rose-700 dark:bg-rose-900 border-b border-rose-500 px-4 sm:px-6 py-2.5 text-xs text-white flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertCircle className="w-4 h-4 text-rose-100 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <span className="font-extrabold uppercase tracking-wide mr-2">
+                  Firebase Firestore Error [{firestoreWriteError.code}]:
+                </span>
+                <span className="font-medium break-words">{firestoreWriteError.message}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setFirestoreWriteError(null)}
+              className="p-1 rounded-lg hover:bg-rose-800 text-rose-100 shrink-0"
+              aria-label="Dismiss Firebase error"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
 

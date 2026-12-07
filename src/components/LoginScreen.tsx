@@ -28,6 +28,8 @@ import {
 import { apiRequest, setAuthToken } from '../lib/api';
 import {
   auth,
+  emitFirestoreWriteError,
+  ensureFirebaseAuthSession,
   signInWithGoogle,
   triggerFirebasePasswordResetEmail,
   trySignInFirebaseEmailPassword,
@@ -429,25 +431,31 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       if (res.token && res.user) {
         setAuthToken(res.token);
-        if (!auth.currentUser) {
-          if (isOwnerRole(res.user.role)) {
-            await Promise.race([
-              trySignInOwnerFirebaseEmailPassword({
-                loginId: username,
-                password,
-                email: res.user.firebaseEmail || undefined,
-              }).catch(() => null),
-              new Promise((resolve) => window.setTimeout(resolve, 4000)),
-            ]);
-          } else if (res.user.firebaseEmail) {
-            await Promise.race([
-              trySignInFirebaseEmailPassword(res.user.firebaseEmail, password).catch(() => null),
-              new Promise((resolve) => window.setTimeout(resolve, 4000)),
-            ]);
+        // Guarantee an active Firebase Auth session (`request.auth != null`) for EVERY login method
+        // (Owner ID/Password, Admin ID/Password, Member ID/Password) via Email/Password or Anonymous fallback
+        // BEFORE any Firestore write/read is attempted.
+        const ensuredFb = await Promise.race([
+          ensureFirebaseAuthSession({
+            mode: 'login',
+            loginId: username.trim(),
+            email: res.user.firebaseEmail || (username.includes('@') ? username.trim() : undefined),
+            password,
+            fullName: res.user.fullName,
+            emitErrorOnFailure: true,
+          }),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 5000)),
+        ]);
+        const activeFbUser = ensuredFb?.user || auth.currentUser;
+        if (activeFbUser && res.committee) {
+          saveLastCommitteeMetaForUid(activeFbUser.uid, res.committee);
+          // For newly created or tenant committees owned by this user, ensure the committee doc exists in Firestore
+          if (isOwnerRole(res.user.role) && !res.committee.isLegacy && res.committee.committeeId !== 'CMT-SGN-0001') {
+            try {
+              await registerCommitteeInFirestore(res.committee, activeFbUser);
+            } catch (fsErr) {
+              emitFirestoreWriteError(fsErr, 'CREATE', `committees/${res.committee.storageCommitteeId || res.committee.committeeId}`);
+            }
           }
-        }
-        if (auth.currentUser && res.committee) {
-          saveLastCommitteeMetaForUid(auth.currentUser.uid, res.committee);
         }
         onLoginSuccess(res.user, res.committee);
       }
@@ -512,7 +520,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           saveLastCommitteeMetaForUid(fbUser.uid, res.committee);
         }
         if (res.isNewOwnerCommittee && res.committee) {
-          await registerCommitteeInFirestore(res.committee, fbUser).catch(() => {});
+          try {
+            await registerCommitteeInFirestore(res.committee, fbUser);
+          } catch (fsErr) {
+            emitFirestoreWriteError(fsErr, 'CREATE', `committees/${res.committee.storageCommitteeId || res.committee.committeeId}`);
+          }
         }
         onLoginSuccess(res.user, res.committee);
       }

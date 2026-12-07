@@ -24,7 +24,11 @@ import {
   Hash,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
-import { signInWithGoogle, tryRegisterOwnerFirebaseEmailPassword } from '../firebase';
+import {
+  ensureFirebaseAuthSession,
+  formatReadableFirestoreError,
+  signInWithGoogle,
+} from '../firebase';
 import {
   COMMITTEE_ID_TAKEN_MESSAGE,
   checkCommitteeIdAvailabilityInFirestore,
@@ -316,6 +320,7 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
 
       let activeFbUser: FirebaseUser | null = linkedFbUser;
       let freshToken = linkedIdToken;
+      let firebaseAuthFailureMsg = '';
       if (activeFbUser) {
         try {
           freshToken = await activeFbUser.getIdToken(true);
@@ -323,18 +328,25 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
           // fallback to existing token
         }
       } else {
-        // Attempt non-blocking Firebase Email/Password provisioning for persistent cross-reload login & Firestore isolation
-        const emailPassResult = await tryRegisterOwnerFirebaseEmailPassword({
-          ownerUniqueId: ownerUniqueId.trim().toUpperCase(),
+        // Sign into Firebase Authentication FIRST (Email/Password -> Anonymous fallback)
+        // so request.auth != null before writing /committees/{committeeId} to Firestore.
+        const ensuredAuth = await ensureFirebaseAuthSession({
+          mode: 'register',
+          loginId: ownerUniqueId.trim().toUpperCase(),
+          email: ownerEmail.trim() || undefined,
           password,
           fullName: ownerName.trim(),
-          email: ownerEmail.trim() || undefined,
+          emitErrorOnFailure: true,
         });
-        if (emailPassResult) {
-          activeFbUser = emailPassResult.user;
-          freshToken = emailPassResult.idToken;
-          setLinkedFbUser(emailPassResult.user);
-          setLinkedIdToken(emailPassResult.idToken);
+        if (ensuredAuth.user) {
+          activeFbUser = ensuredAuth.user;
+          freshToken = ensuredAuth.idToken || '';
+          setLinkedFbUser(ensuredAuth.user);
+          setLinkedIdToken(freshToken);
+        } else {
+          firebaseAuthFailureMsg =
+            ensuredAuth.errorMessage ||
+            '[unauthenticated] Firebase Authentication failed. Enable Email/Password or Anonymous Auth in Firebase Console or click Link Google Account.';
         }
       }
 
@@ -369,15 +381,28 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
       setRegisteredUser(res.user);
       setRegisteredCommittee(res.committee);
 
-      // Immediately sync isolated committee + immutable owner_lock + global ID reservation to Firestore
+      // Force direct Firestore write (/committees/{committeeId} + owner_lock + settings + audit_logs)
+      // and surface any exact Firebase error loudly instead of swallowing it silently!
       if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
         saveLastCommitteeMetaForUid(activeFbUser.uid, res.committee);
         try {
           await registerCommitteeInFirestore(res.committee, activeFbUser);
           setFirestoreSynced(true);
-        } catch {
+        } catch (fsErr) {
           setFirestoreSynced(false);
+          setError(
+            `Committee created locally, but Firebase Firestore write failed: ${formatReadableFirestoreError(
+              fsErr,
+              `committees/${res.committee.storageCommitteeId || res.committee.committeeId}`
+            )}`
+          );
         }
+      } else {
+        setFirestoreSynced(false);
+        setError(
+          firebaseAuthFailureMsg ||
+            '[unauthenticated] Could not write committee to Firebase Firestore because Firebase Auth is not signed in. Please link Google or enable Email/Password & Anonymous Auth.'
+        );
       }
 
       setStep(3);
