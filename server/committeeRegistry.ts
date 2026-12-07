@@ -21,11 +21,16 @@ export const REGISTRY_DB_PATH = path.resolve(DATA_DIR, 'committee_registry.db');
 const registryDb = new Database(REGISTRY_DB_PATH);
 configureSqliteConnection(registryDb);
 
-export const COMMITTEE_ID_REGEX = /^CMT-[A-Z0-9-]{4,40}$/;
+export const CUSTOM_COMMITTEE_ID_REGEX = /^[A-Z0-9]{3,24}$/;
+export const COMMITTEE_ID_REGEX = /^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$/;
 export const OWNER_UNIQUE_ID_REGEX = /^[A-Za-z0-9._@-]{4,40}$/;
+
+export const COMMITTEE_ID_TAKEN_MESSAGE =
+  'यह Committee ID पहले से किसी अन्य कमिटी के पास है। कृपया दूसरी ID चुनें।';
 
 export interface CommitteeRegistryRecord {
   committeeId: string;
+  storageCommitteeId: string;
   committeeName: string;
   village: string;
   address: string;
@@ -43,6 +48,15 @@ export interface CommitteeRegistryRecord {
   updatedAt: string;
 }
 
+export interface CommitteeIdReservationRecord {
+  committeeId: string;
+  storageCommitteeId: string;
+  ownerUid: string | null;
+  status: 'active' | 'retired';
+  reservedAt: string;
+  retiredAt: string | null;
+}
+
 export interface GlobalSessionRecord {
   token: string;
   committeeId: string;
@@ -57,8 +71,11 @@ const MAX_OPEN_TENANT_DBS = 48;
 const tenantDbPool = new Map<string, { db: Database.Database; dbPath: string }>();
 
 function serializeCommitteeRow(row: any): CommitteeRegistryRecord {
+  const activeId = String(row.committee_id);
+  const storageId = String(row.storage_committee_id || activeId);
   return {
-    committeeId: String(row.committee_id),
+    committeeId: activeId,
+    storageCommitteeId: storageId,
     committeeName: String(row.committee_name),
     village: String(row.village || ''),
     address: String(row.address || ''),
@@ -81,6 +98,7 @@ export function initCommitteeRegistry(): void {
   registryDb.exec(`
     CREATE TABLE IF NOT EXISTS committees (
       committee_id TEXT PRIMARY KEY,
+      storage_committee_id TEXT,
       committee_name TEXT NOT NULL,
       village TEXT NOT NULL DEFAULT '',
       address TEXT NOT NULL DEFAULT '',
@@ -100,6 +118,15 @@ export function initCommitteeRegistry(): void {
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_committees_owner_unique_id_nocase
       ON committees (LOWER(owner_unique_id));
+
+    CREATE TABLE IF NOT EXISTS committee_id_reservations (
+      committee_id TEXT PRIMARY KEY COLLATE NOCASE,
+      storage_committee_id TEXT NOT NULL,
+      owner_uid TEXT DEFAULT NULL,
+      status TEXT NOT NULL CHECK(status IN ('active', 'retired')),
+      reserved_at TEXT NOT NULL,
+      retired_at TEXT DEFAULT NULL
+    );
 
     CREATE TABLE IF NOT EXISTS global_sessions (
       token TEXT PRIMARY KEY,
@@ -129,15 +156,31 @@ export function initCommitteeRegistry(): void {
       ON committee_login_directory (login_key);
   `);
 
+  // Safe additive migration for pre-existing registries without storage_committee_id column
+  const committeeCols = registryDb.prepare(`PRAGMA table_info(committees)`).all() as Array<{ name: string }>;
+  if (!committeeCols.some((c) => c.name === 'storage_committee_id')) {
+    registryDb.exec(`ALTER TABLE committees ADD COLUMN storage_committee_id TEXT`);
+  }
+  registryDb.exec(
+    `UPDATE committees
+     SET storage_committee_id = committee_id
+     WHERE storage_committee_id IS NULL OR TRIM(storage_committee_id) = ''`
+  );
+
   // Register the existing SGN Committee (data/sgn_committee.db) safely without modifying any legacy data
   const legacyOwner = defaultDb.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
   const legacySettingsRows = defaultDb.prepare(`SELECT key, value FROM app_settings`).all() as Array<{ key: string; value: string }>;
   const legacySettings: Record<string, string> = {};
   for (const r of legacySettingsRows) legacySettings[r.key] = r.value;
 
+  // Match by is_legacy OR storage_committee_id OR committee_id so renaming the legacy ID never creates a duplicate row
   const existingLegacy = registryDb
-    .prepare(`SELECT * FROM committees WHERE committee_id = ?`)
-    .get(LEGACY_COMMITTEE_ID) as any;
+    .prepare(
+      `SELECT * FROM committees
+       WHERE is_legacy = 1 OR UPPER(storage_committee_id) = UPPER(?) OR UPPER(committee_id) = UPPER(?)
+       LIMIT 1`
+    )
+    .get(LEGACY_COMMITTEE_ID, LEGACY_COMMITTEE_ID) as any;
 
   const now = new Date().toISOString();
   const legacyName = legacySettings.committeeName || COMMITTEE_NAME;
@@ -150,16 +193,19 @@ export function initCommitteeRegistry(): void {
   const legacyOwnerMobile = legacyOwner?.phone || '';
   const legacyOwnerEmail = legacyOwner?.firebase_email || PRIMARY_OWNER_EMAIL;
 
+  let activeLegacyCommitteeId = LEGACY_COMMITTEE_ID;
+
   if (!existingLegacy) {
     registryDb
       .prepare(
         `INSERT INTO committees (
-           committee_id, committee_name, village, address, logo_url,
+           committee_id, storage_committee_id, committee_name, village, address, logo_url,
            owner_user_id, owner_uid, owner_unique_id, owner_name, owner_mobile, owner_email,
            db_file, is_legacy, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 1, 'active', ?, ?)`
       )
       .run(
+        LEGACY_COMMITTEE_ID,
         LEGACY_COMMITTEE_ID,
         legacyName,
         legacyVillage,
@@ -175,6 +221,7 @@ export function initCommitteeRegistry(): void {
         now
       );
   } else {
+    activeLegacyCommitteeId = String(existingLegacy.committee_id);
     // Keep legacy committee owner metadata in sync if Owner claimed/updated credentials
     registryDb
       .prepare(
@@ -193,14 +240,32 @@ export function initCommitteeRegistry(): void {
         legacyOwnerMobile,
         legacyOwnerEmail,
         now,
-        LEGACY_COMMITTEE_ID
+        activeLegacyCommitteeId
       );
   }
 
-  // Index all existing users from the legacy DB so login lookup works seamlessly
-  const legacyUsers = defaultDb.prepare(`SELECT id, username, firebase_email, role FROM users`).all() as Array<any>;
+  // Ensure every existing committee has a permanent active reservation so no old ID can ever be overwritten or stolen
+  const allCommittees = registryDb
+    .prepare(`SELECT committee_id, storage_committee_id, owner_uid, created_at FROM committees`)
+    .all() as Array<{ committee_id: string; storage_committee_id: string; owner_uid: string | null; created_at: string }>;
+  const insRes = registryDb.prepare(
+    `INSERT OR IGNORE INTO committee_id_reservations
+       (committee_id, storage_committee_id, owner_uid, status, reserved_at, retired_at)
+     VALUES (?, ?, ?, 'active', ?, NULL)`
+  );
+  for (const c of allCommittees) {
+    insRes.run(
+      String(c.committee_id).toUpperCase(),
+      String(c.storage_committee_id || c.committee_id).toUpperCase(),
+      c.owner_uid || null,
+      c.created_at || now
+    );
+  }
+
+  // Index all existing users from the legacy DB under the active legacy committee ID so login lookup works seamlessly
+  const legacyUsers = defaultDb.prepare(`SELECT id, username, firebase_email, role, phone FROM users`).all() as Array<any>;
   for (const u of legacyUsers) {
-    syncUserLoginDirectory(LEGACY_COMMITTEE_ID, u.id, u.username, u.firebase_email || '', u.role);
+    syncUserLoginDirectory(activeLegacyCommitteeId, u.id, u.username, u.firebase_email || '', u.role, u.phone || '');
   }
 
   // Import any existing active legacy sessions into global_sessions so already-logged-in users stay signed in
@@ -215,19 +280,129 @@ export function initCommitteeRegistry(): void {
      VALUES (?, ?, ?, ?, ?, ?)`
   );
   for (const s of legacySessions) {
-    insGlobalSession.run(s.token, LEGACY_COMMITTEE_ID, s.user_id, s.role, s.expires_at, s.created_at);
+    insGlobalSession.run(s.token, activeLegacyCommitteeId, s.user_id, s.role, s.expires_at, s.created_at);
   }
 }
 
+export function normalizeCommitteeId(raw: string): string {
+  return String(raw || '').trim().toUpperCase();
+}
+
 export function isValidCommitteeId(committeeId: string): boolean {
-  return COMMITTEE_ID_REGEX.test(String(committeeId || '').trim());
+  return COMMITTEE_ID_REGEX.test(normalizeCommitteeId(committeeId));
+}
+
+export function validateCustomCommitteeIdInput(raw: string): {
+  valid: boolean;
+  normalizedId: string;
+  error?: string;
+} {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      normalizedId: '',
+      error: 'कृपया Committee ID दर्ज करें। (Please enter a Committee ID.)',
+    };
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      valid: false,
+      normalizedId: trimmed.toUpperCase(),
+      error: 'Committee ID में स्पेस नहीं होना चाहिए। केवल अंग्रेज़ी अक्षर (A-Z) और नंबर (0-9) लिखें।',
+    };
+  }
+  const normalizedId = trimmed.toUpperCase();
+  if (!CUSTOM_COMMITTEE_ID_REGEX.test(normalizedId)) {
+    return {
+      valid: false,
+      normalizedId,
+      error: 'Committee ID में केवल अंग्रेज़ी अक्षर (A-Z) और नंबर (0-9) होने चाहिए (3 से 24 अक्षर, कोई स्पेस या सिंबल नहीं)।',
+    };
+  }
+  return { valid: true, normalizedId };
+}
+
+export function getCommitteeIdReservation(committeeId: string): CommitteeIdReservationRecord | null {
+  const clean = normalizeCommitteeId(committeeId);
+  if (!clean) return null;
+  const row = registryDb
+    .prepare(`SELECT * FROM committee_id_reservations WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+    .get(clean) as any;
+  if (!row) return null;
+  return {
+    committeeId: String(row.committee_id).toUpperCase(),
+    storageCommitteeId: String(row.storage_committee_id).toUpperCase(),
+    ownerUid: row.owner_uid ? String(row.owner_uid) : null,
+    status: row.status === 'retired' ? 'retired' : 'active',
+    reservedAt: String(row.reserved_at),
+    retiredAt: row.retired_at ? String(row.retired_at) : null,
+  };
+}
+
+export function checkCommitteeIdAvailability(raw: string): {
+  available: boolean;
+  valid: boolean;
+  normalizedId: string;
+  status: 'available' | 'taken' | 'retired' | 'invalid';
+  error?: string;
+} {
+  const validation = validateCustomCommitteeIdInput(raw);
+  if (!validation.valid) {
+    return {
+      available: false,
+      valid: false,
+      normalizedId: validation.normalizedId,
+      status: 'invalid',
+      error: validation.error,
+    };
+  }
+  const normalizedId = validation.normalizedId;
+  const existingCommittee = registryDb
+    .prepare(`SELECT committee_id FROM committees WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+    .get(normalizedId);
+  if (existingCommittee) {
+    return {
+      available: false,
+      valid: true,
+      normalizedId,
+      status: 'taken',
+      error: COMMITTEE_ID_TAKEN_MESSAGE,
+    };
+  }
+  const reservation = getCommitteeIdReservation(normalizedId);
+  if (reservation) {
+    return {
+      available: false,
+      valid: true,
+      normalizedId,
+      status: reservation.status === 'retired' ? 'retired' : 'taken',
+      error: COMMITTEE_ID_TAKEN_MESSAGE,
+    };
+  }
+  return {
+    available: true,
+    valid: true,
+    normalizedId,
+    status: 'available',
+  };
 }
 
 export function getCommitteeById(committeeId: string): CommitteeRegistryRecord | null {
-  if (!committeeId) return null;
+  const clean = normalizeCommitteeId(committeeId);
+  if (!clean) return null;
   const row = registryDb
-    .prepare(`SELECT * FROM committees WHERE committee_id = ?`)
-    .get(String(committeeId).trim()) as any;
+    .prepare(`SELECT * FROM committees WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+    .get(clean) as any;
+  return row ? serializeCommitteeRow(row) : null;
+}
+
+export function getCommitteeByStorageId(storageCommitteeId: string): CommitteeRegistryRecord | null {
+  const clean = normalizeCommitteeId(storageCommitteeId);
+  if (!clean) return null;
+  const row = registryDb
+    .prepare(`SELECT * FROM committees WHERE UPPER(storage_committee_id) = UPPER(?) LIMIT 1`)
+    .get(clean) as any;
   return row ? serializeCommitteeRow(row) : null;
 }
 
@@ -271,9 +446,9 @@ export function generateUniqueCommitteeId(villageName: string): string {
   for (let attempt = 0; attempt < 25; attempt++) {
     const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
     const candidate = `CMT-${slug}-${suffix}`;
-    const exists = registryDb
-      .prepare(`SELECT committee_id FROM committees WHERE committee_id = ?`)
-      .get(candidate);
+    const exists =
+      registryDb.prepare(`SELECT committee_id FROM committees WHERE UPPER(committee_id) = UPPER(?)`).get(candidate) ||
+      registryDb.prepare(`SELECT committee_id FROM committee_id_reservations WHERE UPPER(committee_id) = UPPER(?)`).get(candidate);
     if (!exists) return candidate;
   }
   return `CMT-${slug}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
@@ -295,11 +470,11 @@ export function generateSuggestedOwnerId(ownerName: string): string {
 }
 
 function resolveCommitteeDbPath(committee: CommitteeRegistryRecord): string {
-  if (committee.isLegacy || committee.committeeId === LEGACY_COMMITTEE_ID) {
+  if (committee.isLegacy || committee.storageCommitteeId === LEGACY_COMMITTEE_ID || committee.committeeId === LEGACY_COMMITTEE_ID) {
     return DB_PATH;
   }
   const safeFile = path.basename(committee.dbFile);
-  if (!/^CMT-[A-Z0-9-]+\.db$/.test(safeFile)) {
+  if (!/^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,42})\.db$/.test(safeFile)) {
     throw new Error('Invalid committee database filename.');
   }
   const resolved = path.resolve(COMMITTEES_DIR, safeFile);
@@ -318,7 +493,7 @@ export function getCommitteeDatabaseHandle(committeeId: string): {
   if (!committee) {
     throw Object.assign(new Error('Committee workspace not found.'), { status: 404 });
   }
-  if (committee.isLegacy || committee.committeeId === LEGACY_COMMITTEE_ID) {
+  if (committee.isLegacy || committee.storageCommitteeId === LEGACY_COMMITTEE_ID || committee.committeeId === LEGACY_COMMITTEE_ID) {
     return { db: defaultDb, dbPath: DB_PATH, committee };
   }
 
@@ -353,8 +528,8 @@ export function getCommitteeDatabaseHandle(committeeId: string): {
 }
 
 export function runWithCommitteeDb<T>(committeeId: string, fn: () => T): T {
-  const { db: handle, dbPath } = getCommitteeDatabaseHandle(committeeId);
-  return committeeDbStorage.run({ db: handle, committeeId, dbPath }, fn);
+  const { db: handle, dbPath, committee } = getCommitteeDatabaseHandle(committeeId);
+  return committeeDbStorage.run({ db: handle, committeeId: committee.committeeId, dbPath }, fn);
 }
 
 export function syncUserLoginDirectory(
@@ -394,7 +569,7 @@ export function removeUserFromLoginDirectory(committeeId: string, userId: string
 }
 
 export function findLoginCommitteeIds(loginKey: string, explicitCommitteeId?: string): string[] {
-  const cleanExplicit = String(explicitCommitteeId || '').trim().toUpperCase();
+  const cleanExplicit = normalizeCommitteeId(explicitCommitteeId || '');
   if (cleanExplicit) {
     const c = getCommitteeById(cleanExplicit);
     return c ? [c.committeeId] : [];
@@ -428,7 +603,9 @@ export function findLoginCommitteeIds(loginKey: string, explicitCommitteeId?: st
 }
 
 export function registerNewCommitteeOwner(params: {
+  customCommitteeId?: string;
   requestedCommitteeId?: string;
+  storageCommitteeId?: string;
   committeeName: string;
   village: string;
   address: string;
@@ -440,50 +617,133 @@ export function registerNewCommitteeOwner(params: {
   ownerUid: string | null;
   passwordHash: string;
 }): { committee: CommitteeRegistryRecord; ownerUserId: string } {
-  const cleanRequested = String(params.requestedCommitteeId || '')
-    .trim()
-    .toUpperCase();
-  const committeeId =
-    cleanRequested &&
-    cleanRequested !== LEGACY_COMMITTEE_ID &&
-    /^CMT-[A-Z0-9-]{4,42}$/.test(cleanRequested) &&
-    !getCommitteeById(cleanRequested)
-      ? cleanRequested
-      : generateUniqueCommitteeId(params.village);
-  const dbFile = `${committeeId}.db`;
-  const dbPath = path.resolve(COMMITTEES_DIR, dbFile);
-  if (!dbPath.startsWith(COMMITTEES_DIR + path.sep)) {
-    throw new Error('Unsafe committee database path.');
+  const rawCustom = String(params.customCommitteeId || '');
+  const rawRequested = String(params.requestedCommitteeId || '');
+  const hasCustom = rawCustom.trim().length > 0;
+
+  let explicitTargetId = '';
+  if (hasCustom) {
+    const validation = validateCustomCommitteeIdInput(rawCustom);
+    if (!validation.valid) {
+      throw Object.assign(new Error(validation.error || 'Invalid custom Committee ID.'), {
+        status: 400,
+        code: 'INVALID_COMMITTEE_ID',
+      });
+    }
+    explicitTargetId = validation.normalizedId;
+  } else if (rawRequested.trim().length > 0) {
+    const normalizedReq = normalizeCommitteeId(rawRequested);
+    if (normalizedReq !== LEGACY_COMMITTEE_ID && COMMITTEE_ID_REGEX.test(normalizedReq)) {
+      explicitTargetId = normalizedReq;
+    }
   }
 
+  const rawStorage = normalizeCommitteeId(params.storageCommitteeId || '');
   const ownerUserId = `usr_owner_${crypto.randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
 
-  // 1. Insert committee metadata into central registry first (enforces UNIQUE owner_unique_id & committee_id)
-  registryDb
-    .prepare(
-      `INSERT INTO committees (
-         committee_id, committee_name, village, address, logo_url,
-         owner_user_id, owner_uid, owner_unique_id, owner_name, owner_mobile, owner_email,
-         db_file, is_legacy, status, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`
-    )
-    .run(
-      committeeId,
-      params.committeeName,
-      params.village,
-      params.address,
-      params.logoUrl,
-      ownerUserId,
-      params.ownerUid,
-      params.ownerUniqueId,
-      params.ownerName,
-      params.ownerMobile,
-      params.ownerEmail,
-      dbFile,
-      now,
-      now
-    );
+  // 1. Atomically reserve Committee ID & insert metadata using SQLite BEGIN IMMEDIATE write lock
+  //    so two concurrent requests for the exact same Committee ID can NEVER both succeed.
+  const reserveAndInsertTx = registryDb.transaction(() => {
+    let chosenCommitteeId = explicitTargetId;
+    if (chosenCommitteeId) {
+      const takenCommittee = registryDb
+        .prepare(`SELECT committee_id FROM committees WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+        .get(chosenCommitteeId);
+      const takenReservation = registryDb
+        .prepare(`SELECT committee_id FROM committee_id_reservations WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+        .get(chosenCommitteeId);
+
+      if (takenCommittee || takenReservation) {
+        if (hasCustom) {
+          throw Object.assign(new Error(COMMITTEE_ID_TAKEN_MESSAGE), {
+            status: 409,
+            code: 'COMMITTEE_ID_TAKEN',
+          });
+        }
+        // Fallback auto-generate only for non-custom bootstrap requests
+        chosenCommitteeId = generateUniqueCommitteeId(params.village);
+      }
+    } else {
+      chosenCommitteeId = generateUniqueCommitteeId(params.village);
+    }
+
+    const effectiveStorageId =
+      rawStorage && rawStorage !== LEGACY_COMMITTEE_ID && COMMITTEE_ID_REGEX.test(rawStorage)
+        ? rawStorage
+        : chosenCommitteeId;
+    const dbFile = `${effectiveStorageId}.db`;
+    const dbPath = path.resolve(COMMITTEES_DIR, dbFile);
+    if (!dbPath.startsWith(COMMITTEES_DIR + path.sep)) {
+      throw new Error('Unsafe committee database path.');
+    }
+
+    // Reserve ID first (PRIMARY KEY COLLATE NOCASE guarantees atomic uniqueness)
+    registryDb
+      .prepare(
+        `INSERT INTO committee_id_reservations (
+           committee_id, storage_committee_id, owner_uid, status, reserved_at, retired_at
+         ) VALUES (?, ?, ?, 'active', ?, NULL)`
+      )
+      .run(chosenCommitteeId, effectiveStorageId, params.ownerUid, now);
+
+    // If bootstrapping a previously renamed committee, also retire its original storage ID if different
+    if (effectiveStorageId !== chosenCommitteeId) {
+      registryDb
+        .prepare(
+          `INSERT OR IGNORE INTO committee_id_reservations (
+             committee_id, storage_committee_id, owner_uid, status, reserved_at, retired_at
+           ) VALUES (?, ?, ?, 'retired', ?, ?)`
+        )
+        .run(effectiveStorageId, effectiveStorageId, params.ownerUid, now, now);
+    }
+
+    registryDb
+      .prepare(
+        `INSERT INTO committees (
+           committee_id, storage_committee_id, committee_name, village, address, logo_url,
+           owner_user_id, owner_uid, owner_unique_id, owner_name, owner_mobile, owner_email,
+           db_file, is_legacy, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`
+      )
+      .run(
+        chosenCommitteeId,
+        effectiveStorageId,
+        params.committeeName,
+        params.village,
+        params.address,
+        params.logoUrl,
+        ownerUserId,
+        params.ownerUid,
+        params.ownerUniqueId,
+        params.ownerName,
+        params.ownerMobile,
+        params.ownerEmail,
+        dbFile,
+        now,
+        now
+      );
+
+    return { committeeId: chosenCommitteeId, dbPath };
+  });
+
+  let committeeId = '';
+  let dbPath = '';
+  try {
+    const reserved = reserveAndInsertTx.immediate();
+    committeeId = reserved.committeeId;
+    dbPath = reserved.dbPath;
+  } catch (err: any) {
+    if (err?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      if (String(err?.message || '').includes('committee_id')) {
+        throw Object.assign(new Error(COMMITTEE_ID_TAKEN_MESSAGE), {
+          status: 409,
+          code: 'COMMITTEE_ID_TAKEN',
+        });
+      }
+    }
+    throw err;
+  }
 
   // 2. Provision the isolated SQLite database for this committee
   try {
@@ -504,10 +764,11 @@ export function registerNewCommitteeOwner(params: {
     });
 
     // 3. Index Owner login keys in global login directory
-    syncUserLoginDirectory(committeeId, ownerUserId, params.ownerUniqueId, params.ownerEmail, 'owner');
+    syncUserLoginDirectory(committeeId, ownerUserId, params.ownerUniqueId, params.ownerEmail, 'owner', params.ownerMobile);
   } catch (err) {
-    // Roll back registry record & partial DB file on failure
+    // Roll back registry record, reservation & partial DB file on failure
     registryDb.prepare(`DELETE FROM committees WHERE committee_id = ?`).run(committeeId);
+    registryDb.prepare(`DELETE FROM committee_id_reservations WHERE UPPER(committee_id) = UPPER(?)`).run(committeeId);
     const cached = tenantDbPool.get(committeeId);
     if (cached) {
       tenantDbPool.delete(committeeId);
@@ -518,7 +779,7 @@ export function registerNewCommitteeOwner(params: {
       }
     }
     try {
-      if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+      if (dbPath && fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
     } catch {
       // ignore
     }
@@ -527,6 +788,136 @@ export function registerNewCommitteeOwner(params: {
 
   const created = getCommitteeById(committeeId)!;
   return { committee: created, ownerUserId };
+}
+
+/**
+ * Safely renames a committee's active Committee ID without moving, copying, or deleting
+ * any SQLite database files or Firebase accounting records (`storage_committee_id` and `db_file` stay immutable).
+ * - Atomically reserves the new Committee ID (rejects duplicates / concurrent races with 409).
+ * - Permanently marks the old Committee ID as 'retired' so no other committee can claim it AND old logins are blocked.
+ * - Updates active sessions and login directory pointers to the new Committee ID.
+ */
+export function renameCommitteeIdInRegistry(params: {
+  currentCommitteeId: string;
+  newCommitteeId: string;
+  ownerUid?: string | null;
+}): { oldCommitteeId: string; committee: CommitteeRegistryRecord } {
+  const validation = validateCustomCommitteeIdInput(params.newCommitteeId);
+  if (!validation.valid) {
+    throw Object.assign(new Error(validation.error || 'Invalid Committee ID.'), {
+      status: 400,
+      code: 'INVALID_COMMITTEE_ID',
+    });
+  }
+  const normalizedNewId = validation.normalizedId;
+  const cleanCurrentId = normalizeCommitteeId(params.currentCommitteeId);
+
+  const renameTx = registryDb.transaction(() => {
+    const currentRow = registryDb
+      .prepare(`SELECT * FROM committees WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+      .get(cleanCurrentId) as any;
+
+    if (!currentRow) {
+      throw Object.assign(new Error('Committee not found.'), { status: 404 });
+    }
+
+    const oldCommitteeId = String(currentRow.committee_id);
+    const storageCommitteeId = String(currentRow.storage_committee_id || oldCommitteeId).toUpperCase();
+    const resolvedOwnerUid = params.ownerUid || (currentRow.owner_uid ? String(currentRow.owner_uid) : null);
+
+    if (oldCommitteeId.toUpperCase() === normalizedNewId) {
+      throw Object.assign(
+        new Error('नई Committee ID पुरानी Committee ID से अलग होनी चाहिए। (New Committee ID must differ from current ID.)'),
+        { status: 400, code: 'SAME_COMMITTEE_ID' }
+      );
+    }
+
+    const existingCommittee = registryDb
+      .prepare(`SELECT committee_id FROM committees WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+      .get(normalizedNewId);
+    const existingReservation = registryDb
+      .prepare(`SELECT committee_id FROM committee_id_reservations WHERE UPPER(committee_id) = UPPER(?) LIMIT 1`)
+      .get(normalizedNewId);
+
+    if (existingCommittee || existingReservation) {
+      throw Object.assign(new Error(COMMITTEE_ID_TAKEN_MESSAGE), {
+        status: 409,
+        code: 'COMMITTEE_ID_TAKEN',
+      });
+    }
+
+    const now = new Date().toISOString();
+
+    // 1. Reserve the new Committee ID atomically
+    registryDb
+      .prepare(
+        `INSERT INTO committee_id_reservations (
+           committee_id, storage_committee_id, owner_uid, status, reserved_at, retired_at
+         ) VALUES (?, ?, ?, 'active', ?, NULL)`
+      )
+      .run(normalizedNewId, storageCommitteeId, resolvedOwnerUid, now);
+
+    // 2. Permanently retire the old Committee ID so nobody can re-claim it and old logins are rejected
+    registryDb
+      .prepare(
+        `INSERT INTO committee_id_reservations (
+           committee_id, storage_committee_id, owner_uid, status, reserved_at, retired_at
+         ) VALUES (?, ?, ?, 'retired', ?, ?)
+         ON CONFLICT(committee_id) DO UPDATE SET
+           status = 'retired',
+           retired_at = excluded.retired_at,
+           owner_uid = COALESCE(committee_id_reservations.owner_uid, excluded.owner_uid)`
+      )
+      .run(oldCommitteeId.toUpperCase(), storageCommitteeId, resolvedOwnerUid, currentRow.created_at || now, now);
+
+    // 3. Update active committee_id while preserving immutable storage_committee_id, db_file & is_legacy
+    registryDb
+      .prepare(`UPDATE committees SET committee_id = ?, updated_at = ? WHERE committee_id = ?`)
+      .run(normalizedNewId, now, oldCommitteeId);
+
+    // 4. Re-point active sessions & login directory to the new Committee ID
+    registryDb
+      .prepare(`UPDATE global_sessions SET committee_id = ? WHERE committee_id = ?`)
+      .run(normalizedNewId, oldCommitteeId);
+
+    registryDb
+      .prepare(`UPDATE committee_login_directory SET committee_id = ?, updated_at = ? WHERE committee_id = ?`)
+      .run(normalizedNewId, now, oldCommitteeId);
+
+    return { oldCommitteeId, newCommitteeId: normalizedNewId };
+  });
+
+  let outcome: { oldCommitteeId: string; newCommitteeId: string };
+  registryDb.pragma('foreign_keys = OFF');
+  try {
+    outcome = renameTx.immediate();
+  } catch (err: any) {
+    if (err?.code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || err?.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      throw Object.assign(new Error(COMMITTEE_ID_TAKEN_MESSAGE), {
+        status: 409,
+        code: 'COMMITTEE_ID_TAKEN',
+      });
+    }
+    throw err;
+  } finally {
+    registryDb.pragma('foreign_keys = ON');
+  }
+
+  // Verify foreign key integrity after atomic primary-key re-pointing
+  const fkViolations = registryDb.pragma('foreign_key_check') as Array<any>;
+  if (Array.isArray(fkViolations) && fkViolations.length > 0) {
+    throw new Error('Registry foreign key integrity check failed after Committee ID update.');
+  }
+
+  // Re-key open SQLite connection handle in memory (underlying file path did NOT change)
+  const cached = tenantDbPool.get(outcome.oldCommitteeId);
+  if (cached) {
+    tenantDbPool.delete(outcome.oldCommitteeId);
+    tenantDbPool.set(outcome.newCommitteeId, cached);
+  }
+
+  const updated = getCommitteeById(outcome.newCommitteeId)!;
+  return { oldCommitteeId: outcome.oldCommitteeId, committee: updated };
 }
 
 export function updateCommitteeProfileInRegistry(
@@ -566,9 +957,9 @@ export function updateCommitteeProfileInRegistry(
       patch.ownerEmail ?? existing.ownerEmail,
       patch.ownerUid !== undefined ? patch.ownerUid : existing.ownerUid,
       now,
-      committeeId
+      existing.committeeId
     );
-  return getCommitteeById(committeeId)!;
+  return getCommitteeById(existing.committeeId)!;
 }
 
 export function createGlobalSession(params: {

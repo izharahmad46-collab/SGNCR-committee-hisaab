@@ -27,6 +27,7 @@ export function isPrimaryAdminOrOwner(role?: string | null): boolean {
 
 export interface CommitteeProfile {
   committeeId: string;
+  storageCommitteeId?: string;
   committeeName: string;
   village: string;
   address: string;

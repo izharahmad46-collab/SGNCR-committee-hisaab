@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   Crown,
@@ -20,13 +20,19 @@ import {
   Phone,
   KeyRound,
   Lock,
+  Loader2,
+  Hash,
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import { signInWithGoogle, tryRegisterOwnerFirebaseEmailPassword } from '../firebase';
 import {
+  COMMITTEE_ID_TAKEN_MESSAGE,
+  checkCommitteeIdAvailabilityInFirestore,
   ensureFirebaseUserProfile,
   isFirebaseTenantAuthenticated,
   registerCommitteeInFirestore,
+  saveLastCommitteeMetaForUid,
+  validateCustomCommitteeId,
 } from '../lib/firestoreSync';
 import type { AuthUser, CommitteeProfile } from '../types';
 import { COMMITTEE_LOGO_URL } from '../i18n/translations';
@@ -58,6 +64,12 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
   const [linkingGoogle, setLinkingGoogle] = useState(false);
 
   // Step 2: Committee Details fields
+  const [customCommitteeId, setCustomCommitteeId] = useState('');
+  const [committeeIdCheck, setCommitteeIdCheck] = useState<{
+    state: 'idle' | 'checking' | 'available' | 'taken' | 'invalid';
+    message: string;
+    normalizedId: string;
+  }>({ state: 'idle', message: '', normalizedId: '' });
   const [committeeName, setCommitteeName] = useState('');
   const [village, setVillage] = useState('');
   const [address, setAddress] = useState('');
@@ -75,6 +87,76 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
+
+  // Live debounced availability check for Custom Committee ID (checks Server Registry + Firebase Firestore)
+  useEffect(() => {
+    const raw = customCommitteeId;
+    if (!raw.trim()) {
+      setCommitteeIdCheck({ state: 'idle', message: '', normalizedId: '' });
+      return;
+    }
+    const localValidation = validateCustomCommitteeId(raw);
+    if (!localValidation.valid) {
+      setCommitteeIdCheck({
+        state: 'invalid',
+        message: localValidation.error || 'अमान्य Committee ID फॉर्मेट।',
+        normalizedId: localValidation.normalizedId,
+      });
+      return;
+    }
+
+    let cancelled = false;
+    setCommitteeIdCheck({
+      state: 'checking',
+      message: 'उपलब्धता जांच रहे हैं... (Checking availability...)',
+      normalizedId: localValidation.normalizedId,
+    });
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const [serverRes, firestoreRes] = await Promise.all([
+          apiRequest<{
+            available: boolean;
+            valid: boolean;
+            normalizedId: string;
+            status: string;
+            error?: string;
+          }>(`/api/committees/check-committee-id?committeeId=${encodeURIComponent(localValidation.normalizedId)}`, {
+            skipAuth: true,
+          }).catch(() => null),
+          checkCommitteeIdAvailabilityInFirestore(localValidation.normalizedId).catch(() => null),
+        ]);
+        if (cancelled) return;
+
+        if ((serverRes && !serverRes.available) || (firestoreRes && !firestoreRes.available)) {
+          setCommitteeIdCheck({
+            state: 'taken',
+            message: serverRes?.error || firestoreRes?.error || COMMITTEE_ID_TAKEN_MESSAGE,
+            normalizedId: localValidation.normalizedId,
+          });
+          return;
+        }
+        setCommitteeIdCheck({
+          state: 'available',
+          message: `"${localValidation.normalizedId}" उपलब्ध है — यह ID केवल आपकी कमिटी के लिए रिज़र्व होगी।`,
+          normalizedId: localValidation.normalizedId,
+        });
+      } catch {
+        if (!cancelled) {
+          setCommitteeIdCheck({
+            state: 'idle',
+            message: '',
+            normalizedId: localValidation.normalizedId,
+          });
+        }
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [customCommitteeId]);
 
   async function handleSuggestOwnerId() {
     setError('');
@@ -186,6 +268,19 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
     const cleanCommitteeName = committeeName.trim();
     const cleanVillage = village.trim();
     const cleanAddress = address.trim();
+    const rawCustomId = customCommitteeId.trim();
+
+    if (rawCustomId) {
+      const idCheck = validateCustomCommitteeId(rawCustomId);
+      if (!idCheck.valid) {
+        setError(idCheck.error || 'अमान्य Custom Committee ID।');
+        return;
+      }
+      if (committeeIdCheck.state === 'taken') {
+        setError(COMMITTEE_ID_TAKEN_MESSAGE);
+        return;
+      }
+    }
 
     if (cleanCommitteeName.length < 3) {
       setError('Committee Name must be at least 3 characters.');
@@ -202,6 +297,23 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
 
     setSubmitting(true);
     try {
+      let validatedCustomId: string | undefined;
+      if (rawCustomId) {
+        const normalizedCustom = rawCustomId.toUpperCase();
+        const fsCheck = await checkCommitteeIdAvailabilityInFirestore(normalizedCustom);
+        if (!fsCheck.available) {
+          setCommitteeIdCheck({
+            state: 'taken',
+            message: fsCheck.error || COMMITTEE_ID_TAKEN_MESSAGE,
+            normalizedId: normalizedCustom,
+          });
+          setError(fsCheck.error || COMMITTEE_ID_TAKEN_MESSAGE);
+          setSubmitting(false);
+          return;
+        }
+        validatedCustomId = normalizedCustom;
+      }
+
       let activeFbUser: FirebaseUser | null = linkedFbUser;
       let freshToken = linkedIdToken;
       if (activeFbUser) {
@@ -235,6 +347,7 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
         method: 'POST',
         skipAuth: true,
         body: {
+          customCommitteeId: validatedCustomId,
           ownerName: ownerName.trim(),
           ownerMobile: ownerMobile.trim(),
           ownerUniqueId: ownerUniqueId.trim().toUpperCase(),
@@ -256,8 +369,9 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
       setRegisteredUser(res.user);
       setRegisteredCommittee(res.committee);
 
-      // Immediately sync isolated committee + immutable owner_lock to Firestore when Firebase Auth is active
+      // Immediately sync isolated committee + immutable owner_lock + global ID reservation to Firestore
       if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+        saveLastCommitteeMetaForUid(activeFbUser.uid, res.committee);
         try {
           await registerCommitteeInFirestore(res.committee, activeFbUser);
           setFirestoreSynced(true);
@@ -560,6 +674,69 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
       {/* STEP 2: COMMITTEE DETAILS */}
       {step === 2 && (
         <form onSubmit={handleFinalRegister} className="space-y-3.5">
+          {/* Custom Committee ID Picker */}
+          <div className="p-3.5 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/60 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                Custom Committee ID <span className="font-normal text-slate-500 dark:text-slate-400">(अपनी पसंद की आसान ID चुनें)</span>
+              </label>
+              {customCommitteeId.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setCustomCommitteeId('')}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 underline"
+                >
+                  Auto ID Use करें
+                </button>
+              )}
+            </div>
+            <div className="relative">
+              <Hash className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                maxLength={24}
+                value={customCommitteeId}
+                onChange={(e) => setCustomCommitteeId(e.target.value.toUpperCase())}
+                placeholder="e.g. SGNCR, RAGDIIH, AMANAT01 (या खाली छोड़ें)"
+                className={`w-full min-h-[42px] pl-9 pr-10 rounded-xl border bg-white dark:bg-slate-900 text-sm font-data uppercase text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 ${
+                  committeeIdCheck.state === 'taken' || committeeIdCheck.state === 'invalid'
+                    ? 'border-red-400 dark:border-red-700 focus:ring-red-500'
+                    : committeeIdCheck.state === 'available'
+                    ? 'border-emerald-500 dark:border-emerald-600 focus:ring-[#0B4F32]'
+                    : 'border-slate-300 dark:border-slate-700 focus:ring-[#0B4F32]'
+                }`}
+              />
+              <div className="absolute right-3 top-1/2 -translate-y-1/2">
+                {committeeIdCheck.state === 'checking' && (
+                  <Loader2 className="w-4 h-4 animate-spin text-slate-400" />
+                )}
+                {committeeIdCheck.state === 'available' && (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                )}
+                {(committeeIdCheck.state === 'taken' || committeeIdCheck.state === 'invalid') && (
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400" />
+                )}
+              </div>
+            </div>
+            {committeeIdCheck.message ? (
+              <p
+                className={`text-xs font-medium ${
+                  committeeIdCheck.state === 'available'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : committeeIdCheck.state === 'checking'
+                    ? 'text-slate-500 dark:text-slate-400'
+                    : 'text-red-600 dark:text-red-400'
+                }`}
+              >
+                {committeeIdCheck.message}
+              </p>
+            ) : (
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                केवल अंग्रेज़ी अक्षर (A-Z) और नंबर (0-9), बिना स्पेस (3–24 अक्षर)। खाली छोड़ने पर सिस्टम यूनिक ID बनाएगा।
+              </p>
+            )}
+          </div>
+
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
               Committee Name *

@@ -9,6 +9,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -40,16 +41,75 @@ import type {
   TransactionRecord,
 } from '../types';
 
+export const CUSTOM_COMMITTEE_ID_REGEX = /^[A-Z0-9]{3,24}$/;
+export const VALID_COMMITTEE_ID_REGEX = /^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$/;
+export const COMMITTEE_ID_TAKEN_MESSAGE =
+  'यह Committee ID पहले से किसी अन्य कमिटी के पास है। कृपया दूसरी ID चुनें।';
+
+export function normalizeCommitteeId(raw: string | null | undefined): string {
+  return String(raw || '').trim().toUpperCase();
+}
+
+export function isValidCommitteeIdFormat(raw: string | null | undefined): boolean {
+  return VALID_COMMITTEE_ID_REGEX.test(normalizeCommitteeId(raw));
+}
+
+export function validateCustomCommitteeId(raw: string): {
+  valid: boolean;
+  normalizedId: string;
+  error?: string;
+} {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return {
+      valid: false,
+      normalizedId: '',
+      error: 'कृपया Committee ID दर्ज करें।',
+    };
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      valid: false,
+      normalizedId: trimmed.toUpperCase(),
+      error: 'Committee ID में स्पेस नहीं होना चाहिए। केवल अंग्रेज़ी अक्षर (A-Z) और नंबर (0-9) लिखें।',
+    };
+  }
+  const normalizedId = trimmed.toUpperCase();
+  if (!CUSTOM_COMMITTEE_ID_REGEX.test(normalizedId)) {
+    return {
+      valid: false,
+      normalizedId,
+      error: 'Committee ID में केवल अंग्रेज़ी अक्षर (A-Z) और नंबर (0-9) होने चाहिए (3 से 24 अक्षर, कोई स्पेस या सिंबल नहीं)।',
+    };
+  }
+  return { valid: true, normalizedId };
+}
+
+/**
+ * Resolves the immutable Firestore storage document ID for a committee so renaming
+ * the active Committee ID NEVER moves, overwrites, or loses any existing cloud records.
+ */
+export function getCommitteeStorageId(committee?: CommitteeProfile | null): string {
+  const raw = committee?.storageCommitteeId || committee?.committeeId || 'CMT-SGN-0001';
+  return String(raw).trim().slice(0, 48).toUpperCase();
+}
+
 export interface FirestoreKnownCounts {
   funds: number;
   members: number;
   transactions: number;
+  staff?: number;
+  positions?: number;
+  meetings?: number;
+  marriageFund?: number;
+  nonZeroFunds?: number;
 }
 
 /**
  * Rule 2 — Block Empty Overwrites:
- * Never allow an empty local state (0 funds or 0 members when Firestore already has records)
- * to overwrite or sync over existing Firebase Firestore data.
+ * Never allow an empty or freshly-reset local state (0 funds, 0 members, 0 transactions,
+ * or 0-balance default funds when Firestore already has real records) to overwrite existing
+ * Firebase Firestore data.
  */
 export function shouldBlockEmptyFirestoreOverwrite(
   payload: CloudSyncPayload,
@@ -58,12 +118,21 @@ export function shouldBlockEmptyFirestoreOverwrite(
   const hasAnyFunds = Array.isArray(payload.funds) && payload.funds.length > 0;
   const hasAnyMembers = Array.isArray(payload.members) && payload.members.length > 0;
   const hasAnyTxns = Array.isArray(payload.transactions) && payload.transactions.length > 0;
+  const hasAnyStaff = Array.isArray(payload.staff) && payload.staff.length > 0;
+  const hasAnyPositions = Array.isArray(payload.positions) && payload.positions.length > 0;
   const hasAnyBankOrStaff =
-    (Array.isArray(payload.bankAccounts) && payload.bankAccounts.length > 0) ||
-    (Array.isArray(payload.staff) && payload.staff.length > 0);
+    (Array.isArray(payload.bankAccounts) && payload.bankAccounts.length > 0) || hasAnyStaff;
+  const localNonZeroFunds = Array.isArray(payload.funds)
+    ? payload.funds.filter(
+        (f) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0
+      ).length
+    : 0;
 
   if (!hasAnyFunds && !hasAnyMembers && !hasAnyTxns && !hasAnyBankOrStaff) {
-    return { blocked: true, reason: 'Blocked empty local state from overwriting Firestore (0 funds, 0 members, 0 transactions).' };
+    return {
+      blocked: true,
+      reason: 'Blocked empty local state from overwriting Firestore (0 funds, 0 members, 0 transactions).',
+    };
   }
   if (!hasAnyFunds) {
     return { blocked: true, reason: 'Blocked empty local funds (0 funds) from overwriting Firestore.' };
@@ -85,6 +154,24 @@ export function shouldBlockEmptyFirestoreOverwrite(
       return {
         blocked: true,
         reason: `Blocked empty local funds (0) from overwriting ${knownCounts.funds} saved Firestore funds.`,
+      };
+    }
+    if ((knownCounts.staff || 0) > 0 && !hasAnyStaff) {
+      return {
+        blocked: true,
+        reason: `Blocked empty local staff (0) from overwriting ${knownCounts.staff} saved Firestore staff records.`,
+      };
+    }
+    if ((knownCounts.positions || 0) > 0 && !hasAnyPositions) {
+      return {
+        blocked: true,
+        reason: `Blocked empty local committee positions (0) from overwriting ${knownCounts.positions} saved Firestore positions.`,
+      };
+    }
+    if ((knownCounts.nonZeroFunds || 0) > 0 && localNonZeroFunds === 0 && !hasAnyTxns) {
+      return {
+        blocked: true,
+        reason: `Blocked zero-balance default funds from overwriting ${knownCounts.nonZeroFunds} non-zero Firestore fund balances.`,
       };
     }
   }
@@ -931,23 +1018,44 @@ export async function fetchCloudStatus(fbUser: FirebaseUser | null): Promise<Clo
   }
 }
 
-export function subscribeToFirestoreUpdates(onChange: () => void): Unsubscribe {
-  if (!auth.currentUser || !auth.currentUser.emailVerified) {
+export function subscribeToFirestoreUpdates(
+  onChange: () => void,
+  committee?: CommitteeProfile | null,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Unsubscribe {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
     return () => {};
   }
 
+  const cid = getCommitteeStorageId(committee);
+  const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
+
+  if (isLegacy && !fbUser.emailVerified) {
+    return () => {};
+  }
+  if (!isLegacy && !isValidCommitteeIdFormat(cid)) {
+    return () => {};
+  }
+
+  const targetRef = isLegacy
+    ? doc(db, 'app_settings', 'default')
+    : doc(db, 'committees', cid, 'settings', 'default');
+
   let initialSkipped = false;
   return onSnapshot(
-    doc(db, 'app_settings', 'default'),
-    () => {
+    targetRef,
+    (snap) => {
       if (!initialSkipped) {
         initialSkipped = true;
         return;
       }
-      onChange();
+      if (snap.exists()) {
+        onChange();
+      }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, 'app_settings/default');
+      // Never crash the app or clear existing UI state on transient offline/permission listener errors
+      console.warn('[FirestoreListener] Non-fatal listener warning:', error?.message || error);
     }
   );
 }
@@ -1156,6 +1264,186 @@ export async function syncSettingsToFirestore(settings: AppSettings): Promise<bo
 // PHASE 1: MULTI-COMMITTEE ISOLATED FIRESTORE TENANT REGISTRATION & SYNC
 // =========================================================================
 
+export async function checkCommitteeIdAvailabilityInFirestore(rawCommitteeId: string): Promise<{
+  available: boolean;
+  valid: boolean;
+  normalizedId: string;
+  status: 'available' | 'taken' | 'retired' | 'invalid' | 'unavailable';
+  error?: string;
+}> {
+  const check = validateCustomCommitteeId(rawCommitteeId);
+  if (!check.valid) {
+    return {
+      available: false,
+      valid: false,
+      normalizedId: check.normalizedId,
+      status: 'invalid',
+      error: check.error,
+    };
+  }
+  const normalizedId = check.normalizedId;
+  try {
+    const snap = await getDoc(doc(db, 'committee_id_registry', normalizedId));
+    if (snap.exists()) {
+      const data = snap.data();
+      return {
+        available: false,
+        valid: true,
+        normalizedId,
+        status: data?.status === 'retired' ? 'retired' : 'taken',
+        error: COMMITTEE_ID_TAKEN_MESSAGE,
+      };
+    }
+    return {
+      available: true,
+      valid: true,
+      normalizedId,
+      status: 'available',
+    };
+  } catch {
+    // Graceful fallback when offline or Firestore unavailable — server atomic registry remains authoritative
+    return {
+      available: true,
+      valid: true,
+      normalizedId,
+      status: 'unavailable',
+    };
+  }
+}
+
+/**
+ * Atomically reserves a Committee ID in Firebase Firestore (`/committee_id_registry/{committeeId}`)
+ * using `runTransaction` so two concurrent requests can never claim the same ID.
+ */
+export async function reserveCommitteeIdInFirestore(params: {
+  committeeId: string;
+  storageCommitteeId?: string;
+  fbUser: FirebaseUser;
+}): Promise<{ reserved: boolean; alreadyMine?: boolean; taken?: boolean; error?: string }> {
+  const { fbUser } = params;
+  if (!isFirebaseTenantAuthenticated(fbUser)) {
+    return { reserved: false, error: 'Firebase authentication required.' };
+  }
+  const cid = normalizeCommitteeId(params.committeeId);
+  const storageCid = normalizeCommitteeId(params.storageCommitteeId || cid);
+  if (!isValidCommitteeIdFormat(cid) || !isValidCommitteeIdFormat(storageCid)) {
+    return { reserved: false, error: 'Invalid Committee ID format.' };
+  }
+
+  const resRef = doc(db, 'committee_id_registry', cid);
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(resRef);
+      if (snap.exists()) {
+        const data = snap.data();
+        if (data?.ownerUid === fbUser.uid && data?.status === 'active') {
+          return { reserved: true, alreadyMine: true };
+        }
+        return { reserved: false, taken: true, error: COMMITTEE_ID_TAKEN_MESSAGE };
+      }
+      tx.set(resRef, {
+        committeeId: cid,
+        storageCommitteeId: storageCid,
+        ownerUid: fbUser.uid,
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return { reserved: true };
+    });
+    return result;
+  } catch (err: any) {
+    return {
+      reserved: false,
+      error: err instanceof Error ? err.message : 'Unable to reserve Committee ID in Firestore.',
+    };
+  }
+}
+
+/**
+ * Atomically updates a committee's active Committee ID in Firebase Firestore without moving or deleting
+ * any existing accounting documents:
+ * 1) Reserves the new Committee ID in `/committee_id_registry/{newCommitteeId}` (rejects if taken)
+ * 2) Retires the old Committee ID in `/committee_id_registry/{oldCommitteeId}` permanently
+ * 3) Updates `activeCommitteeId` on `/committees/{storageCommitteeId}` (or `/app_settings/default` for legacy)
+ */
+export async function renameCommitteeIdInFirestore(params: {
+  oldCommitteeId: string;
+  newCommitteeId: string;
+  storageCommitteeId?: string;
+  isLegacy?: boolean;
+  fbUser: FirebaseUser;
+}): Promise<{ updated: boolean; error?: string }> {
+  const { fbUser } = params;
+  if (!isFirebaseTenantAuthenticated(fbUser)) {
+    return { updated: false, error: 'Firebase authentication required.' };
+  }
+  const oldCid = normalizeCommitteeId(params.oldCommitteeId);
+  const newCid = normalizeCommitteeId(params.newCommitteeId);
+  const storageCid = normalizeCommitteeId(params.storageCommitteeId || oldCid);
+  const isLegacy = Boolean(params.isLegacy || storageCid === 'CMT-SGN-0001');
+
+  if (!isValidCommitteeIdFormat(oldCid) || !isValidCommitteeIdFormat(newCid)) {
+    return { updated: false, error: 'Invalid Committee ID format.' };
+  }
+
+  const newResRef = doc(db, 'committee_id_registry', newCid);
+  const oldResRef = doc(db, 'committee_id_registry', oldCid);
+  const committeeDocRef = isLegacy
+    ? doc(db, 'app_settings', 'default')
+    : doc(db, 'committees', storageCid);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const [newSnap, oldSnap, parentSnap] = await Promise.all([
+        tx.get(newResRef),
+        tx.get(oldResRef),
+        tx.get(committeeDocRef).catch(() => null),
+      ]);
+
+      if (newSnap.exists()) {
+        const existingData = newSnap.data();
+        if (!(existingData?.ownerUid === fbUser.uid && existingData?.storageCommitteeId === storageCid && existingData?.status === 'active')) {
+          throw new Error(COMMITTEE_ID_TAKEN_MESSAGE);
+        }
+      } else {
+        tx.set(newResRef, {
+          committeeId: newCid,
+          storageCommitteeId: storageCid,
+          ownerUid: fbUser.uid,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      if (oldSnap.exists()) {
+        const oldData = oldSnap.data();
+        if (oldData?.ownerUid === fbUser.uid && oldData?.status === 'active') {
+          tx.update(oldResRef, {
+            status: 'retired',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      if (parentSnap && parentSnap.exists()) {
+        tx.update(committeeDocRef, {
+          activeCommitteeId: newCid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+
+    return { updated: true };
+  } catch (err: any) {
+    return {
+      updated: false,
+      error: err instanceof Error ? err.message : 'Unable to sync renamed Committee ID to Firestore.',
+    };
+  }
+}
+
 export async function registerCommitteeInFirestore(
   committee: CommitteeProfile,
   fbUser: FirebaseUser
@@ -1164,16 +1452,17 @@ export async function registerCommitteeInFirestore(
     throw new Error('An authenticated Firebase account is required to register committee records in Cloud Firestore.');
   }
 
-  const cid = clip(committee.committeeId, 48).toUpperCase();
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) {
+  const storageCid = getCommitteeStorageId(committee);
+  const activeCid = clip(committee.committeeId, 48).toUpperCase();
+  if (!isValidCommitteeIdFormat(storageCid) || !isValidCommitteeIdFormat(activeCid)) {
     throw new Error('Invalid Unique Committee ID format.');
   }
 
-  const committeeRef = doc(db, 'committees', cid);
-  const lockRef = doc(db, 'committees', cid, 'owner_lock', 'primary');
-  const settingsRef = doc(db, 'committees', cid, 'settings', 'default');
+  const committeeRef = doc(db, 'committees', storageCid);
+  const lockRef = doc(db, 'committees', storageCid, 'owner_lock', 'primary');
+  const settingsRef = doc(db, 'committees', storageCid, 'settings', 'default');
   const auditId = sanitizeId(`aud_reg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-  const auditRef = doc(db, 'committees', cid, 'audit_logs', auditId);
+  const auditRef = doc(db, 'committees', storageCid, 'audit_logs', auditId);
 
   const safeLogo =
     committee.logoUrl && committee.logoUrl.length <= 500 && !committee.logoUrl.startsWith('data:')
@@ -1181,7 +1470,8 @@ export async function registerCommitteeInFirestore(
       : '';
 
   const committeePayload: Record<string, unknown> = {
-    committeeId: cid,
+    committeeId: storageCid,
+    activeCommitteeId: activeCid,
     committeeName: clip(committee.committeeName, 200),
     village: clip(committee.village, 160),
     address: clip(committee.address, 300),
@@ -1196,7 +1486,7 @@ export async function registerCommitteeInFirestore(
   if (safeLogo) committeePayload.logoUrl = safeLogo;
 
   const lockPayload: Record<string, unknown> = {
-    committeeId: cid,
+    committeeId: storageCid,
     ownerUid: fbUser.uid,
     ownerUniqueId: clip(committee.ownerUniqueId, 48),
     createdAt: serverTimestamp(),
@@ -1204,7 +1494,7 @@ export async function registerCommitteeInFirestore(
   if (fbUser.email) lockPayload.ownerEmail = clip(fbUser.email.toLowerCase(), 254);
 
   const settingsPayload: Record<string, unknown> = {
-    committeeId: cid,
+    committeeId: storageCid,
     committeeName: clip(committee.committeeName, 200),
     village: clip(committee.village, 160),
     address: clip(committee.address, 300),
@@ -1215,14 +1505,14 @@ export async function registerCommitteeInFirestore(
 
   const auditPayload: Record<string, unknown> = {
     id: auditId,
-    committeeId: cid,
+    committeeId: storageCid,
     ownerUid: fbUser.uid,
     timestamp: new Date().toISOString(),
     actorId: fbUser.uid,
     actorName: clip(committee.ownerName || fbUser.displayName || 'Committee Owner', 120),
     action: 'COMMITTEE_REGISTERED_IN_FIRESTORE',
     entityType: 'committee',
-    entityId: cid,
+    entityId: activeCid,
     reason: clip(`Single Owner (${committee.ownerUniqueId}) registered isolated committee ${committee.committeeName}`, 500),
     createdAt: serverTimestamp(),
   };
@@ -1242,10 +1532,22 @@ export async function registerCommitteeInFirestore(
 
     if (existsForOwner) {
       await updateCommitteeProfileInFirestore(committee, fbUser);
-      return { synced: true, committeeId: cid };
+      await reserveCommitteeIdInFirestore({
+        committeeId: activeCid,
+        storageCommitteeId: storageCid,
+        fbUser,
+      }).catch(() => {});
+      return { synced: true, committeeId: activeCid };
     }
 
-    // Atomic batch: creates /committees/{id} + immutable /owner_lock/primary + /settings/default + /audit_logs/{id}
+    // Atomically reserve the Committee ID in global uniqueness registry first
+    await reserveCommitteeIdInFirestore({
+      committeeId: activeCid,
+      storageCommitteeId: storageCid,
+      fbUser,
+    }).catch(() => {});
+
+    // Atomic batch: creates /committees/{storageCid} + immutable /owner_lock/primary + /settings/default + /audit_logs/{id}
     const batch = writeBatch(db);
     batch.set(committeeRef, committeePayload);
     batch.set(lockRef, lockPayload);
@@ -1253,9 +1555,9 @@ export async function registerCommitteeInFirestore(
     batch.set(auditRef, auditPayload);
     await batch.commit();
 
-    return { synced: true, committeeId: cid };
+    return { synced: true, committeeId: activeCid };
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `committees/${cid}`);
+    handleFirestoreError(error, OperationType.CREATE, `committees/${storageCid}`);
   }
 }
 
@@ -1267,13 +1569,14 @@ export async function updateCommitteeProfileInFirestore(
     return false;
   }
 
-  const cid = clip(committee.committeeId, 48).toUpperCase();
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  const storageCid = getCommitteeStorageId(committee);
+  const activeCid = clip(committee.committeeId, 48).toUpperCase();
+  if (!isValidCommitteeIdFormat(storageCid) || !isValidCommitteeIdFormat(activeCid)) return false;
 
-  const committeeRef = doc(db, 'committees', cid);
-  const settingsRef = doc(db, 'committees', cid, 'settings', 'default');
+  const committeeRef = doc(db, 'committees', storageCid);
+  const settingsRef = doc(db, 'committees', storageCid, 'settings', 'default');
   const auditId = sanitizeId(`aud_upd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
-  const auditRef = doc(db, 'committees', cid, 'audit_logs', auditId);
+  const auditRef = doc(db, 'committees', storageCid, 'audit_logs', auditId);
 
   const safeLogo =
     committee.logoUrl && committee.logoUrl.length <= 500 && !committee.logoUrl.startsWith('data:')
@@ -1281,6 +1584,7 @@ export async function updateCommitteeProfileInFirestore(
       : '';
 
   const updatePayload: Record<string, unknown> = {
+    activeCommitteeId: activeCid,
     committeeName: clip(committee.committeeName, 200),
     village: clip(committee.village, 160),
     address: clip(committee.address, 300),
@@ -1291,7 +1595,7 @@ export async function updateCommitteeProfileInFirestore(
   if (safeLogo) updatePayload.logoUrl = safeLogo;
 
   const settingsPayload: Record<string, unknown> = {
-    committeeId: cid,
+    committeeId: storageCid,
     committeeName: clip(committee.committeeName, 200),
     village: clip(committee.village, 160),
     address: clip(committee.address, 300),
@@ -1302,14 +1606,14 @@ export async function updateCommitteeProfileInFirestore(
 
   const auditPayload: Record<string, unknown> = {
     id: auditId,
-    committeeId: cid,
+    committeeId: storageCid,
     ownerUid: fbUser.uid,
     timestamp: new Date().toISOString(),
     actorId: fbUser.uid,
     actorName: clip(committee.ownerName || fbUser.displayName || 'Committee Owner', 120),
     action: 'COMMITTEE_PROFILE_UPDATED',
     entityType: 'committee',
-    entityId: cid,
+    entityId: activeCid,
     reason: clip(`Owner updated committee profile (${committee.committeeName}, ${committee.village})`, 500),
     createdAt: serverTimestamp(),
   };
@@ -1322,21 +1626,157 @@ export async function updateCommitteeProfileInFirestore(
     await batch.commit();
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `committees/${cid}`);
+    handleFirestoreError(error, OperationType.UPDATE, `committees/${storageCid}`);
   }
+}
+
+const LAST_COMMITTEE_META_PREFIX = 'amanat_last_committee_v1:';
+const SNAPSHOT_CACHE_PREFIX = 'amanat_cloud_snapshot_v1:';
+
+/**
+ * Remembers the last verified Committee metadata strictly scoped to a specific Firebase UID
+ * so after a 24-hour Render restart the user ALWAYS re-attaches to their exact Committee ID
+ * and NEVER gets routed to a newly generated empty committee.
+ */
+export function saveLastCommitteeMetaForUid(uid: string | null | undefined, committee: CommitteeProfile | null): void {
+  if (!uid || !committee || !committee.committeeId) return;
+  try {
+    const cleanUid = String(uid).trim();
+    const cid = normalizeCommitteeId(committee.committeeId);
+    const storageCid = getCommitteeStorageId(committee);
+    if (!cleanUid || !isValidCommitteeIdFormat(cid)) return;
+    // Only cache committees that either match this UID or are the legacy workspace
+    if (!committee.isLegacy && committee.ownerUid && committee.ownerUid !== cleanUid) return;
+    localStorage.setItem(
+      `${LAST_COMMITTEE_META_PREFIX}${cleanUid}`,
+      JSON.stringify({
+        committeeId: cid,
+        storageCommitteeId: storageCid,
+        committeeName: committee.committeeName || '',
+        village: committee.village || '',
+        address: committee.address || '',
+        logoUrl: committee.logoUrl || '/assets/amanat-logo.png',
+        ownerUniqueId: committee.ownerUniqueId || '',
+        ownerName: committee.ownerName || '',
+        ownerMobile: committee.ownerMobile || '',
+        ownerEmail: committee.ownerEmail || null,
+        ownerUid: committee.ownerUid || cleanUid,
+        isLegacy: Boolean(committee.isLegacy || storageCid === 'CMT-SGN-0001'),
+        status: 'active',
+        createdAt: committee.createdAt || '',
+        updatedAt: new Date().toISOString(),
+      })
+    );
+  } catch {
+    // Ignore storage errors in restricted WebViews
+  }
+}
+
+export function getLastCommitteeMetaForUid(uid: string | null | undefined): CommitteeProfile | null {
+  if (!uid) return null;
+  try {
+    const cleanUid = String(uid).trim();
+    const raw = localStorage.getItem(`${LAST_COMMITTEE_META_PREFIX}${cleanUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CommitteeProfile;
+    if (!parsed || typeof parsed !== 'object' || !parsed.committeeId) return null;
+    if (!parsed.isLegacy && parsed.ownerUid && parsed.ownerUid !== cleanUid) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read-only local display fallback cache strictly isolated by (uid + committeeId).
+ * Used ONLY when Firebase/Internet fails temporarily so old data is NEVER replaced with empty 0s.
+ * Never written back to Firestore.
+ */
+export function saveCommitteeSnapshotCache(
+  uid: string | null | undefined,
+  committeeId: string | null | undefined,
+  snapshot: FirestoreHydrationSnapshot
+): void {
+  if (!uid || !committeeId || !snapshot.hasData || snapshot.loadError) return;
+  try {
+    const key = `${SNAPSHOT_CACHE_PREFIX}${String(uid).trim()}:${String(committeeId).trim().toUpperCase()}`;
+    const safeCopy: FirestoreHydrationSnapshot = {
+      ...snapshot,
+      loadError: null,
+      failedCollections: [],
+      partialError: false,
+      fetchedAt: snapshot.fetchedAt || new Date().toISOString(),
+    };
+    localStorage.setItem(key, JSON.stringify(safeCopy));
+  } catch {
+    // Ignore quota limits — Firestore persistentLocalCache remains primary offline store
+  }
+}
+
+export function loadCommitteeSnapshotCache(
+  uid: string | null | undefined,
+  committeeId: string | null | undefined
+): FirestoreHydrationSnapshot | null {
+  if (!uid || !committeeId) return null;
+  try {
+    const key = `${SNAPSHOT_CACHE_PREFIX}${String(uid).trim()}:${String(committeeId).trim().toUpperCase()}`;
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as FirestoreHydrationSnapshot;
+    if (!parsed || typeof parsed !== 'object' || !parsed.hasData) return null;
+    const expectedCid = String(committeeId).trim().toUpperCase();
+    if (parsed.committeeId && String(parsed.committeeId).trim().toUpperCase() !== expectedCid) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deterministically picks the Owner's primary committee from Firestore:
+ * 1) Exact match for preferredCommitteeId (if requested or previously active for this UID)
+ * 2) Oldest original committee by createdAt (so a newer empty accidental duplicate is NEVER picked)
+ */
+export function selectPrimaryCommitteeForOwner(
+  committees: CommitteeProfile[],
+  preferredCommitteeId?: string | null
+): CommitteeProfile | null {
+  if (!Array.isArray(committees) || committees.length === 0) return null;
+  const preferred = String(preferredCommitteeId || '').trim().toUpperCase();
+  if (preferred) {
+    const exact = committees.find(
+      (c) =>
+        String(c.committeeId || '').trim().toUpperCase() === preferred ||
+        String(c.storageCommitteeId || '').trim().toUpperCase() === preferred
+    );
+    if (exact) return exact;
+  }
+  const sorted = [...committees].sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : Number.MAX_SAFE_INTEGER;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : Number.MAX_SAFE_INTEGER;
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return String(a.committeeId || '').localeCompare(String(b.committeeId || ''));
+  });
+  return sorted[0] || null;
 }
 
 export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): Promise<CommitteeProfile[]> {
   if (!isFirebaseTenantAuthenticated(fbUser)) return [];
   const path = 'committees';
-  try {
-    // Pillar 8 Secure List Query: strictly filters by ownerUid == current verified user's UID
+
+  const runQuery = async () => {
+    // Pillar 8 Secure List Query: strictly filters by ownerUid == current authenticated user's UID
     const q = query(collection(db, path), where('ownerUid', '==', fbUser.uid));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
+    const list: CommitteeProfile[] = snap.docs.map((d) => {
       const data = d.data();
+      const storageId = String(data.committeeId || d.id).trim().toUpperCase();
+      const activeId = String(data.activeCommitteeId || storageId).trim().toUpperCase();
       return {
-        committeeId: String(data.committeeId || d.id),
+        committeeId: activeId,
+        storageCommitteeId: storageId,
         committeeName: String(data.committeeName || ''),
         village: String(data.village || ''),
         address: String(data.address || ''),
@@ -1352,8 +1792,26 @@ export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): P
         updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : '',
       };
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    return list.sort((a, b) => {
+      const ta = a.createdAt ? Date.parse(a.createdAt) : Number.MAX_SAFE_INTEGER;
+      const tb = b.createdAt ? Date.parse(b.createdAt) : Number.MAX_SAFE_INTEGER;
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return a.committeeId.localeCompare(b.committeeId);
+    });
+  };
+
+  try {
+    // Ensure Firebase ID token is valid before querying (handles 24h wake-up token expiry)
+    await fbUser.getIdToken(false).catch(() => {});
+    return await runQuery();
+  } catch (firstErr) {
+    // Retry once after forcing a fresh ID token (fixes post-24h stale token errors)
+    try {
+      await fbUser.getIdToken(true);
+      return await runQuery();
+    } catch {
+      handleFirestoreError(firstErr, OperationType.LIST, path);
+    }
   }
 }
 
@@ -1380,7 +1838,7 @@ export async function syncMarriageFundEntryToFirestore(entry: {
 }): Promise<boolean> {
   const fbUser = auth.currentUser;
   const cid = clip(entry.committeeId, 48).toUpperCase();
-  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+  if (!fbUser || !fbUser.emailVerified || !isValidCommitteeIdFormat(cid) || cid === 'CMT-SGN-0001') {
     return false;
   }
 
@@ -1430,7 +1888,7 @@ export async function syncCallLogToFirestore(log: {
 }): Promise<boolean> {
   const fbUser = auth.currentUser;
   const cid = clip(log.committeeId, 48).toUpperCase();
-  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+  if (!fbUser || !fbUser.emailVerified || !isValidCommitteeIdFormat(cid) || cid === 'CMT-SGN-0001') {
     return false;
   }
 
@@ -1481,7 +1939,7 @@ export async function syncEphemeralCallSignalToFirestore(signal: {
 }): Promise<boolean> {
   const fbUser = auth.currentUser;
   const cid = clip(signal.committeeId, 48).toUpperCase();
-  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+  if (!fbUser || !fbUser.emailVerified || !isValidCommitteeIdFormat(cid) || cid === 'CMT-SGN-0001') {
     return false;
   }
   const calleeUid = clip(signal.calleeUid, 128);
@@ -1543,7 +2001,7 @@ export async function cleanupEphemeralCallSignalInFirestore(
 ): Promise<boolean> {
   const fbUser = auth.currentUser;
   const cid = clip(committeeId, 48).toUpperCase();
-  if (!fbUser || !fbUser.emailVerified || !/^CMT-[A-Z0-9-]+$/.test(cid) || cid === 'CMT-SGN-0001') {
+  if (!fbUser || !fbUser.emailVerified || !isValidCommitteeIdFormat(cid) || cid === 'CMT-SGN-0001') {
     return false;
   }
   const id = sanitizeId(callId);
@@ -1563,6 +2021,7 @@ export async function cleanupEphemeralCallSignalInFirestore(
 export interface FirestoreHydrationSnapshot {
   hasData: boolean;
   source: 'legacy_root' | 'tenant_subcollection' | 'none';
+  committeeId?: string;
   settings: Record<string, unknown> | null;
   funds: Array<Record<string, unknown>>;
   members: Array<Record<string, unknown>>;
@@ -1574,6 +2033,10 @@ export interface FirestoreHydrationSnapshot {
   closings: Array<Record<string, unknown>>;
   meetings?: Array<Record<string, unknown>>;
   marriageFund?: Array<Record<string, unknown>>;
+  loadError?: string | null;
+  failedCollections?: string[];
+  partialError?: boolean;
+  fetchedAt?: string;
 }
 
 /**
@@ -1593,7 +2056,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
     return { syncedCollections: 0, syncedDocuments: 0, blockedEmptyOverwrite: true };
   }
 
-  const cid = clip(committee?.committeeId || 'CMT-SGN-0001', 48).toUpperCase();
+  const cid = getCommitteeStorageId(committee);
   if (!committee || committee.isLegacy || cid === 'CMT-SGN-0001') {
     return syncCommitteeLedgerToFirestore(payload, fbUser, knownCounts);
   }
@@ -1601,7 +2064,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
   if (!isFirebaseTenantAuthenticated(fbUser)) {
     throw new Error('Sign in with Google or a linked Firebase account to sync your isolated committee to Firestore.');
   }
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) {
+  if (!isValidCommitteeIdFormat(cid)) {
     throw new Error('Invalid Committee ID for Firestore sync.');
   }
 
@@ -1892,9 +2355,11 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
   fbUser: FirebaseUser | null,
   committee: CommitteeProfile | null
 ): Promise<FirestoreHydrationSnapshot> {
+  const cid = getCommitteeStorageId(committee);
   const empty: FirestoreHydrationSnapshot = {
     hasData: false,
     source: 'none',
+    committeeId: cid,
     settings: null,
     funds: [],
     members: [],
@@ -1906,18 +2371,52 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
     closings: [],
     meetings: [],
     marriageFund: [],
+    loadError: null,
+    failedCollections: [],
+    partialError: false,
+    fetchedAt: new Date().toISOString(),
   };
 
   if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
     return empty;
   }
 
-  const cid = clip(committee?.committeeId || 'CMT-SGN-0001', 48).toUpperCase();
   const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
+  if (isLegacy && !fbUser.emailVerified) {
+    return empty;
+  }
+  if (!isLegacy && !isValidCommitteeIdFormat(cid)) {
+    return { ...empty, loadError: `Invalid Committee ID "${cid}".` };
+  }
 
-  if (isLegacy) {
-    if (!fbUser.emailVerified) return empty;
+  // Ensure Firebase Auth ID token is fresh before issuing Firestore reads (prevents 24h stale token failures)
+  await fbUser.getIdToken(false).catch(() => {});
+
+  async function safeFetch<T>(
+    label: string,
+    fn: () => Promise<T>,
+    failed: string[],
+    errorMessages: string[]
+  ): Promise<T | null> {
     try {
+      return await fn();
+    } catch (err: any) {
+      failed.push(label);
+      const msg = err instanceof Error ? err.message : String(err || 'Firestore read failed');
+      errorMessages.push(`${label}: ${msg}`);
+      return null;
+    }
+  }
+
+  async function executeFetchPass(): Promise<{
+    snapshot: FirestoreHydrationSnapshot;
+    failed: string[];
+    errorMessages: string[];
+  }> {
+    const failed: string[] = [];
+    const errorMessages: string[] = [];
+
+    if (isLegacy) {
       const [
         settingsSnap,
         fundsSnap,
@@ -1931,17 +2430,22 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         meetingsSnap,
         marriageSnap,
       ] = await Promise.all([
-        getDoc(doc(db, 'app_settings', 'default')).catch(() => null),
-        getDocs(collection(db, 'funds')).catch(() => null),
-        getDocs(collection(db, 'members')).catch(() => null),
-        getDocs(collection(db, 'contributions')).catch(() => null),
-        getDocs(collection(db, 'transactions')).catch(() => null),
-        getDocs(collection(db, 'bank_accounts')).catch(() => null),
-        getDocs(collection(db, 'salaries')).catch(() => null),
-        getDocs(collection(db, 'committee_members')).catch(() => null),
-        getDocs(collection(db, 'monthly_closings')).catch(() => null),
-        getDocs(query(collection(db, 'meetings'), where('committeeId', '==', 'CMT-SGN-0001'), limit(500))).catch(() => null),
-        getDocs(collection(db, 'marriage_fund')).catch(() => null),
+        safeFetch('app_settings', () => getDoc(doc(db, 'app_settings', 'default')), failed, errorMessages),
+        safeFetch('funds', () => getDocs(collection(db, 'funds')), failed, errorMessages),
+        safeFetch('members', () => getDocs(collection(db, 'members')), failed, errorMessages),
+        safeFetch('contributions', () => getDocs(collection(db, 'contributions')), failed, errorMessages),
+        safeFetch('transactions', () => getDocs(collection(db, 'transactions')), failed, errorMessages),
+        safeFetch('bank_accounts', () => getDocs(collection(db, 'bank_accounts')), failed, errorMessages),
+        safeFetch('salaries', () => getDocs(collection(db, 'salaries')), failed, errorMessages),
+        safeFetch('committee_members', () => getDocs(collection(db, 'committee_members')), failed, errorMessages),
+        safeFetch('monthly_closings', () => getDocs(collection(db, 'monthly_closings')), failed, errorMessages),
+        safeFetch(
+          'meetings',
+          () => getDocs(query(collection(db, 'meetings'), where('committeeId', '==', 'CMT-SGN-0001'), limit(500))),
+          failed,
+          errorMessages
+        ),
+        safeFetch('marriage_fund', () => getDocs(collection(db, 'marriage_fund')), failed, errorMessages),
       ]);
 
       const settings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
@@ -1967,36 +2471,45 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         marriageFund.length > 0 ||
         funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
+      const coreFailed = ['funds', 'members', 'transactions'].some((k) => failed.includes(k));
+      const loadError = coreFailed
+        ? errorMessages[0] || 'Unable to load all core committee records from Firebase Cloud.'
+        : null;
+
       return {
-        hasData,
-        source: 'legacy_root',
-        settings,
-        funds,
-        members,
-        contributions,
-        transactions,
-        bankAccounts,
-        staff,
-        positions,
-        closings,
-        meetings,
-        marriageFund,
+        snapshot: {
+          hasData,
+          source: 'legacy_root',
+          committeeId: 'CMT-SGN-0001',
+          settings,
+          funds,
+          members,
+          contributions,
+          transactions,
+          bankAccounts,
+          staff,
+          positions,
+          closings,
+          meetings,
+          marriageFund,
+          loadError,
+          failedCollections: failed,
+          partialError: failed.length > 0,
+          fetchedAt: new Date().toISOString(),
+        },
+        failed,
+        errorMessages,
       };
-    } catch {
-      return empty;
     }
-  }
 
-  // Isolated private committee under /committees/{cid}/... with Pillar-8 ownerUid + committeeId queries
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return empty;
-  const tenantQuery = (subCol: string) =>
-    query(
-      collection(db, 'committees', cid, subCol),
-      where('ownerUid', '==', fbUser.uid),
-      where('committeeId', '==', cid)
-    );
+    // Isolated private committee under /committees/{cid}/... with Pillar-8 ownerUid + committeeId queries
+    const tenantQuery = (subCol: string) =>
+      query(
+        collection(db, 'committees', cid, subCol),
+        where('ownerUid', '==', fbUser!.uid),
+        where('committeeId', '==', cid)
+      );
 
-  try {
     const [
       settingsSnap,
       fundsSnap,
@@ -2010,17 +2523,22 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       meetingsSnap,
       marriageSnap,
     ] = await Promise.all([
-      getDoc(doc(db, 'committees', cid, 'settings', 'default')).catch(() => null),
-      getDocs(tenantQuery('funds')).catch(() => null),
-      getDocs(tenantQuery('members')).catch(() => null),
-      getDocs(tenantQuery('contributions')).catch(() => null),
-      getDocs(tenantQuery('transactions')).catch(() => null),
-      getDocs(tenantQuery('bank_accounts')).catch(() => null),
-      getDocs(tenantQuery('salaries')).catch(() => null),
-      getDocs(tenantQuery('committee_members')).catch(() => null),
-      getDocs(tenantQuery('monthly_closings')).catch(() => null),
-      getDocs(query(collection(db, 'committees', cid, 'meetings'), where('committeeId', '==', cid), limit(500))).catch(() => null),
-      getDocs(tenantQuery('marriage_fund')).catch(() => null),
+      safeFetch('settings', () => getDoc(doc(db, 'committees', cid, 'settings', 'default')), failed, errorMessages),
+      safeFetch('funds', () => getDocs(tenantQuery('funds')), failed, errorMessages),
+      safeFetch('members', () => getDocs(tenantQuery('members')), failed, errorMessages),
+      safeFetch('contributions', () => getDocs(tenantQuery('contributions')), failed, errorMessages),
+      safeFetch('transactions', () => getDocs(tenantQuery('transactions')), failed, errorMessages),
+      safeFetch('bank_accounts', () => getDocs(tenantQuery('bank_accounts')), failed, errorMessages),
+      safeFetch('salaries', () => getDocs(tenantQuery('salaries')), failed, errorMessages),
+      safeFetch('committee_members', () => getDocs(tenantQuery('committee_members')), failed, errorMessages),
+      safeFetch('monthly_closings', () => getDocs(tenantQuery('monthly_closings')), failed, errorMessages),
+      safeFetch(
+        'meetings',
+        () => getDocs(query(collection(db, 'committees', cid, 'meetings'), where('committeeId', '==', cid), limit(500))),
+        failed,
+        errorMessages
+      ),
+      safeFetch('marriage_fund', () => getDocs(tenantQuery('marriage_fund')), failed, errorMessages),
     ]);
 
     const rawSettings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
@@ -2073,23 +2591,75 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       marriageFund.length > 0 ||
       funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
+    const coreFailed = ['funds', 'members', 'transactions'].some((k) => failed.includes(k));
+    const loadError = coreFailed
+      ? errorMessages[0] || 'Unable to load all core committee records from Firebase Cloud.'
+      : null;
+
     return {
-      hasData,
-      source: 'tenant_subcollection',
-      settings,
-      funds,
-      members,
-      contributions,
-      transactions,
-      bankAccounts,
-      staff,
-      positions,
-      closings,
-      meetings,
-      marriageFund,
+      snapshot: {
+        hasData,
+        source: 'tenant_subcollection',
+        committeeId: cid,
+        settings,
+        funds,
+        members,
+        contributions,
+        transactions,
+        bankAccounts,
+        staff,
+        positions,
+        closings,
+        meetings,
+        marriageFund,
+        loadError,
+        failedCollections: failed,
+        partialError: failed.length > 0,
+        fetchedAt: new Date().toISOString(),
+      },
+      failed,
+      errorMessages,
     };
-  } catch {
-    return empty;
+  }
+
+  try {
+    let pass = await executeFetchPass();
+    // If ANY core collection failed (common right after idle/24h token expiry or transient network blip),
+    // force a fresh Firebase Auth ID token and retry (up to 2 attempts with short backoff).
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!pass.failed.some((c) => c === 'funds' || c === 'members' || c === 'transactions')) {
+        break;
+      }
+      try {
+        if (attempt > 0) {
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        await fbUser.getIdToken(true);
+        const retryPass = await executeFetchPass();
+        if (
+          retryPass.failed.length < pass.failed.length ||
+          (!retryPass.snapshot.loadError && pass.snapshot.loadError) ||
+          retryPass.snapshot.hasData
+        ) {
+          pass = retryPass;
+        }
+      } catch {
+        // Keep original pass result with explicit loadError — never overwrite cloud data on failure
+      }
+    }
+
+    if (pass.snapshot.hasData && !pass.snapshot.loadError) {
+      saveCommitteeSnapshotCache(fbUser.uid, cid, pass.snapshot);
+    }
+
+    return pass.snapshot;
+  } catch (err: any) {
+    return {
+      ...empty,
+      loadError: err instanceof Error ? err.message : 'Unable to connect to Firebase Cloud Database.',
+      failedCollections: ['all'],
+      partialError: true,
+    };
   }
 }
 
@@ -2098,7 +2668,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
 // =========================================================================
 
 function resolveCommitteeScope(committee: CommitteeProfile | null): { cid: string; isLegacy: boolean } {
-  const cid = clip(committee?.committeeId || 'CMT-SGN-0001', 48).toUpperCase();
+  const cid = getCommitteeStorageId(committee);
   const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
   return { cid, isLegacy };
 }
@@ -2143,7 +2713,7 @@ export async function writeDirectFundToFirestore(
     }
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  if (!isValidCommitteeIdFormat(cid)) return false;
   try {
     if (committee) {
       await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
@@ -2218,7 +2788,7 @@ export async function writeDirectMemberToFirestore(
     }
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  if (!isValidCommitteeIdFormat(cid)) return false;
   try {
     if (committee) {
       await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
@@ -2277,7 +2847,7 @@ export async function deleteDirectMemberInFirestore(
       await deleteDoc(doc(db, 'members', id));
       return true;
     }
-    if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+    if (!isValidCommitteeIdFormat(cid)) return false;
     await deleteDoc(doc(db, 'committees', cid, 'members', id));
     return true;
   } catch {
@@ -2352,7 +2922,7 @@ export async function writeDirectTransactionToFirestore(
     }
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  if (!isValidCommitteeIdFormat(cid)) return false;
   try {
     if (committee) {
       await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
@@ -2419,7 +2989,7 @@ export async function writeDirectSettingsToFirestore(
   if (isLegacy) {
     return syncSettingsToFirestore(settings).catch(() => false);
   }
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  if (!isValidCommitteeIdFormat(cid)) return false;
   try {
     const settingsPayload: Record<string, unknown> = {
       committeeId: cid,
@@ -2811,7 +3381,7 @@ export async function writeDirectMeetingToFirestore(
     }
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  if (!isValidCommitteeIdFormat(cid)) return false;
   try {
     if (committee) {
       await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
@@ -2878,7 +3448,7 @@ export async function deleteDirectMeetingInFirestore(
       await deleteDoc(doc(db, 'meetings', id));
       return true;
     }
-    if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+    if (!isValidCommitteeIdFormat(cid)) return false;
     await deleteDoc(doc(db, 'committees', cid, 'meetings', id));
     return true;
   } catch {
@@ -2893,7 +3463,7 @@ export async function syncMeetingDismissalToFirestore(
 ): Promise<boolean> {
   if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
   const { cid, isLegacy } = resolveCommitteeScope(committee);
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) return false;
+  if (!isValidCommitteeIdFormat(cid)) return false;
 
   const cleanIds = Array.from(
     new Set(
@@ -3052,7 +3622,7 @@ export async function writeDirectBankAccountToFirestore(
     return true;
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
   if (committee) {
     await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
   }
@@ -3096,7 +3666,7 @@ export async function writeDirectStaffToFirestore(
     return true;
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
   if (committee) {
     await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
   }
@@ -3153,7 +3723,7 @@ export async function writeDirectCommitteePositionToFirestore(
     return true;
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
   if (committee) {
     await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
   }
@@ -3210,7 +3780,7 @@ export async function writeDirectMonthlyClosingToFirestore(
     return true;
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
   if (committee) {
     await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
   }
@@ -3292,7 +3862,7 @@ export async function writeDirectMarriageFundEntryToFirestore(
     return true;
   }
 
-  if (!/^CMT-[A-Z0-9-]+$/.test(cid)) throw new Error('Invalid Committee ID.');
+  if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
   if (committee) {
     await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
   }
@@ -3377,6 +3947,27 @@ export function isCloudDataMutationPath(method: string, path: string): boolean {
  * Firestore write(s) and throws honestly if Firestore rejects or fails the write.
  */
 export async function commitApiMutationToFirestore(
+  committee: CommitteeProfile | null,
+  evt: { method: string; path: string; body: unknown; response: any },
+  fbUser: FirebaseUser
+): Promise<{ committed: boolean; entity: string }> {
+  // Ensure fresh Firebase ID token before writing; if a stale/expired token or transient auth error occurs,
+  // automatically force-refresh the ID token and retry once before surfacing an honest error.
+  await fbUser.getIdToken(false).catch(() => {});
+  try {
+    return await executeCommitApiMutationToFirestore(committee, evt, fbUser);
+  } catch (firstErr: any) {
+    try {
+      await fbUser.getIdToken(true);
+      await new Promise((r) => setTimeout(r, 250));
+      return await executeCommitApiMutationToFirestore(committee, evt, fbUser);
+    } catch {
+      throw firstErr;
+    }
+  }
+}
+
+async function executeCommitApiMutationToFirestore(
   committee: CommitteeProfile | null,
   evt: { method: string; path: string; body: unknown; response: any },
   fbUser: FirebaseUser

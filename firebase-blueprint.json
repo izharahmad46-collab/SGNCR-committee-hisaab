@@ -445,6 +445,7 @@
         "defaultMonthlyContribution": { "type": "number", "minimum": 10, "maximum": 100000 },
         "hideMemberPhonesForMembers": { "type": "boolean" },
         "allowMemberPhotoChange": { "type": "boolean" },
+        "activeCommitteeId": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$" },
         "isDemoDataActive": { "type": "boolean" },
         "lastSyncedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -462,12 +463,27 @@
         "updatedAt"
       ]
     },
+    "CommitteeIdReservation": {
+      "title": "CommitteeIdReservation",
+      "description": "Global atomic Committee ID uniqueness reservation preventing duplicate creation and retiring renamed IDs permanently (zero PII).",
+      "type": "object",
+      "properties": {
+        "committeeId": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$" },
+        "storageCommitteeId": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "retired"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["committeeId", "storageCommitteeId", "ownerUid", "status", "createdAt", "updatedAt"]
+    },
     "CommitteeRecord": {
       "title": "CommitteeRecord",
       "description": "Isolated village/masjid committee tenant profile owned by a single verified Owner.",
       "type": "object",
       "properties": {
-        "committeeId": { "type": "string", "minLength": 6, "maxLength": 48, "pattern": "^CMT-[A-Z0-9-]+$" },
+        "committeeId": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$" },
+        "activeCommitteeId": { "type": "string", "minLength": 3, "maxLength": 48, "pattern": "^(?:[A-Z0-9]{3,24}|CMT-[A-Z0-9-]{4,40})$" },
         "committeeName": { "type": "string", "minLength": 2, "maxLength": 200 },
         "village": { "type": "string", "minLength": 2, "maxLength": 160 },
         "address": { "type": "string", "minLength": 3, "maxLength": 300 },
@@ -1035,6 +1051,10 @@
     "/protected_branding/{brandId}": {
       "schema": { "$ref": "#/entities/ProtectedBranding" },
       "description": "Owner-only locked main application name ('SGN Committee Hisaab')."
+    },
+    "/committee_id_registry/{committeeId}": {
+      "schema": { "$ref": "#/entities/CommitteeIdReservation" },
+      "description": "Global atomic Committee ID uniqueness registry preventing duplicate IDs and permanently retiring old IDs upon Owner rename."
     },
     "/committees/{committeeId}": {
       "schema": { "$ref": "#/entities/CommitteeRecord" },

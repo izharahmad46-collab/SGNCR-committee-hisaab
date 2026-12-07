@@ -279,7 +279,7 @@ export const MemberSignupWizard: React.FC<MemberSignupWizardProps> = ({ onBackTo
                 type="text"
                 value={statusCid}
                 onChange={(e) => setStatusCid(e.target.value.toUpperCase())}
-                placeholder="e.g. CMT-SGN-0001 or CMT-RAG-4821"
+                placeholder="e.g. SGNCR, RAGDIIH, or CMT-SGN-0001"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono uppercase text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 required
               />
@@ -392,7 +392,7 @@ export const MemberSignupWizard: React.FC<MemberSignupWizardProps> = ({ onBackTo
                   setCommitteeIdInput(e.target.value.toUpperCase());
                   if (verifiedCommittee) setVerifiedCommittee(null);
                 }}
-                placeholder="e.g. CMT-SGN-0001"
+                placeholder="e.g. SGNCR, RAGDIIH, or CMT-SGN-0001"
                 className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono uppercase text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 required
               />

@@ -27,7 +27,10 @@ import {
 import {
   ensureFirebaseUserProfile,
   fetchOwnedCommitteesFromFirestore,
+  getLastCommitteeMetaForUid,
   registerCommitteeInFirestore,
+  saveLastCommitteeMetaForUid,
+  selectPrimaryCommitteeForOwner,
 } from '../lib/firestoreSync';
 import { isOwnerRole, type AuthUser, type CommitteeProfile, type Language } from '../types';
 import { APP_MAIN_NAME, COMMITTEE_TITLE, COMMITTEE_ADDRESS, COMMITTEE_LOGO_URL, t } from '../i18n/translations';
@@ -108,8 +111,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     e.preventDefault();
     setError('');
     setInfoMsg('');
+
+    const cleanCommitteeId = committeeIdInput.trim().toUpperCase();
+    if (!cleanCommitteeId) {
+      setError('Committee ID अनिवार्य है। कृपया अपनी Committee ID, User ID और Password तीनों दर्ज करें।');
+      return;
+    }
+    if (!username.trim() || !password) {
+      setError('Committee ID, User ID और Password तीनों अनिवार्य हैं।');
+      return;
+    }
+
     setLoading(true);
     try {
+      let optionalFbToken: string | undefined;
+      if (loginType === 'owner' && auth.currentUser) {
+        try {
+          optionalFbToken = await auth.currentUser.getIdToken(false);
+        } catch {
+          optionalFbToken = undefined;
+        }
+      }
+
       const res = await apiRequest<{
         token?: string;
         user?: AuthUser;
@@ -120,10 +143,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         method: 'POST',
         skipAuth: true,
         body: {
-          username,
+          username: username.trim(),
           password,
           loginType,
-          committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
+          committeeId: cleanCommitteeId,
+          firebaseIdToken: optionalFbToken,
           otpCode: requiresTwoFactor ? otpCode : undefined,
         },
       });
@@ -137,11 +161,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       if (res.token && res.user) {
         setAuthToken(res.token);
         if (isOwnerRole(res.user.role) && !auth.currentUser) {
-          void trySignInOwnerFirebaseEmailPassword({
-            loginId: username,
-            password,
-            email: res.user.firebaseEmail || undefined,
-          });
+          await Promise.race([
+            trySignInOwnerFirebaseEmailPassword({
+              loginId: username,
+              password,
+              email: res.user.firebaseEmail || undefined,
+            }).catch(() => null),
+            new Promise((resolve) => window.setTimeout(resolve, 4000)),
+          ]);
+        }
+        if (auth.currentUser && res.committee) {
+          saveLastCommitteeMetaForUid(auth.currentUser.uid, res.committee);
         }
         onLoginSuccess(res.user, res.committee);
       }
@@ -154,6 +184,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   function applyDemoAccount(type: 'admin' | 'member', user: string, pass: string) {
     setLoginType(type);
+    setCommitteeIdInput('CMT-SGN-0001');
     setUsername(user);
     setPassword(pass);
     setRequiresTwoFactor(false);
@@ -169,9 +200,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setGoogleLoading(true);
     try {
       const fbUser = await signInWithGoogle();
-      await ensureFirebaseUserProfile(fbUser);
-      const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser).catch(() => []);
       const idToken = await fbUser.getIdToken(true);
+      await ensureFirebaseUserProfile(fbUser).catch(() => {});
+      const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
+      const preferredCid = committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : cachedMeta?.committeeId;
+      let discoveryFailed = false;
+      let selectedBootstrap = cachedMeta || undefined;
+      try {
+        const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser);
+        const picked = selectPrimaryCommitteeForOwner(ownedCommittees, preferredCid);
+        if (picked) {
+          selectedBootstrap = picked;
+        }
+      } catch {
+        discoveryFailed = true;
+      }
       const res = await apiRequest<{
         token?: string;
         user?: AuthUser;
@@ -183,11 +226,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         body: {
           idToken,
           committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
-          committeeBootstrap: ownedCommittees[0] || undefined,
+          committeeBootstrap: selectedBootstrap,
+          allowAutoProvision: !discoveryFailed,
         },
       });
       if (res.token && res.user) {
         setAuthToken(res.token);
+        if (res.committee) {
+          saveLastCommitteeMetaForUid(fbUser.uid, res.committee);
+        }
         if (res.isNewOwnerCommittee && res.committee) {
           await registerCommitteeInFirestore(res.committee, fbUser).catch(() => {});
         }
@@ -684,15 +731,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               <>
                 <form onSubmit={handleSubmit} className="space-y-4">
                   <div>
-                    <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                      Committee ID <span className="text-slate-400">(Optional — auto-detected from Unique Owner ID)</span>
+                    <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      Committee ID * <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">(अनिवार्य / Required)</span>
                     </label>
                     <input
                       type="text"
+                      required
                       value={committeeIdInput}
-                      onChange={(e) => setCommitteeIdInput(e.target.value.toUpperCase())}
-                      placeholder="e.g. CMT-SGN-0001 or your Unique Committee ID"
-                      className="w-full min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-900/70 text-slate-900 dark:text-slate-100 text-xs sm:text-sm font-data uppercase focus:outline-none focus:ring-2 focus:ring-[#0B4F32]"
+                      onChange={(e) => setCommitteeIdInput(e.target.value.replace(/\s+/g, '').toUpperCase())}
+                      placeholder="e.g. SGNCR, RAGDIIH, or CMT-SGN-0001"
+                      className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-data uppercase focus:outline-none focus:ring-2 focus:ring-[#0B4F32]"
                     />
                   </div>
 
@@ -864,7 +912,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     className="text-left px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-[#0B4F32] dark:hover:border-emerald-500 transition-colors"
                   >
                     <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">Primary Admin (Sadar)</div>
-                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">ADMIN-01 / Admin@123</div>
+                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">CMT-SGN-0001 · ADMIN-01 / Admin@123</div>
                   </button>
                   <button
                     type="button"
@@ -872,7 +920,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     className="text-left px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-[#0B4F32] dark:hover:border-emerald-500 transition-colors"
                   >
                     <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">Secondary Admin (Sec.)</div>
-                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">ADMIN-02 / Admin@123</div>
+                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">CMT-SGN-0001 · ADMIN-02 / Admin@123</div>
                   </button>
                   <button
                     type="button"
@@ -880,7 +928,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     className="text-left px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-[#0B4F32] dark:hover:border-emerald-500 transition-colors"
                   >
                     <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">Member (Read-Only)</div>
-                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">M001 / Member@123</div>
+                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">CMT-SGN-0001 · M001 / Member@123</div>
                   </button>
                   <button
                     type="button"
@@ -888,7 +936,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     className="text-left px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-[#0B4F32] dark:hover:border-emerald-500 transition-colors"
                   >
                     <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">Member M004 (Partial Due)</div>
-                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">M004 / Member@123</div>
+                    <div className="text-xs font-data text-slate-500 dark:text-slate-400">CMT-SGN-0001 · M004 / Member@123</div>
                   </button>
                 </div>
               </div>

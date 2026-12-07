@@ -48,9 +48,12 @@ service cloud.firestore {
 
     function isValidCommitteeId(committeeId) {
       return committeeId is string
-        && committeeId.size() >= 6
+        && committeeId.size() >= 3
         && committeeId.size() <= 48
-        && committeeId.matches('^CMT-[A-Z0-9-]+$');
+        && (
+          committeeId.matches('^[A-Z0-9]{3,24}$')
+          || committeeId.matches('^CMT-[A-Z0-9-]{4,40}$')
+        );
     }
 
     function isValidMonthKey(key) {
@@ -163,17 +166,34 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCommitteeIdReservation(data, committeeId) {
+      return data.keys().hasAll([
+          'committeeId', 'storageCommitteeId', 'ownerUid', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'committeeId', 'storageCommitteeId', 'ownerUid', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isValidCommitteeId(data.storageCommitteeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.status in ['active', 'retired']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidCommitteeRecord(data, committeeId) {
       return data.keys().hasAll([
           'committeeId', 'committeeName', 'village', 'address',
           'ownerUid', 'ownerUniqueId', 'ownerName', 'status', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'committeeId', 'committeeName', 'village', 'address', 'logoUrl',
+          'committeeId', 'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl',
           'ownerUid', 'ownerUniqueId', 'ownerName', 'ownerMobileMasked', 'status', 'createdAt', 'updatedAt'
         ])
         && data.committeeId == committeeId
         && isValidCommitteeId(data.committeeId)
+        && (!('activeCommitteeId' in data) || isValidCommitteeId(data.activeCommitteeId))
         && data.committeeName is string && data.committeeName.size() >= 2 && data.committeeName.size() <= 200
         && data.village is string && data.village.size() >= 2 && data.village.size() <= 160
         && data.address is string && data.address.size() >= 3 && data.address.size() <= 300
@@ -978,7 +998,7 @@ service cloud.firestore {
           'appMainName', 'appMainNameLocked', 'committeeName', 'committeeAddress', 'appLogoUrl', 'defaultLanguage',
           'memberLoginEnabled', 'autoBackupEnabled', 'dualApprovalEnabled', 'dualApprovalLimit',
           'reminderDayOfMonth', 'reminderFrequency', 'defaultMonthlyContribution',
-          'hideMemberPhonesForMembers', 'allowMemberPhotoChange', 'isDemoDataActive', 'lastSyncedBy', 'updatedAt'
+          'hideMemberPhonesForMembers', 'allowMemberPhotoChange', 'activeCommitteeId', 'isDemoDataActive', 'lastSyncedBy', 'updatedAt'
         ])
         && isOptionalString(data, 'appMainName', 100)
         && (!('appMainNameLocked' in data) || data.appMainNameLocked is bool)
@@ -995,6 +1015,7 @@ service cloud.firestore {
         && data.defaultMonthlyContribution is number && data.defaultMonthlyContribution >= 10 && data.defaultMonthlyContribution <= 100000
         && data.hideMemberPhonesForMembers is bool
         && (!('allowMemberPhotoChange' in data) || data.allowMemberPhotoChange is bool)
+        && (!('activeCommitteeId' in data) || isValidCommitteeId(data.activeCommitteeId))
         && data.isDemoDataActive is bool
         && isOptionalString(data, 'lastSyncedBy', 128)
         && data.updatedAt is timestamp;
@@ -1461,6 +1482,32 @@ service cloud.firestore {
     // PHASE 1: MULTI-COMMITTEE ISOLATED TENANTS & IMMUTABLE SINGLE OWNER LOCK
     // =========================================================================
 
+    // 16b. Global Atomic Committee ID Uniqueness Registry (Zero PII — single-doc get only, no list)
+    match /committee_id_registry/{committeeId} {
+      allow get: if isValidCommitteeId(committeeId);
+      allow list: if false;
+      allow create: if isValidCommitteeId(committeeId)
+        && isTenantAuthenticated()
+        && isValidCommitteeIdReservation(incoming(), committeeId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidCommitteeId(committeeId)
+        && isTenantAuthenticated()
+        && isValidCommitteeIdReservation(incoming(), committeeId)
+        && existing().ownerUid == request.auth.uid
+        && existing().status == 'active'
+        && incoming().status == 'retired'
+        && incoming().committeeId == existing().committeeId
+        && incoming().storageCommitteeId == existing().storageCommitteeId
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
+    }
+
     // 17. Isolated Committee Tenant Registry (Strict Owner-Only Isolation)
     match /committees/{committeeId} {
       allow get: if isValidCommitteeId(committeeId)
@@ -1481,7 +1528,7 @@ service cloud.firestore {
         && existsAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
         && getAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
 
-      // Strictly the committee's own verified Owner may update profile metadata; ownership is immutable
+      // Strictly the committee's own verified Owner may update profile metadata or activeCommitteeId; ownership is immutable
       allow update: if isValidCommitteeId(committeeId)
         && isCommitteeOwner(committeeId)
         && isValidCommitteeRecord(incoming(), committeeId)
@@ -1492,7 +1539,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'committeeName', 'village', 'address', 'logoUrl', 'ownerName', 'ownerMobileMasked', 'updatedAt'
+          'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl', 'ownerName', 'ownerMobileMasked', 'updatedAt'
         ]);
 
       allow delete: if false;

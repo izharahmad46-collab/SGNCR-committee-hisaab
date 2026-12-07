@@ -24,11 +24,13 @@ import {
   type AppSettings,
   type AuditLogRecord,
   type AuthUser,
+  type CommitteeProfile,
   type FinancialReportData,
   type Language,
   type LoginActivityRecord,
   type NumeralSystem,
 } from '../types';
+import { CommitteeIdManagerCard } from './CommitteeIdManagerCard';
 import {
   COMMITTEE_TITLE,
   COMMITTEE_ADDRESS,
@@ -40,6 +42,7 @@ import {
 
 interface ReportsAuditSettingsViewProps {
   user: AuthUser;
+  committee?: CommitteeProfile | null;
   firebaseUser: FirebaseUser | null;
   lang: Language;
   setLang: (l: Language) => void;
@@ -51,6 +54,8 @@ interface ReportsAuditSettingsViewProps {
   settings: AppSettings | null;
   auditLogs: AuditLogRecord[];
   onRefresh: () => void;
+  onCommitteeUpdated?: (updated: CommitteeProfile) => void;
+  onUserUpdated?: (updated: AuthUser) => void;
   onConnectFirebase: () => Promise<FirebaseUser>;
   onSyncFirestore: () => Promise<{ syncedCollections: number; syncedDocuments: number }>;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -58,6 +63,7 @@ interface ReportsAuditSettingsViewProps {
 
 export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> = ({
   user,
+  committee = null,
   firebaseUser,
   lang,
   setLang,
@@ -69,6 +75,8 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
   settings,
   auditLogs,
   onRefresh,
+  onCommitteeUpdated,
+  onUserUpdated,
   onConnectFirebase,
   onSyncFirestore,
   onNotify,
@@ -1056,6 +1064,17 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
           {/* Admin Governance Settings & Database Backups */}
           {isAdmin && (
             <div className="space-y-5">
+              {isOwner && (
+                <CommitteeIdManagerCard
+                  user={user}
+                  committee={committee}
+                  firebaseUser={firebaseUser}
+                  onCommitteeUpdated={onCommitteeUpdated}
+                  onUserUpdated={onUserUpdated}
+                  onRefresh={onRefresh}
+                  onNotify={onNotify}
+                />
+              )}
               <form
                 onSubmit={handleSaveSettings}
                 className="p-5 rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 space-y-4"

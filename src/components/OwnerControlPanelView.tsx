@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, downloadAppSourceZip } from '../lib/api';
 import { UserProfileView } from './UserProfileView';
+import { CommitteeIdManagerCard } from './CommitteeIdManagerCard';
 import {
   signInWithGoogle,
   invokePasswordResetCloudFunction,
@@ -1464,6 +1465,16 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
               </form>
             )}
           </div>
+
+          <CommitteeIdManagerCard
+            user={user}
+            committee={committee}
+            firebaseUser={firebaseUser}
+            onCommitteeUpdated={onCommitteeUpdated}
+            onUserUpdated={onUserUpdated}
+            onRefresh={onRefresh}
+            onNotify={onNotify}
+          />
 
           {/* Financial Overview Visual Summary Widget (Across Authorized Committees) */}
           {(() => {

@@ -119,7 +119,7 @@ export function registerPhase2to4Routes(app: express.Express, deps: Phase2to4Dep
   app.get('/api/public/committees/:committeeId/lookup', (req, res) => {
     const cid = String(req.params.committeeId || '').trim().toUpperCase();
     if (!isValidCommitteeId(cid)) {
-      res.status(400).json({ error: 'Invalid Committee ID format (expected CMT-...).' });
+      res.status(400).json({ error: 'Invalid Committee ID format (e.g. SGNCR, AMANAT01, or CMT-SGN-0001).' });
       return;
     }
     const committee = getCommitteeById(cid);

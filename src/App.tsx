@@ -26,6 +26,7 @@ import {
   AlertTriangle,
   CloudOff,
   CloudUpload,
+  RefreshCw,
 } from 'lucide-react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
@@ -43,10 +44,14 @@ import {
   commitApiMutationToFirestore,
   ensureFirebaseUserProfile,
   fetchOwnedCommitteesFromFirestore,
+  getLastCommitteeMetaForUid,
   isCloudDataMutationPath,
   isFirebaseTenantAuthenticated,
+  loadCommitteeSnapshotCache,
   loadLatestCommitteeSnapshotFromFirestore,
   registerCommitteeInFirestore,
+  saveLastCommitteeMetaForUid,
+  selectPrimaryCommitteeForOwner,
   subscribeToFirestoreUpdates,
   syncMeetingDismissalToFirestore,
   syncTenantCommitteeLedgerToFirestore,
@@ -135,7 +140,10 @@ export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [committee, setCommittee] = useState<CommitteeProfile | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [firebaseAuthReady, setFirebaseAuthReady] = useState(false);
   const [authChecking, setAuthChecking] = useState(true);
+  const [cloudHydrationState, setCloudHydrationState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
   const [unauthScreen, setUnauthScreen] = useState<'login' | 'preview'>('login');
   const [loginInitialMode, setLoginInitialMode] = useState<'login' | 'join' | 'register'>('login');
   const [publicBrand, setPublicBrand] = useState<{
@@ -215,6 +223,9 @@ export default function App() {
   const userRef = useRef<AuthUser | null>(null);
   const committeeRef = useRef<CommitteeProfile | null>(null);
   const firebaseUserRef = useRef<FirebaseUser | null>(null);
+  const initialDataLoadedRef = useRef<boolean>(false);
+  const cloudHydrationStateRef = useRef<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const remoteHydrateTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     userRef.current = user;
@@ -227,6 +238,14 @@ export default function App() {
   useEffect(() => {
     firebaseUserRef.current = firebaseUser;
   }, [firebaseUser]);
+
+  useEffect(() => {
+    initialDataLoadedRef.current = initialDataLoaded;
+  }, [initialDataLoaded]);
+
+  useEffect(() => {
+    cloudHydrationStateRef.current = cloudHydrationState;
+  }, [cloudHydrationState]);
 
   // Sync theme, lang, and RTL direction on <html>
   useEffect(() => {
@@ -253,6 +272,21 @@ export default function App() {
     }, 4500);
   }, []);
 
+  const buildKnownCountsFromSnapshot = useCallback((snapshot: FirestoreHydrationSnapshot): FirestoreKnownCounts => {
+    return {
+      funds: snapshot.funds.length,
+      members: snapshot.members.length,
+      transactions: snapshot.transactions.length,
+      staff: snapshot.staff.length,
+      positions: snapshot.positions.length,
+      meetings: snapshot.meetings?.length || 0,
+      marriageFund: snapshot.marriageFund?.length || 0,
+      nonZeroFunds: snapshot.funds.filter(
+        (f: any) => Number(f?.openingBalance || 0) !== 0 || Number(f?.currentBalance || 0) !== 0
+      ).length,
+    };
+  }, []);
+
   // Immediately render Firebase Firestore snapshot into React UI state (Rule 1 & Rule 2 — Cloud-First display)
   const applyFirestoreSnapshotToUi = useCallback(
     (snapshot: FirestoreHydrationSnapshot, targetCommittee: CommitteeProfile | null) => {
@@ -276,13 +310,154 @@ export default function App() {
     []
   );
 
+  // Strict, error-safe Cloud-First Firestore loader (Requirements 1–6, 8, 10)
+  // NEVER clears existing UI data on error, NEVER resets known counts to 0 on failure,
+  // and falls back to UID+Committee-isolated read-only snapshot cache if connection drops on open.
+  const hydrateCommitteeFromFirestore = useCallback(
+    async (
+      fbUser: FirebaseUser,
+      targetCommittee: CommitteeProfile | null,
+      options?: { showBlockingLoader?: boolean; showRestoredToast?: boolean; committeeIdFallback?: string }
+    ): Promise<{ ok: boolean; restored: number }> => {
+      const activeCid = String(
+        targetCommittee?.committeeId ||
+          options?.committeeIdFallback ||
+          userRef.current?.committeeId ||
+          'CMT-SGN-0001'
+      )
+        .trim()
+        .toUpperCase();
+      const hydrateKey = `${activeCid}:${fbUser.uid}`;
+
+      if (options?.showBlockingLoader) {
+        setCloudHydrationState('loading');
+      }
+      setCloudLoadError(null);
+
+      try {
+        const snapshot = await loadLatestCommitteeSnapshotFromFirestore(fbUser, targetCommittee);
+        if (snapshot.loadError) {
+          setCloudHydrationState('error');
+          setCloudLoadError(snapshot.loadError);
+          // On connection error during cold open, show UID+Committee-isolated cached snapshot
+          // so the user STILL sees their saved records instead of empty 0s.
+          if (!initialDataLoadedRef.current) {
+            const cached = loadCommitteeSnapshotCache(fbUser.uid, activeCid);
+            if (cached && cached.hasData) {
+              applyFirestoreSnapshotToUi(cached, targetCommittee);
+            }
+          }
+          // Keep hydrationCheckedRef false so background auto-sync CANNOT overwrite Firestore while degraded!
+          hydrationCheckedRef.current = false;
+          return { ok: false, restored: 0 };
+        }
+
+        if (targetCommittee) {
+          saveLastCommitteeMetaForUid(fbUser.uid, targetCommittee);
+        }
+
+        const nextCounts = buildKnownCountsFromSnapshot(snapshot);
+        const prevCounts = firestoreKnownCountsRef.current;
+        const failedSet = new Set(snapshot.failedCollections || []);
+        firestoreKnownCountsRef.current =
+          prevCounts && snapshot.partialError
+            ? {
+                funds: failedSet.has('funds') ? Math.max(prevCounts.funds, nextCounts.funds) : nextCounts.funds,
+                members: failedSet.has('members') ? Math.max(prevCounts.members, nextCounts.members) : nextCounts.members,
+                transactions: failedSet.has('transactions')
+                  ? Math.max(prevCounts.transactions, nextCounts.transactions)
+                  : nextCounts.transactions,
+                staff: failedSet.has('salaries')
+                  ? Math.max(prevCounts.staff || 0, nextCounts.staff || 0)
+                  : nextCounts.staff,
+                positions: failedSet.has('committee_members')
+                  ? Math.max(prevCounts.positions || 0, nextCounts.positions || 0)
+                  : nextCounts.positions,
+                meetings: failedSet.has('meetings')
+                  ? Math.max(prevCounts.meetings || 0, nextCounts.meetings || 0)
+                  : nextCounts.meetings,
+                marriageFund: failedSet.has('marriage_fund')
+                  ? Math.max(prevCounts.marriageFund || 0, nextCounts.marriageFund || 0)
+                  : nextCounts.marriageFund,
+                nonZeroFunds: failedSet.has('funds')
+                  ? Math.max(prevCounts.nonZeroFunds || 0, nextCounts.nonZeroFunds || 0)
+                  : nextCounts.nonZeroFunds,
+              }
+            : nextCounts;
+        lastFirestoreSnapshotRef.current = snapshot;
+
+        let totalRestored = 0;
+        if (snapshot.hasData) {
+          applyFirestoreSnapshotToUi(snapshot, targetCommittee);
+          isHydratingBackendRef.current = true;
+          try {
+            const res = await apiRequest<{ ok: boolean; restored: Record<string, number> }>(
+              '/api/sync/hydrate-from-firestore',
+              {
+                method: 'POST',
+                body: snapshot,
+                skipCloudCommit: true,
+              }
+            ).catch(() => null);
+            totalRestored = Object.values(res?.restored || {}).reduce((acc, n) => acc + Number(n || 0), 0);
+          } finally {
+            isHydratingBackendRef.current = false;
+          }
+        }
+
+        hydratedCommitteeRef.current = hydrateKey;
+        hydrationCheckedRef.current = true;
+        setCloudHydrationState('ready');
+        setCloudLoadError(null);
+
+        if (options?.showRestoredToast && totalRestored > 0) {
+          showToast(
+            lang === 'en'
+              ? 'Latest committee records loaded from Firebase Cloud.'
+              : lang === 'ur'
+              ? 'فائر بیس کلاؤڈ سے کمٹی کا مکمل ریکارڈ لوڈ ہو گیا۔'
+              : 'Firebase Cloud से कमिटी का पूरा पुराना डेटा सफलतापूर्वक लोड हो गया।',
+            'success'
+          );
+        }
+
+        return { ok: true, restored: totalRestored };
+      } catch (err: any) {
+        const msg = err?.message || 'Unable to reach Firebase Cloud right now.';
+        setCloudHydrationState('error');
+        setCloudLoadError(msg);
+        if (!initialDataLoadedRef.current) {
+          const cached = loadCommitteeSnapshotCache(fbUser.uid, activeCid);
+          if (cached && cached.hasData) {
+            applyFirestoreSnapshotToUi(cached, targetCommittee);
+          }
+        }
+        hydrationCheckedRef.current = false;
+        return { ok: false, restored: 0 };
+      }
+    },
+    [applyFirestoreSnapshotToUi, buildKnownCountsFromSnapshot, lang, showToast]
+  );
+
   // Silently restore backend session from persisted Firebase Auth user (Rule 3 — browserLocalPersistence)
+  // NEVER silently creates a duplicate empty committee if Firestore committee discovery fails transiently!
   const recoverSessionFromFirebase = useCallback(async (fbUser: FirebaseUser) => {
     if (!isFirebaseTenantAuthenticated(fbUser)) return null;
     if (fbUser.emailVerified) {
       await ensureFirebaseUserProfile(fbUser).catch(() => {});
     }
-    const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser).catch(() => []);
+    const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
+    let selectedBootstrap = cachedMeta || undefined;
+    try {
+      const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser);
+      const picked = selectPrimaryCommitteeForOwner(ownedCommittees, cachedMeta?.committeeId);
+      if (picked) {
+        selectedBootstrap = picked;
+      }
+    } catch {
+      // Fall back safely to cached metadata if available; NEVER auto-provision a new empty committee on recovery
+    }
+
     const idToken = await fbUser.getIdToken(true);
     const res = await apiRequest<{
       token?: string;
@@ -294,11 +469,17 @@ export default function App() {
       skipAuth: true,
       body: {
         idToken,
-        committeeBootstrap: ownedCommittees[0] || undefined,
+        committeeBootstrap: selectedBootstrap,
+        // CRITICAL DATA SAFETY: Silent session recovery on startup / 401 / Render restart MUST NEVER
+        // auto-create a brand-new empty committee if local SQLite was wiped.
+        allowAutoProvision: false,
       },
     });
     if (res.token && res.user) {
       setAuthToken(res.token);
+      if (res.committee) {
+        saveLastCommitteeMetaForUid(fbUser.uid, res.committee);
+      }
       if (res.isNewOwnerCommittee && res.committee) {
         void registerCommitteeInFirestore(res.committee, fbUser).catch(() => {});
       }
@@ -339,15 +520,34 @@ export default function App() {
         apiRequest<MeetingsFeedResponse>('/api/meetings').catch(() => null),
       ]);
 
+      // Rule 5 — Connection error safety:
+      // If Firebase Cloud load is in an error state and we already hold valid data on screen,
+      // NEVER let an empty/wiped backend SQLite overwrite the displayed records!
+      if (
+        cloudHydrationStateRef.current === 'error' &&
+        initialDataLoadedRef.current &&
+        memRes.members.length === 0 &&
+        txnRes.transactions.length === 0
+      ) {
+        return;
+      }
+
       // Rule 2 — Block Empty Overwrites on UI:
-      // Never let a freshly wiped backend SQLite (0 funds or 0 members/txns after Render restart)
+      // Never let a freshly wiped backend SQLite (0 funds, 0 balances, or 0 members/txns/staff/meetings after Render restart)
       // replace non-empty Firestore records already known to exist in the cloud.
       const known = firestoreKnownCountsRef.current;
+      const backendNonZeroFunds = dashRes.funds.filter(
+        (f) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0
+      ).length;
       const backendLooksWiped =
         Boolean(known) &&
         ((dashRes.funds.length === 0 && (known?.funds || 0) > 0) ||
           (memRes.members.length === 0 && (known?.members || 0) > 0) ||
-          (txnRes.transactions.length === 0 && (known?.transactions || 0) > 0));
+          (txnRes.transactions.length === 0 && (known?.transactions || 0) > 0) ||
+          (salRes.staff.length === 0 && (known?.staff || 0) > 0) ||
+          (comRes.positions.length === 0 && (known?.positions || 0) > 0) ||
+          ((meetingsRes?.meetings?.length || 0) === 0 && (known?.meetings || 0) > 0) ||
+          (backendNonZeroFunds === 0 && (known?.nonZeroFunds || 0) > 0));
 
       if (backendLooksWiped && !isHydratingBackendRef.current) {
         const cachedSnap = lastFirestoreSnapshotRef.current;
@@ -356,13 +556,14 @@ export default function App() {
         isHydratingBackendRef.current = true;
         try {
           const freshSnap =
-            cachedSnap && cachedSnap.hasData
+            cachedSnap && !cachedSnap.loadError && cachedSnap.hasData
               ? cachedSnap
               : activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)
               ? await loadLatestCommitteeSnapshotFromFirestore(activeFbUser, activeCommittee)
               : null;
-          if (freshSnap && freshSnap.hasData) {
+          if (freshSnap && !freshSnap.loadError && freshSnap.hasData) {
             lastFirestoreSnapshotRef.current = freshSnap;
+            firestoreKnownCountsRef.current = buildKnownCountsFromSnapshot(freshSnap);
             applyFirestoreSnapshotToUi(freshSnap, activeCommittee);
             await apiRequest('/api/sync/hydrate-from-firestore', {
               method: 'POST',
@@ -427,9 +628,11 @@ export default function App() {
         setUser(null);
         setCommittee(null);
         setInitialDataLoaded(false);
+        setCloudHydrationState('idle');
+        setCloudLoadError(null);
       }
     }
-  }, [applyFirestoreSnapshotToUi, recoverSessionFromFirebase]);
+  }, [applyFirestoreSnapshotToUi, buildKnownCountsFromSnapshot, recoverSessionFromFirebase]);
 
   const loadMeetings = useCallback(async () => {
     try {
@@ -571,8 +774,10 @@ export default function App() {
         waitForInitialFirebaseAuth().catch(() => null),
       ]);
 
-      if (active && pubResult) setPublicBrand(pubResult);
-      if (active && initialFbUser) setFirebaseUser(initialFbUser);
+      if (!active) return;
+      setFirebaseAuthReady(true);
+      if (pubResult) setPublicBrand(pubResult);
+      if (initialFbUser) setFirebaseUser(initialFbUser);
 
       let resolvedUser: AuthUser | null = null;
       let resolvedCommittee: CommitteeProfile | null = null;
@@ -606,41 +811,17 @@ export default function App() {
 
       if (!active) return;
 
-      // 3. Rule 1 & Rule 2 — Cloud-First Startup Fetch directly from Firebase Firestore
-      // Runs for ANY authenticated user with an active Firebase session (Admin, Owner, or Member)
-      // so a freshly restarted Render server immediately hydrates before rendering data.
+      // 3. Rule 1, 2 & 4 — Cloud-First Startup Fetch directly from Firebase Firestore BEFORE leaving Loading Screen
       if (resolvedUser && initialFbUser && isFirebaseTenantAuthenticated(initialFbUser)) {
-        const activeCid = resolvedCommittee?.committeeId || resolvedUser.committeeId || 'CMT-SGN-0001';
-        const hydrateKey = `${activeCid}:${initialFbUser.uid}`;
-        try {
-          const snapshot = await loadLatestCommitteeSnapshotFromFirestore(initialFbUser, resolvedCommittee);
-          if (active) {
-            firestoreKnownCountsRef.current = {
-              funds: snapshot.funds.length,
-              members: snapshot.members.length,
-              transactions: snapshot.transactions.length,
-            };
-            lastFirestoreSnapshotRef.current = snapshot;
-            if (snapshot.hasData) {
-              // Immediately populate UI directly from Firestore (zero empty flash, works offline too)
-              applyFirestoreSnapshotToUi(snapshot, resolvedCommittee);
-              // Hydrate backend SQLite mirror from Firestore before loadAllData runs
-              isHydratingBackendRef.current = true;
-              await apiRequest('/api/sync/hydrate-from-firestore', {
-                method: 'POST',
-                body: snapshot,
-                skipCloudCommit: true,
-              }).catch(() => {});
-              isHydratingBackendRef.current = false;
-            }
-            hydratedCommitteeRef.current = hydrateKey;
-            hydrationCheckedRef.current = true;
-          }
-        } catch {
-          if (active) {
-            hydrationCheckedRef.current = true;
-          }
-        }
+        await hydrateCommitteeFromFirestore(initialFbUser, resolvedCommittee, {
+          showBlockingLoader: true,
+          committeeIdFallback: resolvedUser.committeeId,
+        });
+      } else if (resolvedUser) {
+        hydrationCheckedRef.current = true;
+        setCloudHydrationState('ready');
+      } else {
+        setCloudHydrationState('idle');
       }
 
       if (active && resolvedUser) {
@@ -654,12 +835,13 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [applyFirestoreSnapshotToUi, recoverSessionFromFirebase]);
+  }, [hydrateCommitteeFromFirestore, recoverSessionFromFirebase]);
 
   // Observe Firebase Auth state cleanly
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       setFirebaseUser(fbUser);
+      setFirebaseAuthReady(true);
       if (fbUser && fbUser.emailVerified) {
         void ensureFirebaseUserProfile(fbUser).catch(() => {
           // Handled via ErrorBoundary or explicit user actions
@@ -669,38 +851,61 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Load data & connect real-time SSE + Firestore live sync when authenticated
+  // Load data & connect real-time SSE + multi-tenant Firestore live sync ONLY AFTER Auth & Cloud hydration gate
   useEffect(() => {
-    if (!user) return;
+    if (!user || !firebaseAuthReady || cloudHydrationState === 'loading') return;
     loadAllData();
     const unsubSse = subscribeToLiveUpdates(() => {
       loadAllData();
     });
+    const activeFbUser = firebaseUser || auth.currentUser;
     const unsubFirestore =
-      firebaseUser && firebaseUser.emailVerified
-        ? subscribeToFirestoreUpdates(() => {
-            loadAllData();
-          })
+      activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)
+        ? subscribeToFirestoreUpdates(
+            () => {
+              if (isHydratingBackendRef.current) return;
+              if (remoteHydrateTimerRef.current) {
+                window.clearTimeout(remoteHydrateTimerRef.current);
+              }
+              remoteHydrateTimerRef.current = window.setTimeout(() => {
+                const curFb = firebaseUserRef.current || auth.currentUser;
+                if (!curFb || !isFirebaseTenantAuthenticated(curFb) || isHydratingBackendRef.current) return;
+                void hydrateCommitteeFromFirestore(curFb, committeeRef.current, {
+                  showBlockingLoader: false,
+                  committeeIdFallback: userRef.current?.committeeId,
+                }).then((res) => {
+                  if (res.ok) void loadAllData();
+                });
+              }, 1200);
+            },
+            committee,
+            activeFbUser
+          )
         : () => {};
     return () => {
+      if (remoteHydrateTimerRef.current) {
+        window.clearTimeout(remoteHydrateTimerRef.current);
+        remoteHydrateTimerRef.current = null;
+      }
       unsubSse();
       unsubFirestore();
     };
-  }, [user, firebaseUser, loadAllData]);
+  }, [user, committee, firebaseUser, firebaseAuthReady, cloudHydrationState, hydrateCommitteeFromFirestore, loadAllData]);
 
-  // Rule 2: Cloud-First Firestore Fetch after fresh login (when user signs in interactively on LoginScreen)
+  // Rule 2 & 4: Cloud-First Firestore Fetch after fresh login (waits for Firebase Auth ready before loading)
   useEffect(() => {
-    if (!user) return;
+    if (!user || !firebaseAuthReady) return;
     const activeFbUser = firebaseUser || auth.currentUser;
     const activeCommitteeId = committee?.committeeId || user.committeeId || 'CMT-SGN-0001';
     const hydrateKey = `${activeCommitteeId}:${activeFbUser?.uid || 'none'}`;
 
-    if (hydratedCommitteeRef.current === hydrateKey) return;
+    if (hydratedCommitteeRef.current === hydrateKey && cloudHydrationState !== 'loading') return;
 
     // Unlinked local account: mark hydration checked immediately
     if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
       hydratedCommitteeRef.current = hydrateKey;
       hydrationCheckedRef.current = true;
+      setCloudHydrationState('ready');
       return;
     }
 
@@ -708,51 +913,20 @@ export default function App() {
     hydratedCommitteeRef.current = hydrateKey;
 
     (async () => {
-      try {
-        const snapshot = await loadLatestCommitteeSnapshotFromFirestore(activeFbUser, committee);
-        if (cancelled) return;
-
-        firestoreKnownCountsRef.current = {
-          funds: snapshot.funds.length,
-          members: snapshot.members.length,
-          transactions: snapshot.transactions.length,
-        };
-        lastFirestoreSnapshotRef.current = snapshot;
-
-        if (snapshot.hasData) {
-          applyFirestoreSnapshotToUi(snapshot, committee);
-          isHydratingBackendRef.current = true;
-          try {
-            const res = await apiRequest<{ ok: boolean; restored: Record<string, number> }>(
-              '/api/sync/hydrate-from-firestore',
-              {
-                method: 'POST',
-                body: snapshot,
-                skipCloudCommit: true,
-              }
-            );
-            const totalRestored = Object.values(res?.restored || {}).reduce((acc, n) => acc + Number(n || 0), 0);
-            if (!cancelled && totalRestored > 0) {
-              await loadAllData();
-              showToast('Latest committee records loaded from Firebase Cloud.', 'success');
-            }
-          } finally {
-            isHydratingBackendRef.current = false;
-          }
-        }
-      } catch {
-        // Non-blocking: Firestore persistentLocalCache remains available even if offline
-      } finally {
-        if (!cancelled) {
-          hydrationCheckedRef.current = true;
-        }
+      const res = await hydrateCommitteeFromFirestore(activeFbUser, committee, {
+        showBlockingLoader: !initialDataLoadedRef.current,
+        showRestoredToast: true,
+        committeeIdFallback: user.committeeId,
+      });
+      if (!cancelled && res.ok) {
+        await loadAllData();
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [user, committee, firebaseUser, applyFirestoreSnapshotToUi, loadAllData, showToast]);
+  }, [user, committee, firebaseUser, firebaseAuthReady, cloudHydrationState, hydrateCommitteeFromFirestore, loadAllData]);
 
   // Flush any durable IndexedDB pending cloud mutations to Firebase Firestore
   const flushPendingCloudOutbox = useCallback(
@@ -844,38 +1018,42 @@ export default function App() {
     if (!user) return;
     const unsub = subscribeToServerRestart(() => {
       const activeFbUser = firebaseUserRef.current || auth.currentUser;
-      const activeCommittee = committeeRef.current;
       if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return;
       if (isHydratingBackendRef.current) return;
 
-      isHydratingBackendRef.current = true;
       (async () => {
-        try {
-          const snapshot = await loadLatestCommitteeSnapshotFromFirestore(activeFbUser, activeCommittee);
-          if (snapshot.hasData) {
-            firestoreKnownCountsRef.current = {
-              funds: snapshot.funds.length,
-              members: snapshot.members.length,
-              transactions: snapshot.transactions.length,
-            };
-            lastFirestoreSnapshotRef.current = snapshot;
-            applyFirestoreSnapshotToUi(snapshot, activeCommittee);
-            await apiRequest('/api/sync/hydrate-from-firestore', {
-              method: 'POST',
-              body: snapshot,
-              skipCloudCommit: true,
-            }).catch(() => {});
+        let targetCommittee = committeeRef.current;
+        // Re-verify backend session first (Render restart wipes ephemeral SQLite sessions)
+        const sessionOk = await apiRequest('/api/auth/me').then(
+          () => true,
+          () => false
+        );
+        if (!sessionOk) {
+          try {
+            const recovered = await recoverSessionFromFirebase(activeFbUser);
+            if (recovered?.committee) {
+              targetCommittee = recovered.committee;
+              setCommittee(recovered.committee);
+            }
+            if (recovered?.user) {
+              setUser(recovered.user);
+            }
+          } catch {
+            // Keep existing UI state intact; do not wipe displayed data on transient restart
+            return;
           }
+        }
+        const res = await hydrateCommitteeFromFirestore(activeFbUser, targetCommittee, {
+          showBlockingLoader: false,
+          committeeIdFallback: userRef.current?.committeeId,
+        });
+        if (res.ok) {
           await loadAllData();
-        } catch {
-          // Non-blocking: UI keeps Firestore data intact
-        } finally {
-          isHydratingBackendRef.current = false;
         }
       })();
     });
     return () => unsub();
-  }, [user, applyFirestoreSnapshotToUi, loadAllData]);
+  }, [user, hydrateCommitteeFromFirestore, loadAllData, recoverSessionFromFirebase]);
 
   // Rule 1 & Rule 9: AWAITED Cloud-First Direct Commit Hook on EVERY persistent data mutation.
   // If Firebase Cloud Database rejects a write, apiRequest() rejects so the UI NEVER shows a fake Success message!
@@ -971,22 +1149,38 @@ export default function App() {
 
   // Rule 1 & Rule 2: Immediate post-mutation Firestore flush (300ms) + safe background sync (strictly guarded against empty overwrites)
   useEffect(() => {
-    if (!user || !isAdminRole(user.role) || !initialDataLoaded || !hydrationCheckedRef.current) return;
+    if (
+      !user ||
+      !isAdminRole(user.role) ||
+      !firebaseAuthReady ||
+      cloudHydrationState !== 'ready' ||
+      !initialDataLoaded ||
+      !hydrationCheckedRef.current ||
+      isHydratingBackendRef.current
+    ) {
+      return;
+    }
     const activeFbUser = firebaseUser || auth.currentUser;
     if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return;
 
-    // Rule 2 — Block Empty Overwrites before even scheduling a sync
+    // Rule 2 & 3 — Block Empty Overwrites before even scheduling a sync
     const known = firestoreKnownCountsRef.current;
+    const localNonZeroFunds = funds.filter(
+      (f) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0
+    ).length;
     if (funds.length === 0) return;
     if (members.length === 0 && (known?.members || 0) > 0) return;
     if (transactions.length === 0 && (known?.transactions || 0) > 0) return;
+    if (staff.length === 0 && (known?.staff || 0) > 0) return;
+    if (positions.length === 0 && (known?.positions || 0) > 0) return;
+    if (localNonZeroFunds === 0 && (known?.nonZeroFunds || 0) > 0) return;
 
     const hasMeaningfulLocalData =
       members.length > 0 ||
       transactions.length > 0 ||
       staff.length > 0 ||
       positions.length > 0 ||
-      funds.some((f) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
+      localNonZeroFunds > 0;
 
     if (!hasMeaningfulLocalData) return;
 
@@ -1029,6 +1223,11 @@ export default function App() {
               funds: funds.length,
               members: members.length,
               transactions: transactions.length,
+              staff: staff.length,
+              positions: positions.length,
+              meetings: meetings.length,
+              marriageFund: firestoreKnownCountsRef.current?.marriageFund || 0,
+              nonZeroFunds: localNonZeroFunds,
             };
           }
         })
@@ -1046,6 +1245,8 @@ export default function App() {
     user,
     committee,
     firebaseUser,
+    firebaseAuthReady,
+    cloudHydrationState,
     initialDataLoaded,
     settings,
     funds,
@@ -1056,6 +1257,7 @@ export default function App() {
     submissions,
     positions,
     closings,
+    meetings.length,
     notifications,
     auditLogs,
   ]);
@@ -1103,6 +1305,13 @@ export default function App() {
       funds: funds.length,
       members: members.length,
       transactions: transactions.length,
+      staff: staff.length,
+      positions: positions.length,
+      meetings: meetings.length,
+      marriageFund: firestoreKnownCountsRef.current?.marriageFund || 0,
+      nonZeroFunds: funds.filter(
+        (f) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0
+      ).length,
     };
     return res;
   }, [
@@ -1117,6 +1326,7 @@ export default function App() {
     submissions,
     positions,
     closings,
+    meetings.length,
     notifications,
     auditLogs,
   ]);
@@ -1143,12 +1353,27 @@ export default function App() {
     immediateSyncPendingRef.current = false;
     lastSyncedDigestRef.current = '';
     setInitialDataLoaded(false);
+    setCloudHydrationState('idle');
+    setCloudLoadError(null);
     setPendingCloudOutboxCount(0);
     callingClient.disconnect();
     setAuthToken(null);
     setUser(null);
     setCommittee(null);
     setSummary(null);
+    setFunds([]);
+    setMembers([]);
+    setTransactions([]);
+    setStaff([]);
+    setBankAccounts([]);
+    setCashBalance(0);
+    setReconciliation(null);
+    setSubmissions([]);
+    setPositions([]);
+    setClosings([]);
+    setReminders([]);
+    setNotifications([]);
+    setAuditLogs([]);
     setSettings(null);
     setPendingSignupsCount(0);
     setMeetings([]);
@@ -1440,19 +1665,35 @@ export default function App() {
     document.title = `${mainName} · ${committee}`;
   }, [user, unauthScreen, settings?.appMainName, settings?.committeeName, publicBrand.appMainName, publicBrand.committeeName]);
 
-  if (authChecking) {
+  if (authChecking || (Boolean(user) && cloudHydrationState === 'loading' && !initialDataLoaded)) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[#F6F8F7] dark:bg-[#0B120F]">
-        <div className="text-center space-y-3">
+      <div className="min-h-screen flex items-center justify-center bg-[#F6F8F7] dark:bg-[#0B120F] px-6">
+        <div className="text-center space-y-3.5 max-w-xs">
           <img
             src={COMMITTEE_LOGO_URL}
             alt={`${APP_MAIN_NAME} (امانت)`}
             referrerPolicy="no-referrer"
             className="w-20 h-20 mx-auto rounded-2xl object-contain drop-shadow-md"
           />
-          <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
+          <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
             Loading {publicBrand.appMainName || APP_MAIN_NAME} <span dir="rtl">(امانت)</span>...
           </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {authChecking
+              ? lang === 'en'
+                ? 'Verifying secure session & loading Firebase Cloud data...'
+                : lang === 'ur'
+                ? 'محفوظ سیشن اور فائر بیس کلاؤڈ ڈیٹا لوڈ ہو رہا ہے...'
+                : 'सुरक्षित सेशन और Firebase Cloud डेटा लोड हो रहा है...'
+              : lang === 'en'
+              ? 'Loading your committee records from Firebase Cloud...'
+              : lang === 'ur'
+              ? 'فائر بیس کلاؤڈ سے آپ کی کمٹی کا ریکارڈ لوڈ ہو رہا ہے...'
+              : 'Firebase Cloud से आपकी कमिटी का पूरा रिकॉर्ड लोड हो रहा है...'}
+          </p>
+          <div className="w-36 h-1.5 mx-auto rounded-full bg-emerald-100 dark:bg-emerald-950 overflow-hidden">
+            <div className="h-full w-1/2 rounded-full bg-[#0B4F32] dark:bg-emerald-400 animate-pulse" />
+          </div>
         </div>
       </div>
     );
@@ -1503,10 +1744,41 @@ export default function App() {
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
           onLoginSuccess={(u, c) => {
+            // Strict committee isolation on login: clear any previous committee state before loading
+            hydratedCommitteeRef.current = null;
+            hydrationCheckedRef.current = false;
+            firestoreKnownCountsRef.current = null;
+            lastFirestoreSnapshotRef.current = null;
+            lastSyncedDigestRef.current = '';
             seenNoticeIdsRef.current.clear();
             navHistoryRef.current = [];
+            setInitialDataLoaded(false);
+            setCloudLoadError(null);
+            setSummary(null);
+            setFunds([]);
+            setMembers([]);
+            setTransactions([]);
+            setStaff([]);
+            setBankAccounts([]);
+            setPositions([]);
+            setClosings([]);
+            setSubmissions([]);
+            setReminders([]);
+            setNotifications([]);
+            setAuditLogs([]);
+            setMeetings([]);
+            setDismissedMeetingIds([]);
+
+            const activeFbUser = firebaseUserRef.current || auth.currentUser;
+            if (activeFbUser && isFirebaseTenantAuthenticated(activeFbUser)) {
+              setCloudHydrationState('loading');
+              if (c) saveLastCommitteeMetaForUid(activeFbUser.uid, c);
+            } else {
+              setCloudHydrationState('ready');
+            }
+
             setUser(u);
-            if (c) setCommittee(c);
+            setCommittee(c || null);
             setUnauthScreen('login');
             setLoginInitialMode('login');
             setActiveTab(isOwnerRole(u.role) ? 'owner_panel' : 'dashboard');
@@ -1788,6 +2060,41 @@ export default function App() {
           </div>
         </header>
         <OfflineIndicator lang={lang} />
+
+        {/* Non-destructive Firebase Cloud Load Retry Banner (Rule 5: preserves existing data on connection issue) */}
+        {cloudHydrationState === 'error' && cloudLoadError && (
+          <div className="no-print bg-amber-50 dark:bg-amber-950/60 border-b border-amber-300 dark:border-amber-800 px-4 sm:px-6 py-2 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
+              <span className="font-medium leading-snug">
+                {lang === 'en'
+                  ? 'Firebase Cloud connection interrupted — your saved committee records remain safely preserved. Tap Retry to refresh latest cloud data.'
+                  : lang === 'ur'
+                  ? 'فائر بیس کلاؤڈ کنکشن عارضی طور پر منقطع ہوا — آپ کا محفوظ ڈیٹا مکمل طور پر محفوظ ہے۔ تازہ ترین ڈیٹا کے لیے دوبارہ کوشش کریں۔'
+                  : 'Firebase Cloud से अस्थायी कनेक्शन समस्या हुई — आपका पुराना डेटा सुरक्षित है और हटाया नहीं गया है। ताज़ा डेटा लोड करने के लिए दोबारा प्रयास करें।'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const activeFbUser = firebaseUserRef.current || auth.currentUser;
+                if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return;
+                const res = await hydrateCommitteeFromFirestore(activeFbUser, committeeRef.current, {
+                  showBlockingLoader: false,
+                  showRestoredToast: true,
+                  committeeIdFallback: user.committeeId,
+                });
+                if (res.ok) {
+                  await loadAllData();
+                }
+              }}
+              className="min-h-[32px] px-3 rounded-lg bg-[#0B4F32] hover:bg-[#083B25] text-white text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {lang === 'en' ? 'Retry Cloud Load' : lang === 'ur' ? 'دوبارہ لوڈ کریں' : 'दोबारा लोड करें'}
+            </button>
+          </div>
+        )}
 
         {/* Explicit DEMO DATA Banner (Clearly distinguishes demo vs real balances) */}
         {settings?.isDemoDataActive && (
@@ -2124,6 +2431,7 @@ export default function App() {
           {(activeTab === 'reports' || activeTab === 'settings') && (
             <ReportsAuditSettingsView
               user={user}
+              committee={committee}
               firebaseUser={firebaseUser}
               lang={lang}
               setLang={setLang}
@@ -2135,6 +2443,8 @@ export default function App() {
               settings={settings}
               auditLogs={auditLogs}
               onRefresh={loadAllData}
+              onCommitteeUpdated={(updated) => setCommittee(updated)}
+              onUserUpdated={(updated) => setUser(updated)}
               onConnectFirebase={handleConnectFirebase}
               onSyncFirestore={handleSyncToFirestore}
               onNotify={showToast}

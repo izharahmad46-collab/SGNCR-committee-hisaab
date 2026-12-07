@@ -83,11 +83,23 @@ export async function apiRequest<T = any>(
     if (token) headers.Authorization = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (networkErr: any) {
+    const err = new Error(
+      networkErr?.message && !/failed to fetch/i.test(String(networkErr.message))
+        ? String(networkErr.message)
+        : 'Network connection unavailable or server restarting. Please retry.'
+    ) as Error & { status?: number; isNetworkError?: boolean };
+    err.status = 0;
+    err.isNetworkError = true;
+    throw err;
+  }
 
   // Detect server restart / Render redeploy mid-session immediately
   const bootId = res.headers.get('x-server-boot-id');
@@ -108,12 +120,27 @@ export async function apiRequest<T = any>(
   }
 
   const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : await res.text();
+  let data: any = null;
+  try {
+    data = contentType.includes('application/json') ? await res.json() : await res.text();
+  } catch {
+    data = null;
+  }
 
   if (!res.ok) {
-    const message = typeof data === 'object' && data && 'error' in data ? String((data as any).error) : `Request failed (${res.status})`;
-    const err = new Error(message) as Error & { status?: number };
+    const message =
+      typeof data === 'object' && data && 'error' in data
+        ? String((data as any).error)
+        : res.status === 502 || res.status === 503 || res.status === 504
+        ? `Server temporarily restarting (${res.status}). Please retry in a moment.`
+        : `Request failed (${res.status})`;
+    const err = new Error(message) as Error & { status?: number; retryable?: boolean };
     err.status = res.status;
+    if (typeof data === 'object' && data && 'retryable' in data) {
+      err.retryable = Boolean((data as any).retryable);
+    } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+      err.retryable = true;
+    }
     throw err;
   }
 
