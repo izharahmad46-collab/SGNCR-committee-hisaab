@@ -255,23 +255,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       label: t(lang, 'totalBalance'),
       value: formatINR(summary.totalBalance, numerals),
       sub: summary.reconciliation?.isReconciled
-        ? 'Reconciled · 10 Virtual Funds'
+        ? `Reconciled · ${toDisplayDigits(funds.length, numerals)} Virtual Funds`
         : 'Verified Bank + Cash',
       tone: 'slate',
       action: () => onNavigate('reports'),
     },
   ];
 
-  const fundBalances = [
-    { id: 'masjid_general', label: t(lang, 'masjidBalance'), amount: summary.masjidBalance, scope: 'Masjid' },
-    { id: 'madrasa_general', label: t(lang, 'madrasaBalance'), amount: summary.madrasaBalance, scope: 'Madrasa' },
-    { id: 'ramadan', label: t(lang, 'ramadanBalance'), amount: summary.ramadanBalance, scope: 'Restricted' },
-    { id: 'zakat', label: t(lang, 'zakatBalance'), amount: summary.zakatBalance, scope: 'Restricted' },
-    { id: 'fitra', label: t(lang, 'fitraBalance'), amount: summary.fitraBalance, scope: 'Restricted' },
-    { id: 'sadqa', label: t(lang, 'sadqaBalance'), amount: summary.sadqaBalance, scope: 'Restricted' },
-    { id: 'rabi_ul_awwal', label: t(lang, 'rabiBalance'), amount: summary.rabiUlAwwalBalance, scope: 'Restricted' },
-    { id: 'juma', label: t(lang, 'jumaBalance'), amount: summary.jumaBalance, scope: 'Masjid' },
-  ];
+  const fundBalances = funds.map((f) => {
+    const label =
+      lang === 'hi'
+        ? f.nameHi || f.nameEn
+        : lang === 'ur'
+        ? f.nameUr || f.nameEn
+        : f.nameEn;
+    const scopeLabel =
+      f.scope === 'masjid'
+        ? 'Masjid'
+        : f.scope === 'madrasa'
+        ? 'Madrasa'
+        : f.scope === 'restricted' || f.isRestricted
+        ? 'Restricted'
+        : 'General';
+    return {
+      id: f.id,
+      label,
+      amount: f.currentBalance,
+      scope: scopeLabel,
+    };
+  });
 
   // Top 3 recent high-value transactions (computed from the 30 most recent active entries)
   const fundNameById = new Map(funds.map((f) => [f.id, f.nameEn]));

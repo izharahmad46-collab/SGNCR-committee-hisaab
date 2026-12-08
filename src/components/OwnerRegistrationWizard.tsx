@@ -25,9 +25,11 @@ import {
 } from 'lucide-react';
 import { apiRequest, setAuthToken } from '../lib/api';
 import {
+  buildCommitteeLogoStoragePath,
   ensureFirebaseAuthSession,
   formatReadableFirestoreError,
   signInWithGoogle,
+  uploadPermanentImageToFirebaseStorage,
 } from '../firebase';
 import {
   COMMITTEE_ID_TAKEN_MESSAGE,
@@ -350,6 +352,27 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
         }
       }
 
+      // Upload custom committee logo permanently to Firebase Storage BEFORE saving to DB/Firestore
+      // (never rely on ephemeral Render disk /api/uploads/ or temporary browser blobs).
+      let uploadedLogoUrl: string | undefined;
+      let uploadedLogoStoragePath: string | undefined;
+      if (logoDataUrl) {
+        if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
+          throw new Error(
+            firebaseAuthFailureMsg ||
+              '[unauthenticated] Cannot upload committee logo permanently to Firebase Storage because Firebase Auth is not signed in. Please link Google or enable Email/Password & Anonymous Auth.'
+          );
+        }
+        const logoFolderKey = validatedCustomId || `PENDING_${ownerUniqueId.trim().toUpperCase()}`;
+        const storagePath = buildCommitteeLogoStoragePath(logoFolderKey, logoDataUrl);
+        const uploadedLogo = await uploadPermanentImageToFirebaseStorage({
+          fileOrDataUrl: logoDataUrl,
+          storagePath,
+        });
+        uploadedLogoUrl = uploadedLogo.downloadUrl;
+        uploadedLogoStoragePath = uploadedLogo.storagePath;
+      }
+
       const res = await apiRequest<{
         ok: boolean;
         token: string;
@@ -369,7 +392,8 @@ export const OwnerRegistrationWizard: React.FC<OwnerRegistrationWizardProps> = (
           committeeName: cleanCommitteeName,
           village: cleanVillage,
           address: cleanAddress,
-          logoDataUrl: logoDataUrl || undefined,
+          logoUrl: uploadedLogoUrl || undefined,
+          logoStoragePath: uploadedLogoStoragePath || undefined,
         },
       });
 

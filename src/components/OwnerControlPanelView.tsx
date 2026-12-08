@@ -43,9 +43,13 @@ import { apiRequest, downloadAppSourceZip } from '../lib/api';
 import { UserProfileView } from './UserProfileView';
 import { CommitteeIdManagerCard } from './CommitteeIdManagerCard';
 import {
+  auth,
+  buildCommitteeLogoStoragePath,
+  ensureFirebaseAuthSession,
   signInWithGoogle,
   invokePasswordResetCloudFunction,
   provisionFirebaseAuthAdminUser,
+  uploadPermanentImageToFirebaseStorage,
 } from '../firebase';
 import {
   syncSettingsToFirestore,
@@ -53,7 +57,6 @@ import {
   appendAuditLogToFirestore,
   assignFirestoreAdminRole,
   registerCommitteeInFirestore,
-  updateCommitteeProfileInFirestore,
 } from '../lib/firestoreSync';
 import {
   CONTRIBUTION_PERIOD_OPTIONS,
@@ -207,6 +210,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     village: committee?.village || '',
     address: committee?.address || settings?.committeeAddress || '',
     logoUrl: committee?.logoUrl || settings?.appLogoUrl || '',
+    logoStoragePath: committee?.logoStoragePath || settings?.appLogoStoragePath || '',
     logoDataUrl: '',
   });
 
@@ -217,8 +221,19 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
       village: committee?.village || prev.village,
       address: committee?.address || settings?.committeeAddress || prev.address,
       logoUrl: committee?.logoUrl || settings?.appLogoUrl || prev.logoUrl,
+      logoStoragePath: committee?.logoStoragePath || settings?.appLogoStoragePath || prev.logoStoragePath,
     }));
-  }, [committee?.committeeName, committee?.village, committee?.address, committee?.logoUrl, settings?.committeeName, settings?.committeeAddress, settings?.appLogoUrl]);
+  }, [
+    committee?.committeeName,
+    committee?.village,
+    committee?.address,
+    committee?.logoUrl,
+    committee?.logoStoragePath,
+    settings?.committeeName,
+    settings?.committeeAddress,
+    settings?.appLogoUrl,
+    settings?.appLogoStoragePath,
+  ]);
 
   // Account filter & Create form
   const [acctSearch, setAcctSearch] = useState('');
@@ -765,14 +780,44 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
 
     setSavingCommitteeProfile(true);
     try {
+      let nextLogoUrl = profileForm.logoUrl || committee?.logoUrl || undefined;
+      let nextLogoStoragePath = profileForm.logoStoragePath || committee?.logoStoragePath || undefined;
+
+      // Upload ONLY when the user selected a new logo file (never re-upload unchanged saved logos)
+      if (profileForm.logoDataUrl) {
+        let activeFbUser = firebaseUser || auth.currentUser;
+        if (!activeFbUser) {
+          const ensured = await ensureFirebaseAuthSession({
+            mode: 'anonymous',
+            emitErrorOnFailure: true,
+          });
+          activeFbUser = ensured.user || auth.currentUser;
+        }
+        if (!activeFbUser) {
+          throw new Error(
+            '[unauthenticated] Firebase Auth session is required to upload the committee logo permanently to Firebase Storage.'
+          );
+        }
+        const storageCommitteeKey = committee?.storageCommitteeId || committee?.committeeId || 'CMT-SGN-0001';
+        const storagePath = buildCommitteeLogoStoragePath(storageCommitteeKey, profileForm.logoDataUrl);
+        const uploaded = await uploadPermanentImageToFirebaseStorage({
+          fileOrDataUrl: profileForm.logoDataUrl,
+          storagePath,
+        });
+        nextLogoUrl = uploaded.downloadUrl;
+        nextLogoStoragePath = uploaded.storagePath;
+      }
+
+      // PUT /api/committees/current automatically commits to Firebase Firestore via App.tsx
+      // and throws loudly if Firestore persistence fails (never swallowed silently).
       const res = await apiRequest<{ ok: boolean; committee: CommitteeProfile }>('/api/committees/current', {
         method: 'PUT',
         body: {
           committeeName: profileForm.committeeName.trim(),
           village: profileForm.village.trim(),
           address: profileForm.address.trim(),
-          logoDataUrl: profileForm.logoDataUrl || undefined,
-          logoUrl: !profileForm.logoDataUrl ? profileForm.logoUrl || undefined : undefined,
+          logoUrl: nextLogoUrl,
+          logoStoragePath: nextLogoStoragePath,
         },
       });
       if (res.committee) {
@@ -780,16 +825,12 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         setProfileForm((p) => ({
           ...p,
           logoUrl: res.committee.logoUrl || p.logoUrl,
+          logoStoragePath: res.committee.logoStoragePath || p.logoStoragePath,
           logoDataUrl: '',
         }));
-        if (firebaseUser && firebaseUser.emailVerified && !res.committee.isLegacy) {
-          void updateCommitteeProfileInFirestore(res.committee, firebaseUser).catch(() => {
-            // Firestore doc may not be provisioned yet; user can click Sync to Firebase Cloud
-          });
-        }
       }
       setEditingCommitteeProfile(false);
-      onNotify('Committee Name, Village, Address & Logo updated securely.', 'success');
+      onNotify('Committee Name, Village, Address & Logo saved permanently to Firebase.', 'success');
       await Promise.all([fetchOverview(), onRefresh()]);
     } catch (err: any) {
       onNotify(err?.message || 'Failed to update committee profile.', 'error');

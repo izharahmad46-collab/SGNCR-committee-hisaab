@@ -337,7 +337,22 @@ export default function App() {
       if (snapshot.meetings && snapshot.meetings.length > 0) {
         setMeetings(snapshot.meetings as unknown as CommitteeMeetingRecord[]);
       }
-      if (ui.settings) setSettings(ui.settings);
+      if (ui.settings) {
+        setSettings(ui.settings);
+        const restoredLogoUrl = ui.settings.appLogoUrl;
+        const restoredLogoPath = ui.settings.appLogoStoragePath || '';
+        if (restoredLogoUrl && restoredLogoUrl !== '/committee-logo.png' && restoredLogoUrl !== './committee-logo.png') {
+          setCommittee((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  logoUrl: restoredLogoUrl,
+                  logoStoragePath: restoredLogoPath || prev.logoStoragePath || '',
+                }
+              : prev
+          );
+        }
+      }
       setInitialDataLoaded(true);
     },
     []
@@ -633,9 +648,38 @@ export default function App() {
         return;
       }
 
+      const resolvedCommittee = curCommitteeRes?.committee
+        ? {
+            ...curCommitteeRes.committee,
+            logoUrl:
+              curCommitteeRes.committee.logoUrl &&
+              curCommitteeRes.committee.logoUrl !== '/committee-logo.png' &&
+              curCommitteeRes.committee.logoUrl !== './committee-logo.png'
+                ? curCommitteeRes.committee.logoUrl
+                : dashRes.settings?.appLogoUrl || curCommitteeRes.committee.logoUrl,
+            logoStoragePath:
+              curCommitteeRes.committee.logoStoragePath ||
+              dashRes.settings?.appLogoStoragePath ||
+              '',
+          }
+        : null;
+      const resolvedSettings =
+        resolvedCommittee?.logoUrl &&
+        resolvedCommittee.logoUrl !== '/committee-logo.png' &&
+        resolvedCommittee.logoUrl !== './committee-logo.png' &&
+        (!dashRes.settings?.appLogoUrl ||
+          dashRes.settings.appLogoUrl === '/committee-logo.png' ||
+          dashRes.settings.appLogoUrl === './committee-logo.png')
+          ? {
+              ...dashRes.settings,
+              appLogoUrl: resolvedCommittee.logoUrl,
+              appLogoStoragePath: resolvedCommittee.logoStoragePath || dashRes.settings?.appLogoStoragePath || '',
+            }
+          : dashRes.settings;
+
       setSummary(dashRes.summary);
       setFunds(dashRes.funds);
-      setSettings(dashRes.settings);
+      setSettings(resolvedSettings);
       setMembers(memRes.members);
       setTransactions(txnRes.transactions);
       setStaff(salRes.staff);
@@ -652,8 +696,8 @@ export default function App() {
         setMeetings(Array.isArray(meetingsRes.meetings) ? meetingsRes.meetings : []);
         setDismissedMeetingIds(Array.isArray(meetingsRes.dismissedMeetingIds) ? meetingsRes.dismissedMeetingIds : []);
       }
-      if (curCommitteeRes?.committee) {
-        setCommittee(curCommitteeRes.committee);
+      if (resolvedCommittee) {
+        setCommittee(resolvedCommittee);
       }
       setInitialDataLoaded(true);
       apiRequest<{ pendingCount: number }>('/api/member-signups')
@@ -1220,8 +1264,8 @@ export default function App() {
       const currentUser = userRef.current;
       if (!currentUser) return;
       const adminUser = isAdminRole(currentUser.role);
-      // Members only trigger cloud sync on their own payment submission; all ledger mutations are Admin/Owner
-      if (!adminUser && cleanPath !== '/api/submissions') {
+      // Members only trigger cloud sync on their own payment submission or self-profile photo/mobile update; all ledger mutations are Admin/Owner
+      if (!adminUser && cleanPath !== '/api/submissions' && cleanPath !== '/api/profiles/me') {
         return;
       }
 
@@ -1259,6 +1303,18 @@ export default function App() {
             firestoreKnownCountsRef.current = {
               ...firestoreKnownCountsRef.current,
               members: Math.max(0, firestoreKnownCountsRef.current.members - 1),
+            };
+          }
+          if (evt.method === 'DELETE' && /^\/api\/funds\/[^/]+$/.test(cleanPath) && firestoreKnownCountsRef.current) {
+            firestoreKnownCountsRef.current = {
+              ...firestoreKnownCountsRef.current,
+              funds: Math.max(0, firestoreKnownCountsRef.current.funds - 1),
+            };
+          }
+          if (evt.method === 'POST' && cleanPath === '/api/funds' && firestoreKnownCountsRef.current) {
+            firestoreKnownCountsRef.current = {
+              ...firestoreKnownCountsRef.current,
+              funds: firestoreKnownCountsRef.current.funds + 1,
             };
           }
           // Clear stale red error banner once a Firestore write succeeds cleanly

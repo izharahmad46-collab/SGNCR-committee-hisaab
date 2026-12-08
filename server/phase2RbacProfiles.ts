@@ -37,10 +37,16 @@ function isSafeProfilePhoto(url: string): boolean {
   }
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' && url.length <= 500;
+    return parsed.protocol === 'https:' && url.length <= 1000;
   } catch {
     return false;
   }
+}
+
+function isSafePhotoStoragePath(raw: unknown): string {
+  const str = String(raw || '').trim();
+  if (!str || str.includes('..') || str.length > 300) return '';
+  return /^[a-zA-Z0-9._/-]+$/.test(str) ? str : '';
 }
 
 function buildUserProfilePayload(targetUser: any, viewerRole: string) {
@@ -209,7 +215,8 @@ function buildUserProfilePayload(targetUser: any, viewerRole: string) {
     roleLabel,
     phone: targetUser.phone || memberRow?.phone || '',
     email: targetUser.firebase_email || '',
-    profilePhotoUrl: targetUser.profile_photo_url || '',
+    profilePhotoUrl: targetUser.profile_photo_url || memberRow?.profile_photo_url || '',
+    profilePhotoStoragePath: targetUser.profile_photo_storage_path || memberRow?.profile_photo_storage_path || '',
     village: targetUser.village || memberRow?.village || committee?.village || '',
     joiningDate: targetUser.joining_date || memberRow?.joining_date || String(targetUser.created_at || '').slice(0, 10),
     accountStatus,
@@ -299,6 +306,7 @@ export function registerPhase2ProfileRoutes(
     const settings = getAppSettings();
     let nextPhone = currentUser.phone || '';
     let nextPhoto = currentUser.profile_photo_url || '';
+    let nextPhotoPath = currentUser.profile_photo_storage_path || '';
     let phoneChanged = false;
     let photoChanged = false;
 
@@ -325,12 +333,19 @@ export function registerPhase2ProfileRoutes(
       const candidatePhoto = String(body.profilePhotoUrl || '').trim();
       if (!isSafeProfilePhoto(candidatePhoto)) {
         res.status(400).json({
-          error: 'Invalid profile photo. Please upload a PNG, JPG, or WebP image (under 300 KB).',
+          error: 'Invalid profile photo. Please upload a PNG, JPG, or WebP image (under 3 MB).',
         });
         return;
       }
-      if (candidatePhoto !== nextPhoto) {
+      const candidatePath =
+        candidatePhoto === ''
+          ? ''
+          : body.profilePhotoStoragePath !== undefined
+          ? isSafePhotoStoragePath(body.profilePhotoStoragePath)
+          : nextPhotoPath;
+      if (candidatePhoto !== nextPhoto || candidatePath !== nextPhotoPath) {
         nextPhoto = candidatePhoto;
+        nextPhotoPath = candidatePath;
         photoChanged = true;
       }
     }
@@ -340,14 +355,30 @@ export function registerPhase2ProfileRoutes(
       return;
     }
 
-    db.prepare(`UPDATE users SET phone = ?, profile_photo_url = ? WHERE id = ?`).run(
+    db.prepare(`UPDATE users SET phone = ?, profile_photo_url = ?, profile_photo_storage_path = ? WHERE id = ?`).run(
       nextPhone,
       nextPhoto,
+      nextPhotoPath,
       currentUser.id
     );
 
-    if (phoneChanged && currentUser.member_id) {
-      db.prepare(`UPDATE members SET phone = ? WHERE id = ?`).run(nextPhone, currentUser.member_id);
+    if (currentUser.member_id) {
+      if (phoneChanged && photoChanged) {
+        db.prepare(`UPDATE members SET phone = ?, profile_photo_url = ?, profile_photo_storage_path = ? WHERE id = ?`).run(
+          nextPhone,
+          nextPhoto,
+          nextPhotoPath,
+          currentUser.member_id
+        );
+      } else if (phoneChanged) {
+        db.prepare(`UPDATE members SET phone = ? WHERE id = ?`).run(nextPhone, currentUser.member_id);
+      } else if (photoChanged) {
+        db.prepare(`UPDATE members SET profile_photo_url = ?, profile_photo_storage_path = ? WHERE id = ?`).run(
+          nextPhoto,
+          nextPhotoPath,
+          currentUser.member_id
+        );
+      }
     }
 
     const updatedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(currentUser.id) as any;
@@ -461,7 +492,8 @@ export function registerPhase2ProfileRoutes(
           member_id: memberOnlyRow.id,
           phone: memberOnlyRow.phone || '',
           firebase_email: '',
-          profile_photo_url: '',
+          profile_photo_url: memberOnlyRow.profile_photo_url || '',
+          profile_photo_storage_path: memberOnlyRow.profile_photo_storage_path || '',
           village: memberOnlyRow.village || '',
           joining_date: memberOnlyRow.joining_date || '',
           account_status: memberOnlyRow.status === 'inactive' ? 'inactive' : 'active',
@@ -503,6 +535,116 @@ export function registerPhase2ProfileRoutes(
     }
 
     res.json({ profile: buildUserProfilePayload(targetUser, req.user!.role) });
+  });
+
+  // 4b. Permanent per-member profile photo update (strictly isolated to a single member in the caller's committee)
+  app.patch('/api/profiles/:userId/photo', requireAuth, (req, res) => {
+    const rawId = String(req.params.userId || '').trim();
+    if (!rawId) {
+      res.status(400).json({ error: 'User or Member ID is required.' });
+      return;
+    }
+
+    const strippedMemberId = rawId.startsWith('usr_') ? rawId.slice(4) : rawId;
+    const settings = getAppSettings();
+
+    let targetUser =
+      (db.prepare(`SELECT * FROM users WHERE id = ?`).get(rawId) as any) ||
+      (db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(rawId) as any) ||
+      (strippedMemberId !== rawId
+        ? (db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(strippedMemberId) as any)
+        : null);
+
+    let memberRow = targetUser?.member_id
+      ? (db.prepare(`SELECT * FROM members WHERE id = ?`).get(targetUser.member_id) as any)
+      : (db.prepare(`SELECT * FROM members WHERE id = ?`).get(rawId) as any) ||
+        (strippedMemberId !== rawId
+          ? (db.prepare(`SELECT * FROM members WHERE id = ?`).get(strippedMemberId) as any)
+          : null);
+
+    if (!targetUser && !memberRow) {
+      res.status(404).json({ error: 'Member profile not found in your committee.' });
+      return;
+    }
+
+    const isSelf =
+      rawId === req.user!.id ||
+      (targetUser && targetUser.id === req.user!.id) ||
+      Boolean(req.user!.memberId && (rawId === req.user!.memberId || memberRow?.id === req.user!.memberId));
+
+    if (isSelf) {
+      if (!isOwnerRole(req.user!.role) && !settings.allowMemberPhotoChange) {
+        res.status(403).json({ error: 'Profile photo changes are currently disabled by the Committee Owner.' });
+        return;
+      }
+    } else if (isOwnerRole(req.user!.role)) {
+      // Committee Owner may update any member/admin profile photo inside their own committee
+    } else if (isAdminRole(req.user!.role)) {
+      if (targetUser && targetUser.role !== 'member') {
+        res.status(403).json({ error: 'Forbidden: Only the Committee Owner can update Owner or Admin photos.' });
+        return;
+      }
+    } else {
+      res.status(403).json({ error: 'Forbidden: You can only update your own profile photo.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const candidatePhoto = String(body.profilePhotoUrl || '').trim();
+    if (!isSafeProfilePhoto(candidatePhoto)) {
+      res.status(400).json({ error: 'Invalid profile photo URL. Please upload a PNG, JPG, or WebP image.' });
+      return;
+    }
+    const candidatePath =
+      candidatePhoto === '' ? '' : isSafePhotoStoragePath(body.profilePhotoStoragePath);
+
+    if (targetUser) {
+      db.prepare(`UPDATE users SET profile_photo_url = ?, profile_photo_storage_path = ? WHERE id = ?`).run(
+        candidatePhoto,
+        candidatePath,
+        targetUser.id
+      );
+      targetUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(targetUser.id) as any;
+    }
+
+    if (memberRow) {
+      db.prepare(`UPDATE members SET profile_photo_url = ?, profile_photo_storage_path = ? WHERE id = ?`).run(
+        candidatePhoto,
+        candidatePath,
+        memberRow.id
+      );
+      memberRow = db.prepare(`SELECT * FROM members WHERE id = ?`).get(memberRow.id) as any;
+    }
+
+    const responseUser = targetUser || {
+      id: `usr_${memberRow.id}`,
+      username: memberRow.member_code || memberRow.id,
+      full_name: memberRow.full_name,
+      role: 'member',
+      member_id: memberRow.id,
+      phone: memberRow.phone || '',
+      firebase_email: '',
+      profile_photo_url: memberRow.profile_photo_url || '',
+      profile_photo_storage_path: memberRow.profile_photo_storage_path || '',
+      village: memberRow.village || '',
+      joining_date: memberRow.joining_date || '',
+      account_status: memberRow.status === 'inactive' ? 'inactive' : 'active',
+      is_active: memberRow.status === 'inactive' ? 0 : 1,
+      created_at: memberRow.joining_date || new Date().toISOString(),
+    };
+
+    addAuditLog({
+      adminId: req.user!.id,
+      adminName: req.user!.fullName,
+      action: 'MEMBER_PROFILE_PHOTO_UPDATED',
+      entityType: memberRow ? 'members' : 'users',
+      entityId: memberRow?.id || targetUser?.id || rawId,
+      afterData: { hasPhoto: Boolean(candidatePhoto), storagePath: candidatePath },
+      reason: 'Permanent member profile photo updated',
+    });
+
+    broadcastUpdate('members');
+    res.json({ ok: true, profile: buildUserProfilePayload(responseUser, req.user!.role) });
   });
 
   // 5. Owner-Only Complete User Activity History (Logins + Audit Trail + Financial Entries)

@@ -214,6 +214,125 @@ export async function uploadImageToFirebaseStorage(
   }
 }
 
+export interface PermanentImageUploadResult {
+  downloadUrl: string;
+  storagePath: string;
+}
+
+function sanitizeStorageSegment(raw: string, fallback: string): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .slice(0, 96);
+  return cleaned || fallback;
+}
+
+function detectImageExtFromMimeOrDataUrl(fileOrDataUrl: File | string): { ext: 'png' | 'jpg' | 'webp'; mime: string } {
+  if (typeof fileOrDataUrl === 'string') {
+    const match = fileOrDataUrl.trim().match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,/i);
+    const mime = match ? match[1].toLowerCase().replace('image/jpg', 'image/jpeg') : 'image/jpeg';
+    const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+    return { ext, mime };
+  }
+  const mime = String(fileOrDataUrl.type || 'image/jpeg').toLowerCase().replace('image/jpg', 'image/jpeg');
+  const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+  return { ext, mime };
+}
+
+function dataUrlToImageBlob(dataUrl: string): { blob: Blob; mime: string } {
+  const trimmed = String(dataUrl || '').trim();
+  const match = trimmed.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) {
+    throw new Error('Invalid image format. Please choose a PNG, JPG, or WebP image.');
+  }
+  const mime = match[1].toLowerCase().replace('image/jpg', 'image/jpeg');
+  const b64 = match[2].replace(/\s+/g, '');
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return { blob: new Blob([bytes], { type: mime }), mime };
+}
+
+export function buildCommitteeLogoStoragePath(committeeId: string, fileOrDataUrl: File | string): string {
+  const cid = sanitizeStorageSegment(committeeId.toUpperCase(), 'CMT_DEFAULT');
+  const { ext } = detectImageExtFromMimeOrDataUrl(fileOrDataUrl);
+  return `committee_logos/${cid}/logo_${Date.now()}.${ext}`;
+}
+
+export function buildMemberPhotoStoragePath(
+  committeeId: string,
+  memberId: string,
+  fileOrDataUrl: File | string
+): string {
+  const cid = sanitizeStorageSegment(committeeId.toUpperCase(), 'CMT_DEFAULT');
+  const mid = sanitizeStorageSegment(memberId, 'member');
+  const { ext } = detectImageExtFromMimeOrDataUrl(fileOrDataUrl);
+  return `member_photos/${cid}/${mid}/photo_${Date.now()}.${ext}`;
+}
+
+/**
+ * Permanently uploads a committee logo or member profile photo to Firebase Storage
+ * and returns both the permanent downloadable HTTPS URL and the exact Storage path.
+ * Never silently swallows errors — surfaces the exact Firebase Storage error code on failure.
+ */
+export async function uploadPermanentImageToFirebaseStorage(params: {
+  fileOrDataUrl: File | string;
+  storagePath: string;
+}): Promise<PermanentImageUploadResult> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error(
+      '[storage/unauthenticated] Firebase Authentication session is required to upload images to Firebase Storage.'
+    );
+  }
+
+  let uploadBlob: Blob;
+  let contentType: string;
+
+  if (typeof params.fileOrDataUrl === 'string') {
+    const converted = dataUrlToImageBlob(params.fileOrDataUrl);
+    uploadBlob = converted.blob;
+    contentType = converted.mime;
+  } else {
+    const file = params.fileOrDataUrl;
+    const { mime } = detectImageExtFromMimeOrDataUrl(file);
+    if (!/^image\/(png|jpeg|webp)$/.test(mime)) {
+      throw new Error('Only PNG, JPG, and WebP images are supported.');
+    }
+    uploadBlob = file;
+    contentType = mime;
+  }
+
+  if (uploadBlob.size === 0 || uploadBlob.size > 3 * 1024 * 1024) {
+    throw new Error('Image size must be under 3 MB.');
+  }
+
+  const cleanPath = String(params.storagePath || '').trim().replace(/^\/+/, '');
+  if (!cleanPath || cleanPath.includes('..')) {
+    throw new Error('Invalid Firebase Storage path.');
+  }
+
+  try {
+    await currentUser.getIdToken(false).catch(() => {});
+    const fileRef = storageRef(storage, cleanPath);
+    await uploadBytes(fileRef, uploadBlob, {
+      contentType,
+      cacheControl: 'public, max-age=31536000',
+    });
+    const downloadUrl = await getDownloadURL(fileRef);
+    if (!downloadUrl || !downloadUrl.startsWith('https://')) {
+      throw new Error('[storage/invalid-url] Firebase Storage did not return a permanent download URL.');
+    }
+    return { downloadUrl, storagePath: cleanPath };
+  } catch (err: any) {
+    const code = err?.code || 'storage/upload-failed';
+    const msg = err?.message || 'Firebase Storage image upload failed.';
+    throw new Error(`[${code}] ${msg}`);
+  }
+}
+
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIRESTORE_DATABASE_ID = configuredFirestoreDatabaseId;
 export const PRIMARY_ADMIN_EMAIL = 'izharahmad46@gmail.com';

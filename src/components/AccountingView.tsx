@@ -506,7 +506,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
         <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 overflow-x-auto">
           {(
             [
-              ['funds', t(lang, 'allFundsTab')],
+              ['funds', t(lang, 'allFundsTab').replace('10', toDisplayDigits(funds.length, numerals))],
               ['masjid', t(lang, 'masjidTab')],
               ['madrasa', t(lang, 'madrasaTab')],
               ['ledger', t(lang, 'ledgerTab')],

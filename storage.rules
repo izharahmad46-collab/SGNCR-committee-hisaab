@@ -21,6 +21,35 @@ service firebase.storage {
         && request.resource.contentType.matches('^image/(png|jpeg|jpg|webp)$');
     }
 
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidPathSegment(seg) {
+      return seg is string && seg.size() >= 1 && seg.size() <= 128 && seg.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    // Permanent Committee Logos (isolated per Committee ID; login required, no unauthorized delete)
+    match /committee_logos/{committeeId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && isValidPathSegment(committeeId)
+        && isValidPathSegment(fileName)
+        && isValidImageUpload();
+      allow delete: if false;
+    }
+
+    // Permanent Member Profile Photos (isolated per Committee ID + Member ID; login required, no unauthorized delete)
+    match /member_photos/{committeeId}/{memberId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn()
+        && isValidPathSegment(committeeId)
+        && isValidPathSegment(memberId)
+        && isValidPathSegment(fileName)
+        && isValidImageUpload();
+      allow delete: if false;
+    }
+
     // Official Committee UPI QR code images (Admin upload only, Verified members read-only)
     match /upi_qr/{fileName} {
       allow read: if isVerified();

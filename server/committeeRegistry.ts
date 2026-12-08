@@ -35,6 +35,7 @@ export interface CommitteeRegistryRecord {
   village: string;
   address: string;
   logoUrl: string;
+  logoStoragePath: string;
   ownerUserId: string;
   ownerUid: string | null;
   ownerUniqueId: string;
@@ -80,6 +81,7 @@ function serializeCommitteeRow(row: any): CommitteeRegistryRecord {
     village: String(row.village || ''),
     address: String(row.address || ''),
     logoUrl: String(row.logo_url || ''),
+    logoStoragePath: String(row.logo_storage_path || ''),
     ownerUserId: String(row.owner_user_id),
     ownerUid: row.owner_uid ? String(row.owner_uid) : null,
     ownerUniqueId: String(row.owner_unique_id),
@@ -160,6 +162,9 @@ export function initCommitteeRegistry(): void {
   const committeeCols = registryDb.prepare(`PRAGMA table_info(committees)`).all() as Array<{ name: string }>;
   if (!committeeCols.some((c) => c.name === 'storage_committee_id')) {
     registryDb.exec(`ALTER TABLE committees ADD COLUMN storage_committee_id TEXT`);
+  }
+  if (!committeeCols.some((c) => c.name === 'logo_storage_path')) {
+    registryDb.exec(`ALTER TABLE committees ADD COLUMN logo_storage_path TEXT NOT NULL DEFAULT ''`);
   }
   registryDb.exec(
     `UPDATE committees
@@ -632,6 +637,7 @@ export function registerNewCommitteeOwner(params: {
   village: string;
   address: string;
   logoUrl: string;
+  logoStoragePath?: string;
   ownerName: string;
   ownerMobile: string;
   ownerUniqueId: string;
@@ -723,10 +729,10 @@ export function registerNewCommitteeOwner(params: {
     registryDb
       .prepare(
         `INSERT INTO committees (
-           committee_id, storage_committee_id, committee_name, village, address, logo_url,
+           committee_id, storage_committee_id, committee_name, village, address, logo_url, logo_storage_path,
            owner_user_id, owner_uid, owner_unique_id, owner_name, owner_mobile, owner_email,
            db_file, is_legacy, status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?)`
       )
       .run(
         chosenCommitteeId,
@@ -735,6 +741,7 @@ export function registerNewCommitteeOwner(params: {
         params.village,
         params.address,
         params.logoUrl,
+        String(params.logoStoragePath || '').trim().slice(0, 300),
         ownerUserId,
         params.ownerUid,
         params.ownerUniqueId,
@@ -776,6 +783,7 @@ export function registerNewCommitteeOwner(params: {
         village: params.village,
         address: params.address,
         logoUrl: params.logoUrl,
+        logoStoragePath: params.logoStoragePath || '',
         ownerId: ownerUserId,
         ownerUniqueId: params.ownerUniqueId,
         ownerName: params.ownerName,
@@ -949,6 +957,7 @@ export function updateCommitteeProfileInRegistry(
     village?: string;
     address?: string;
     logoUrl?: string;
+    logoStoragePath?: string;
     ownerName?: string;
     ownerMobile?: string;
     ownerUniqueId?: string;
@@ -964,7 +973,7 @@ export function updateCommitteeProfileInRegistry(
   registryDb
     .prepare(
       `UPDATE committees
-       SET committee_name = ?, village = ?, address = ?, logo_url = ?,
+       SET committee_name = ?, village = ?, address = ?, logo_url = ?, logo_storage_path = ?,
            owner_name = ?, owner_mobile = ?, owner_unique_id = ?, owner_email = ?, owner_uid = ?, updated_at = ?
        WHERE committee_id = ?`
     )
@@ -973,6 +982,7 @@ export function updateCommitteeProfileInRegistry(
       patch.village ?? existing.village,
       patch.address ?? existing.address,
       patch.logoUrl ?? existing.logoUrl,
+      patch.logoStoragePath !== undefined ? patch.logoStoragePath : existing.logoStoragePath,
       patch.ownerName ?? existing.ownerName,
       patch.ownerMobile ?? existing.ownerMobile,
       patch.ownerUniqueId ?? existing.ownerUniqueId,

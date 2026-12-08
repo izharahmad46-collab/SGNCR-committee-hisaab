@@ -187,6 +187,7 @@ interface SessionUser {
   credentialsClaimed: boolean;
   hasOwnerPin: boolean;
   profilePhotoUrl?: string;
+  profilePhotoStoragePath?: string;
   joiningDate?: string;
   village?: string;
   committeeId: string;
@@ -227,6 +228,7 @@ function serializeCommitteePublic(c: CommitteeRegistryRecord) {
     village: c.village,
     address: c.address,
     logoUrl: c.logoUrl || '/assets/amanat-logo.png',
+    logoStoragePath: c.logoStoragePath || '',
     ownerUniqueId: c.ownerUniqueId,
     ownerName: c.ownerName,
     ownerMobile: c.ownerMobile,
@@ -258,6 +260,7 @@ function serializeUserRow(row: any, committeeId?: string): Omit<SessionUser, 'to
     credentialsClaimed: row.role === 'owner' ? Boolean(row.credentials_claimed) && Boolean(row.password_hash) : true,
     hasOwnerPin: Boolean(row.owner_pin_hash),
     profilePhotoUrl: row.profile_photo_url || '',
+    profilePhotoStoragePath: row.profile_photo_storage_path || '',
     joiningDate: row.joining_date || String(row.created_at || '').slice(0, 10),
     village: row.village || '',
     committeeId: committeeId || getActiveCommitteeId(),
@@ -629,8 +632,15 @@ function isSafePhotoOrLogoUrl(raw: unknown): string {
     str.startsWith('https://') ||
     str.startsWith('http://')
   ) {
-    return str.slice(0, 500);
+    return str.slice(0, 1000);
   }
+  return '';
+}
+
+function isSafeStoragePath(raw: unknown): string {
+  const str = String(raw || '').trim();
+  if (!str || str.includes('..') || str.length > 300) return '';
+  if (/^[a-zA-Z0-9._/-]+$/.test(str)) return str;
   return '';
 }
 
@@ -1081,6 +1091,7 @@ app.post('/api/committees/register-owner', async (req, res) => {
     address,
     logoDataUrl,
     logoUrl,
+    logoStoragePath,
   } = req.body || {};
 
   const rawCustomCommitteeId = typeof customCommitteeId === 'string' ? customCommitteeId : '';
@@ -1179,23 +1190,26 @@ app.post('/api/committees/register-owner', async (req, res) => {
     }
   }
 
-  // Handle safe logo upload or validated URL
+  // Handle permanent Firebase Storage logo URL (preferred) or safe fallback
   let finalLogoUrl = '/assets/amanat-logo.png';
+  let finalLogoStoragePath = isSafeStoragePath(logoStoragePath);
   try {
-    if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
-      finalLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
-    } else if (typeof logoUrl === 'string' && logoUrl.trim()) {
-      const trimmedUrl = logoUrl.trim().slice(0, 500);
+    if (typeof logoUrl === 'string' && logoUrl.trim()) {
+      const trimmedUrl = logoUrl.trim().slice(0, 1000);
       if (
         trimmedUrl.startsWith('/assets/') ||
         trimmedUrl.startsWith('/api/uploads/') ||
-        trimmedUrl.startsWith('https://firebasestorage.googleapis.com/')
+        trimmedUrl.startsWith('https://firebasestorage.googleapis.com/') ||
+        trimmedUrl.startsWith('https://storage.googleapis.com/')
       ) {
         finalLogoUrl = trimmedUrl;
       } else {
         res.status(400).json({ error: 'Invalid Committee Logo URL. Upload a PNG/JPG/WebP image.' });
         return;
       }
+    } else if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
+      finalLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
+      finalLogoStoragePath = '';
     }
   } catch (err: any) {
     res.status(err?.status || 400).json({ error: err?.message || 'Failed to save committee logo.' });
@@ -1213,6 +1227,7 @@ app.post('/api/committees/register-owner', async (req, res) => {
       village: cleanVillage,
       address: cleanAddress,
       logoUrl: finalLogoUrl,
+      logoStoragePath: finalLogoStoragePath,
       ownerName: cleanOwnerName,
       ownerMobile: cleanMobileRaw,
       ownerUniqueId: cleanOwnerUniqueId,
@@ -1300,7 +1315,7 @@ app.get('/api/committees/:committeeId', requireAuth, (req, res) => {
 });
 
 app.put('/api/committees/current', requireAuth, requireOwner, (req, res) => {
-  const { committeeName, village, address, logoDataUrl, logoUrl, ownerName, ownerMobile } = req.body || {};
+  const { committeeName, village, address, logoDataUrl, logoUrl, logoStoragePath, ownerName, ownerMobile } = req.body || {};
   const current = req.committee!;
 
   const nextCommitteeName =
@@ -1328,21 +1343,27 @@ app.put('/api/committees/current', requireAuth, requireOwner, (req, res) => {
   }
 
   let nextLogoUrl = current.logoUrl;
+  let nextLogoStoragePath = current.logoStoragePath || '';
   try {
-    if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
-      nextLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
-    } else if (typeof logoUrl === 'string' && logoUrl.trim()) {
-      const trimmedUrl = logoUrl.trim().slice(0, 500);
+    if (typeof logoUrl === 'string' && logoUrl.trim()) {
+      const trimmedUrl = logoUrl.trim().slice(0, 1000);
       if (
         trimmedUrl.startsWith('/assets/') ||
         trimmedUrl.startsWith('/api/uploads/') ||
-        trimmedUrl.startsWith('https://firebasestorage.googleapis.com/')
+        trimmedUrl.startsWith('https://firebasestorage.googleapis.com/') ||
+        trimmedUrl.startsWith('https://storage.googleapis.com/')
       ) {
         nextLogoUrl = trimmedUrl;
+        if (logoStoragePath !== undefined) {
+          nextLogoStoragePath = isSafeStoragePath(logoStoragePath);
+        }
       } else {
         res.status(400).json({ error: 'Invalid logo URL.' });
         return;
       }
+    } else if (typeof logoDataUrl === 'string' && logoDataUrl.trim()) {
+      nextLogoUrl = saveUploadedCommitteeLogo(logoDataUrl);
+      nextLogoStoragePath = '';
     }
   } catch (err: any) {
     res.status(err?.status || 400).json({ error: err?.message || 'Logo upload failed.' });
@@ -1354,6 +1375,7 @@ app.put('/api/committees/current', requireAuth, requireOwner, (req, res) => {
   upsert.run('committeeVillage', nextVillage);
   upsert.run('committeeAddress', nextAddress);
   upsert.run('appLogoUrl', nextLogoUrl);
+  upsert.run('appLogoStoragePath', nextLogoStoragePath);
 
   db.prepare(`UPDATE users SET full_name = ?, phone = ? WHERE id = ? AND role = 'owner'`).run(
     nextOwnerName,
@@ -1366,6 +1388,7 @@ app.put('/api/committees/current', requireAuth, requireOwner, (req, res) => {
     village: nextVillage,
     address: nextAddress,
     logoUrl: nextLogoUrl,
+    logoStoragePath: nextLogoStoragePath,
     ownerName: nextOwnerName,
     ownerMobile: nextOwnerMobile,
   });
@@ -2535,9 +2558,11 @@ app.post('/api/auth/firebase-login', async (req, res) => {
       typeof boot.logoUrl === 'string' &&
       (boot.logoUrl.startsWith('/assets/') ||
         boot.logoUrl.startsWith('/api/uploads/') ||
-        boot.logoUrl.startsWith('https://firebasestorage.googleapis.com/'))
-        ? boot.logoUrl.slice(0, 500)
+        boot.logoUrl.startsWith('https://firebasestorage.googleapis.com/') ||
+        boot.logoUrl.startsWith('https://storage.googleapis.com/'))
+        ? boot.logoUrl.slice(0, 1000)
         : '/assets/amanat-logo.png';
+    const cleanLogoStoragePath = isSafeStoragePath(boot.logoStoragePath);
     const rawOwnerUniqueId = String(boot.ownerUniqueId || '').trim().toUpperCase();
     const candidateOwnerId =
       OWNER_UNIQUE_ID_REGEX.test(rawOwnerUniqueId) && isOwnerUniqueIdAvailable(rawOwnerUniqueId)
@@ -2551,6 +2576,7 @@ app.post('/api/auth/firebase-login', async (req, res) => {
       village: cleanVillage,
       address: cleanAddress,
       logoUrl: cleanLogo,
+      logoStoragePath: cleanLogoStoragePath,
       ownerName: String(boot.ownerName || verifiedAccount.displayName).trim().slice(0, 120),
       ownerMobile: String(boot.ownerMobile || '').trim().slice(0, 24),
       ownerUniqueId: candidateOwnerId,
@@ -3767,7 +3793,10 @@ app.get('/api/members', requireAuth, (req, res) => {
 
   // Attach linked userId & current role so Owners/Admins can view Individual Profiles or Promote to Admin
   const userRows = db
-    .prepare(`SELECT id, member_id, role, account_status, profile_photo_url FROM users WHERE member_id IS NOT NULL`)
+    .prepare(
+      `SELECT id, member_id, role, account_status, profile_photo_url, profile_photo_storage_path
+       FROM users WHERE member_id IS NOT NULL`
+    )
     .all() as Array<any>;
   const userByMemberId = new Map<string, any>();
   for (const u of userRows) {
@@ -3777,6 +3806,8 @@ app.get('/api/members', requireAuth, (req, res) => {
   const members = computed.map((m) => {
     const linked = userByMemberId.get(m.id);
     const isSelfMember = Boolean(req.user!.memberId && m.id === req.user!.memberId);
+    const resolvedPhotoUrl = m.profilePhotoUrl || linked?.profile_photo_url || '';
+    const resolvedPhotoPath = m.profilePhotoStoragePath || linked?.profile_photo_storage_path || '';
 
     // Privacy isolation: regular Members can see the committee directory and their OWN full financials,
     // but NEVER another Member's private mobile number or personal financial history!
@@ -3785,7 +3816,8 @@ app.get('/api/members', requireAuth, (req, res) => {
         ...m,
         userId: linked?.id || null,
         userRole: linked?.role || 'member',
-        profilePhotoUrl: linked?.profile_photo_url || '',
+        profilePhotoUrl: resolvedPhotoUrl,
+        profilePhotoStoragePath: resolvedPhotoPath,
         phone: '',
         monthlyAmount: 0,
         totalExpected: 0,
@@ -3803,7 +3835,8 @@ app.get('/api/members', requireAuth, (req, res) => {
       ...m,
       userId: linked?.id || null,
       userRole: linked?.role || 'member',
-      profilePhotoUrl: linked?.profile_photo_url || '',
+      profilePhotoUrl: resolvedPhotoUrl,
+      profilePhotoStoragePath: resolvedPhotoPath,
       isPrivateRedacted: false,
     };
   });
@@ -3987,6 +4020,8 @@ function ensureMemberInLocalSqlite(
       ? fb.joiningDate
       : getTodayISO();
   const status = fb.status === 'inactive' ? 'inactive' : 'active';
+  const profilePhotoUrl = isSafePhotoOrLogoUrl(fb.profilePhotoUrl);
+  const profilePhotoStoragePath = isSafeStoragePath(fb.profilePhotoStoragePath);
 
   let memberCode = String(fb.memberCode || '')
     .trim()
@@ -4003,8 +4038,9 @@ function ensureMemberInLocalSqlite(
   db.prepare(
     `INSERT OR IGNORE INTO members (
        id, member_code, full_name, phone, village, monthly_amount,
-       contribution_frequency, contribution_period_months, joining_date, status, is_demo
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+       contribution_frequency, contribution_period_months, joining_date, status,
+       profile_photo_url, profile_photo_storage_path, is_demo
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
   ).run(
     memberId,
     memberCode,
@@ -4015,7 +4051,9 @@ function ensureMemberInLocalSqlite(
     freqNorm.frequency,
     freqNorm.periodMonths,
     joiningDate,
-    status
+    status,
+    profilePhotoUrl,
+    profilePhotoStoragePath
   );
 
   const userId = `usr_${memberId}`;
@@ -4029,8 +4067,9 @@ function ensureMemberInLocalSqlite(
     db.prepare(
       `INSERT OR IGNORE INTO users (
          id, username, password_hash, full_name, role, member_id, phone,
+         profile_photo_url, profile_photo_storage_path,
          is_active, account_status, joining_date, village, created_at
-       ) VALUES (?, ?, ?, ?, 'member', ?, ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, 'member', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       userId,
       loginUsername,
@@ -4038,6 +4077,8 @@ function ensureMemberInLocalSqlite(
       fullName,
       memberId,
       phone,
+      profilePhotoUrl,
+      profilePhotoStoragePath,
       status === 'active' ? 1 : 0,
       status === 'active' ? 'active' : 'inactive',
       joiningDate,
@@ -4045,6 +4086,13 @@ function ensureMemberInLocalSqlite(
       new Date().toISOString()
     );
     syncUserLoginDirectory(committeeId, userId, loginUsername, '', 'member', phone);
+  } else if (profilePhotoUrl) {
+    db.prepare(
+      `UPDATE users
+       SET profile_photo_url = CASE WHEN profile_photo_url = '' THEN ? ELSE profile_photo_url END,
+           profile_photo_storage_path = CASE WHEN profile_photo_storage_path = '' THEN ? ELSE profile_photo_storage_path END
+       WHERE id = ? OR member_id = ?`
+    ).run(profilePhotoUrl, profilePhotoStoragePath, userId, memberId);
   }
 
   // Restore any historical month rows passed from Firestore so dues stay accurate
@@ -8185,9 +8233,11 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       }
     }
 
-    // 1. Settings (preserve AMANAT branding; Admin-only)
+    // 1. Settings (preserve AMANAT branding; restore permanent committee logo URL & storage path!)
     if (settingsIn) {
       const upsertSetting = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`);
+      const hydratedLogoUrl = isSafePhotoOrLogoUrl(settingsIn.appLogoUrl || settingsIn.logoUrl);
+      const hydratedLogoStoragePath = isSafeStoragePath(settingsIn.appLogoStoragePath || settingsIn.logoStoragePath);
       const allowedKeys: Array<[string, (v: any) => string | null]> = [
         ['committeeName', (v) => (typeof v === 'string' && v.trim().length >= 2 ? v.trim().slice(0, 200) : null)],
         ['committeeAddress', (v) => (typeof v === 'string' && v.trim().length >= 3 ? v.trim().slice(0, 300) : null)],
@@ -8220,11 +8270,21 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
           restored.settings += 1;
         }
       }
-      if (settingsIn.committeeName || settingsIn.committeeAddress) {
+      if (hydratedLogoUrl) {
+        upsertSetting.run('appLogoUrl', hydratedLogoUrl);
+        restored.settings += 1;
+      }
+      if (hydratedLogoStoragePath) {
+        upsertSetting.run('appLogoStoragePath', hydratedLogoStoragePath);
+        restored.settings += 1;
+      }
+      if (settingsIn.committeeName || settingsIn.committeeAddress || hydratedLogoUrl || hydratedLogoStoragePath) {
         updateCommitteeProfileInRegistry(req.user!.committeeId, {
           committeeName: typeof settingsIn.committeeName === 'string' ? settingsIn.committeeName.trim().slice(0, 200) : undefined,
           address: typeof settingsIn.committeeAddress === 'string' ? settingsIn.committeeAddress.trim().slice(0, 300) : undefined,
           village: typeof settingsIn.village === 'string' ? settingsIn.village.trim().slice(0, 160) : undefined,
+          logoUrl: hydratedLogoUrl || undefined,
+          logoStoragePath: hydratedLogoStoragePath || undefined,
         });
       }
     }
@@ -8349,12 +8409,24 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       if (info.changes > 0) restored.bankAccounts += 1;
     }
 
-    // 4. Members
+    // 4. Members (non-destructive upsert preserving existing photos when cloud field is empty)
+    const selectMemberById = db.prepare(`SELECT id, profile_photo_url, profile_photo_storage_path FROM members WHERE id = ?`);
     const insertMember = db.prepare(
       `INSERT OR IGNORE INTO members (
          id, member_code, full_name, phone, village, monthly_amount,
-         contribution_frequency, contribution_period_months, joining_date, status, is_demo
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         contribution_frequency, contribution_period_months, joining_date, status,
+         profile_photo_url, profile_photo_storage_path, is_demo
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateMemberFromCloud = db.prepare(
+      `UPDATE members
+       SET full_name = ?, village = ?, monthly_amount = ?,
+           contribution_frequency = ?, contribution_period_months = ?, joining_date = ?, status = ?,
+           profile_photo_url = ?, profile_photo_storage_path = ?
+       WHERE id = ?`
+    );
+    const syncMemberPhotoToUser = db.prepare(
+      `UPDATE users SET profile_photo_url = ?, profile_photo_storage_path = ? WHERE member_id = ?`
     );
     let hasNonDemoData = false;
     for (const m of membersIn) {
@@ -8366,20 +8438,48 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
         ? m.joiningDate
         : todayISO;
       const freqNorm = normalizeContributionFrequency(m.contributionFrequency, m.contributionPeriodMonths);
-      const info = insertMember.run(
-        id,
-        String(m.memberCode || id).trim().slice(0, 32),
-        String(m.fullName || 'Member').trim().slice(0, 120),
-        String(m.phone || m.phoneMasked || '').trim().slice(0, 24),
-        String(m.village || '').trim().slice(0, 160),
-        Math.max(1, Number(m.monthlyAmount || 500)),
-        freqNorm.frequency,
-        freqNorm.periodMonths,
-        jDate,
-        m.status === 'inactive' ? 'inactive' : 'active',
-        isDemo ? 1 : 0
-      );
-      if (info.changes > 0) restored.members += 1;
+      const cloudPhotoUrl = isSafePhotoOrLogoUrl(m.profilePhotoUrl);
+      const cloudPhotoPath = isSafeStoragePath(m.profilePhotoStoragePath);
+      const existingMember = selectMemberById.get(id) as any;
+
+      if (!existingMember) {
+        const info = insertMember.run(
+          id,
+          String(m.memberCode || id).trim().slice(0, 32),
+          String(m.fullName || 'Member').trim().slice(0, 120),
+          String(m.phone || m.phoneMasked || '').trim().slice(0, 24),
+          String(m.village || '').trim().slice(0, 160),
+          Math.max(1, Number(m.monthlyAmount || 500)),
+          freqNorm.frequency,
+          freqNorm.periodMonths,
+          jDate,
+          m.status === 'inactive' ? 'inactive' : 'active',
+          cloudPhotoUrl,
+          cloudPhotoPath,
+          isDemo ? 1 : 0
+        );
+        if (info.changes > 0) restored.members += 1;
+      } else {
+        const nextPhotoUrl = cloudPhotoUrl || String(existingMember.profile_photo_url || '');
+        const nextPhotoPath = cloudPhotoPath || String(existingMember.profile_photo_storage_path || '');
+        updateMemberFromCloud.run(
+          String(m.fullName || 'Member').trim().slice(0, 120),
+          String(m.village || '').trim().slice(0, 160),
+          Math.max(1, Number(m.monthlyAmount || 500)),
+          freqNorm.frequency,
+          freqNorm.periodMonths,
+          jDate,
+          m.status === 'inactive' ? 'inactive' : 'active',
+          nextPhotoUrl,
+          nextPhotoPath,
+          id
+        );
+        restored.members += 1;
+      }
+
+      if (cloudPhotoUrl) {
+        syncMemberPhotoToUser.run(cloudPhotoUrl, cloudPhotoPath, id);
+      }
     }
 
     // 5. Staff

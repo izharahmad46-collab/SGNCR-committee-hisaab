@@ -1702,6 +1702,7 @@ export function getAppSettings() {
     committeeName: s.committeeName || COMMITTEE_NAME,
     committeeAddress: s.committeeAddress || COMMITTEE_ADDRESS,
     appLogoUrl: s.appLogoUrl || '/assets/amanat-logo.png',
+    appLogoStoragePath: s.appLogoStoragePath || '',
     defaultLanguage: (s.defaultLanguage === 'hi' || s.defaultLanguage === 'ur' ? s.defaultLanguage : 'en') as 'en' | 'hi' | 'ur',
     memberLoginEnabled: s.memberLoginEnabled !== 'false',
     autoBackupEnabled: s.autoBackupEnabled !== 'false',
@@ -1946,6 +1947,8 @@ export function computeMembers(maskPhones: boolean) {
       pendingMonths,
       pendingSince: pendingMonths.length > 0 ? pendingMonths[0] : null,
       monthHistory,
+      profilePhotoUrl: String(m.profile_photo_url || ''),
+      profilePhotoStoragePath: String(m.profile_photo_storage_path || ''),
       isDemo: Boolean(m.is_demo),
     };
   });
@@ -2031,6 +2034,7 @@ export function initializeFreshCommitteeDb(params: {
   village: string;
   address: string;
   logoUrl: string;
+  logoStoragePath?: string;
   ownerId: string;
   ownerUniqueId: string;
   ownerName: string;
@@ -2069,6 +2073,7 @@ export function initializeFreshCommitteeDb(params: {
       ['committeeVillage', params.village],
       ['committeeAddress', params.address],
       ['appLogoUrl', params.logoUrl || '/assets/amanat-logo.png'],
+      ['appLogoStoragePath', String(params.logoStoragePath || '').trim().slice(0, 300)],
       ['defaultLanguage', 'en'],
       ['memberLoginEnabled', 'true'],
       ['autoBackupEnabled', 'true'],
@@ -2245,11 +2250,25 @@ export function ensurePhase2to4Tables(targetDb: Database.Database = getActiveDb(
     if (!userCols.some((c) => c.name === 'profile_photo_url')) {
       targetDb.exec(`ALTER TABLE users ADD COLUMN profile_photo_url TEXT NOT NULL DEFAULT ''`);
     }
+    if (!userCols.some((c) => c.name === 'profile_photo_storage_path')) {
+      targetDb.exec(`ALTER TABLE users ADD COLUMN profile_photo_storage_path TEXT NOT NULL DEFAULT ''`);
+    }
     if (!userCols.some((c) => c.name === 'joining_date')) {
       targetDb.exec(`ALTER TABLE users ADD COLUMN joining_date TEXT NOT NULL DEFAULT ''`);
     }
     if (!userCols.some((c) => c.name === 'village')) {
       targetDb.exec(`ALTER TABLE users ADD COLUMN village TEXT NOT NULL DEFAULT ''`);
+    }
+  }
+
+  // Permanent member profile photo columns on members (strictly additive & idempotent)
+  const memberCols = targetDb.prepare(`PRAGMA table_info(members)`).all() as Array<{ name: string }>;
+  if (memberCols.length > 0) {
+    if (!memberCols.some((c) => c.name === 'profile_photo_url')) {
+      targetDb.exec(`ALTER TABLE members ADD COLUMN profile_photo_url TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!memberCols.some((c) => c.name === 'profile_photo_storage_path')) {
+      targetDb.exec(`ALTER TABLE members ADD COLUMN profile_photo_storage_path TEXT NOT NULL DEFAULT ''`);
     }
   }
 }

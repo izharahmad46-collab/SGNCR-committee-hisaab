@@ -756,8 +756,11 @@ export async function syncCommitteeLedgerToFirestore(
       settingsDoc.appMainName = clip(s.appMainName || 'AMANAT', 100);
       settingsDoc.appMainNameLocked = s.appMainNameLocked !== false;
     }
-    if (s.appLogoUrl && s.appLogoUrl.length <= 500 && !s.appLogoUrl.startsWith('data:')) {
-      settingsDoc.appLogoUrl = clip(s.appLogoUrl, 500);
+    if (s.appLogoUrl && s.appLogoUrl.length <= 1000 && !s.appLogoUrl.startsWith('data:')) {
+      settingsDoc.appLogoUrl = clip(s.appLogoUrl, 1000);
+    }
+    if (s.appLogoStoragePath) {
+      settingsDoc.appLogoStoragePath = clip(s.appLogoStoragePath, 300);
     }
     await queueSet('app_settings', 'default', settingsDoc);
 
@@ -825,6 +828,12 @@ export async function syncCommitteeLedgerToFirestore(
     };
     if (m.pendingSince) {
       memberDoc.pendingSince = clip(m.pendingSince, 16);
+    }
+    if (m.profilePhotoUrl && m.profilePhotoUrl.length <= 1000 && !m.profilePhotoUrl.startsWith('data:')) {
+      memberDoc.profilePhotoUrl = clip(m.profilePhotoUrl, 1000);
+    }
+    if (m.profilePhotoStoragePath) {
+      memberDoc.profilePhotoStoragePath = clip(m.profilePhotoStoragePath, 300);
     }
     await queueSet('members', id, memberDoc);
 
@@ -1795,6 +1804,50 @@ export async function renameCommitteeIdInFirestore(params: {
   }
 }
 
+function resolveTenantOwnerUid(
+  committee: CommitteeProfile | null,
+  fbUser: FirebaseUser,
+  existingOwnerUid?: unknown
+): string {
+  if (typeof existingOwnerUid === 'string' && existingOwnerUid.trim().length > 0) {
+    return existingOwnerUid.trim();
+  }
+  if (committee?.ownerUid && committee.ownerUid.trim().length > 0) {
+    return committee.ownerUid.trim();
+  }
+  return fbUser.uid;
+}
+
+/**
+ * Ensures /committees/{cid} exists ONLY when the caller is the committee's Owner.
+ * Skips owner-only register/update writes when an Admin (whose UID != committee.ownerUid)
+ * is saving members, funds, or transactions so Admin writes NEVER fail with permission-denied!
+ */
+async function ensureCommitteeDocInitializedIfOwner(
+  committee: CommitteeProfile | null,
+  fbUser: FirebaseUser
+): Promise<void> {
+  if (!committee || committee.isLegacy) return;
+  const storageCid = getCommitteeStorageId(committee);
+  if (!isValidCommitteeIdFormat(storageCid) || storageCid === 'CMT-SGN-0001') return;
+
+  // If committee already belongs to a different ownerUid, caller is an Admin — never run owner-only registration
+  if (committee.ownerUid && committee.ownerUid !== fbUser.uid) {
+    return;
+  }
+
+  try {
+    const snap = await getDoc(doc(db, 'committees', storageCid));
+    if (snap.exists()) {
+      return;
+    }
+  } catch {
+    // Document may not exist yet; proceed only if caller is creating/owning it
+  }
+
+  await registerCommitteeInFirestore(committee, fbUser);
+}
+
 export async function registerCommitteeInFirestore(
   committee: CommitteeProfile,
   fbUser: FirebaseUser
@@ -1816,9 +1869,10 @@ export async function registerCommitteeInFirestore(
   const auditRef = doc(db, 'committees', storageCid, 'audit_logs', auditId);
 
   const safeLogo =
-    committee.logoUrl && committee.logoUrl.length <= 500 && !committee.logoUrl.startsWith('data:')
-      ? clip(committee.logoUrl, 500)
+    committee.logoUrl && committee.logoUrl.length <= 1000 && !committee.logoUrl.startsWith('data:')
+      ? clip(committee.logoUrl, 1000)
       : '';
+  const safeLogoStoragePath = committee.logoStoragePath ? clip(committee.logoStoragePath, 300) : '';
 
   const safeCommitteeName = clip(committee.committeeName || 'Committee', 200).padEnd(2, '_');
   const safeVillage = clip(committee.village || 'Village', 160).padEnd(2, '_');
@@ -1841,6 +1895,7 @@ export async function registerCommitteeInFirestore(
     updatedAt: serverTimestamp(),
   };
   if (safeLogo) committeePayload.logoUrl = safeLogo;
+  if (safeLogoStoragePath) committeePayload.logoStoragePath = safeLogoStoragePath;
 
   const lockPayload: Record<string, unknown> = {
     committeeId: storageCid,
@@ -1859,6 +1914,7 @@ export async function registerCommitteeInFirestore(
     updatedAt: serverTimestamp(),
   };
   if (safeLogo) settingsPayload.logoUrl = safeLogo;
+  if (safeLogoStoragePath) settingsPayload.logoStoragePath = safeLogoStoragePath;
 
   const auditPayload: Record<string, unknown> = {
     id: auditId,
@@ -1936,9 +1992,10 @@ export async function updateCommitteeProfileInFirestore(
   const auditRef = doc(db, 'committees', storageCid, 'audit_logs', auditId);
 
   const safeLogo =
-    committee.logoUrl && committee.logoUrl.length <= 500 && !committee.logoUrl.startsWith('data:')
-      ? clip(committee.logoUrl, 500)
+    committee.logoUrl && committee.logoUrl.length <= 1000 && !committee.logoUrl.startsWith('data:')
+      ? clip(committee.logoUrl, 1000)
       : '';
+  const safeLogoStoragePath = committee.logoStoragePath ? clip(committee.logoStoragePath, 300) : '';
 
   const updatePayload: Record<string, unknown> = {
     activeCommitteeId: activeCid,
@@ -1950,6 +2007,7 @@ export async function updateCommitteeProfileInFirestore(
     updatedAt: serverTimestamp(),
   };
   if (safeLogo) updatePayload.logoUrl = safeLogo;
+  if (safeLogoStoragePath) updatePayload.logoStoragePath = safeLogoStoragePath;
 
   const settingsPayload: Record<string, unknown> = {
     committeeId: storageCid,
@@ -1960,11 +2018,12 @@ export async function updateCommitteeProfileInFirestore(
     updatedAt: serverTimestamp(),
   };
   if (safeLogo) settingsPayload.logoUrl = safeLogo;
+  if (safeLogoStoragePath) settingsPayload.logoStoragePath = safeLogoStoragePath;
 
   const auditPayload: Record<string, unknown> = {
     id: auditId,
     committeeId: storageCid,
-    ownerUid: fbUser.uid,
+    ownerUid: resolveTenantOwnerUid(committee, fbUser),
     timestamp: new Date().toISOString(),
     actorId: fbUser.uid,
     actorName: clip(committee.ownerName || fbUser.displayName || 'Committee Owner', 120),
@@ -1978,7 +2037,7 @@ export async function updateCommitteeProfileInFirestore(
   try {
     const batch = writeBatch(db);
     batch.update(committeeRef, updatePayload);
-    batch.set(settingsRef, settingsPayload);
+    batch.set(settingsRef, settingsPayload, { merge: true });
     batch.set(auditRef, auditPayload);
     await batch.commit();
     return true;
@@ -2138,6 +2197,7 @@ export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): P
         village: String(data.village || ''),
         address: String(data.address || ''),
         logoUrl: String(data.logoUrl || '/assets/amanat-logo.png'),
+        logoStoragePath: String(data.logoStoragePath || ''),
         ownerUniqueId: String(data.ownerUniqueId || ''),
         ownerName: String(data.ownerName || ''),
         ownerMobile: String(data.ownerMobileMasked || ''),
@@ -2195,7 +2255,7 @@ export async function syncMarriageFundEntryToFirestore(entry: {
 }): Promise<boolean> {
   const fbUser = auth.currentUser;
   const cid = clip(entry.committeeId, 48).toUpperCase();
-  if (!fbUser || !fbUser.emailVerified || !isValidCommitteeIdFormat(cid) || cid === 'CMT-SGN-0001') {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser) || !isValidCommitteeIdFormat(cid) || cid === 'CMT-SGN-0001') {
     return false;
   }
 
@@ -2426,8 +2486,9 @@ export async function syncTenantCommitteeLedgerToFirestore(
     throw new Error('Invalid Committee ID for Firestore sync.');
   }
 
-  // Ensure /committees/{cid} and /owner_lock/primary exist first
-  await registerCommitteeInFirestore(committee, fbUser);
+  // Ensure /committees/{cid} and /owner_lock/primary exist ONLY if caller is the Owner
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
+  const tenantOwnerUid = resolveTenantOwnerUid(committee, fbUser);
 
   let syncedDocuments = 0;
   let batch = writeBatch(db);
@@ -2459,7 +2520,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
     await queueSubSet('funds', id, {
       id,
       committeeId: cid,
-      ownerUid: fbUser.uid,
+      ownerUid: tenantOwnerUid,
       code: clip(f.code || id, 32),
       nameEn: clip(f.nameEn || 'Fund', 120),
       nameHi: clip(f.nameHi, 120),
@@ -2492,7 +2553,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
       const cDoc: Record<string, unknown> = {
         id: contribId,
         committeeId: cid,
-        ownerUid: fbUser.uid,
+        ownerUid: tenantOwnerUid,
         memberId: mid,
         memberCode: clip(m.memberCode || mid, 32),
         memberName: clip(m.fullName || 'Member', 120),
@@ -2515,7 +2576,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
     const bDoc: Record<string, unknown> = {
       id,
       committeeId: cid,
-      ownerUid: fbUser.uid,
+      ownerUid: tenantOwnerUid,
       bankName: clip(b.bankName || 'Bank Account', 120),
       accountName: clip(b.accountName || 'Committee Account', 160),
       accountNumber: clip(b.accountNumber, 40).padEnd(4, '0'),
@@ -2543,7 +2604,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
     await queueSubSet('salaries', id, {
       id,
       committeeId: cid,
-      ownerUid: fbUser.uid,
+      ownerUid: tenantOwnerUid,
       name: clip(st.name || 'Staff Member', 120),
       designation: clip(st.designation || 'Staff', 100),
       institution: st.institution === 'madrasa' ? 'madrasa' : 'masjid',
@@ -2569,7 +2630,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
     const posDoc: Record<string, unknown> = {
       id,
       committeeId: cid,
-      ownerUid: fbUser.uid,
+      ownerUid: tenantOwnerUid,
       roleTitle: clip(pos.designationEn || pos.roleKey || 'Committee Member', 100),
       fullName: clip(pos.fullName || 'Committee Member', 120),
       phoneMasked: maskPhone(pos.phone || ''),
@@ -2587,7 +2648,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
     const clDoc: Record<string, unknown> = {
       monthKey: cl.monthKey,
       committeeId: cid,
-      ownerUid: fbUser.uid,
+      ownerUid: tenantOwnerUid,
       isLocked: Boolean(cl.isLocked),
       totalIncome: Math.max(0, Number(cl.totalIncome || 0)),
       totalExpense: Math.max(0, Number(cl.totalExpense || 0)),
@@ -2617,11 +2678,16 @@ export async function syncTenantCommitteeLedgerToFirestore(
       const contribMonths = [1, 3, 6, 12].includes(Number(m.contributionPeriodMonths))
         ? Number(m.contributionPeriodMonths)
         : 1;
+      const safePhoto =
+        m.profilePhotoUrl && m.profilePhotoUrl.length <= 1000 && !m.profilePhotoUrl.startsWith('data:')
+          ? clip(m.profilePhotoUrl, 1000)
+          : '';
+      const safePhotoPath = m.profilePhotoStoragePath ? clip(m.profilePhotoStoragePath, 300) : '';
       if (!snap.exists()) {
-        await setDoc(ref, {
+        const memberPayload: Record<string, unknown> = {
           id,
           committeeId: cid,
-          ownerUid: fbUser.uid,
+          ownerUid: tenantOwnerUid,
           memberCode: clip(m.memberCode || id, 32),
           fullName: clip(m.fullName || 'Member', 120).padEnd(2, ' '),
           village: clip(m.village || '', 160),
@@ -2633,10 +2699,13 @@ export async function syncTenantCommitteeLedgerToFirestore(
           status: m.status === 'inactive' ? 'inactive' : 'active',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (safePhoto) memberPayload.profilePhotoUrl = safePhoto;
+        if (safePhotoPath) memberPayload.profilePhotoStoragePath = safePhotoPath;
+        await setDoc(ref, memberPayload);
         syncedDocuments += 1;
       } else {
-        await updateDoc(ref, {
+        const memberUpd: Record<string, unknown> = {
           fullName: clip(m.fullName || 'Member', 120).padEnd(2, ' '),
           village: clip(m.village || '', 160),
           phoneMasked: maskPhone(m.phone),
@@ -2646,7 +2715,11 @@ export async function syncTenantCommitteeLedgerToFirestore(
           contributionPeriodMonths: contribMonths,
           status: m.status === 'inactive' ? 'inactive' : 'active',
           updatedAt: serverTimestamp(),
-        });
+        };
+        // Never wipe an existing saved profile photo when local state doesn't have one yet
+        if (safePhoto) memberUpd.profilePhotoUrl = safePhoto;
+        if (safePhotoPath) memberUpd.profilePhotoStoragePath = safePhotoPath;
+        await updateDoc(ref, memberUpd);
         syncedDocuments += 1;
       }
     } catch (error) {
@@ -2667,7 +2740,7 @@ export async function syncTenantCommitteeLedgerToFirestore(
         const tDoc: Record<string, unknown> = {
           id,
           committeeId: cid,
-          ownerUid: fbUser.uid,
+          ownerUid: tenantOwnerUid,
           txnNumber: clip(txn.txnNumber || id, 48),
           date: tDate,
           monthKey: mKey,
@@ -2872,15 +2945,26 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       };
     }
 
-    // Isolated private committee under /committees/{cid}/... with Pillar-8 ownerUid + committeeId queries
+    // Isolated private committee under /committees/{cid}/...
+    // Query by committeeId == cid first (authorized for BOTH Owner and active Committee Admins via isCommitteeManager),
+    // falling back to ownerUid == fbUser.uid + committeeId == cid so cross-device/admin/re-authenticated sessions
+    // NEVER receive an empty 0-document list!
     const tenantQuery = (subCol: string) =>
       query(
         collection(db, 'committees', cid, subCol),
         where('ownerUid', '==', fbUser!.uid),
         where('committeeId', '==', cid)
       );
+    const fetchTenantSubcol = async (subCol: string) => {
+      try {
+        return await getDocs(query(collection(db, 'committees', cid, subCol), where('committeeId', '==', cid)));
+      } catch {
+        return await getDocs(tenantQuery(subCol));
+      }
+    };
 
     const [
+      committeeDocSnap,
       settingsSnap,
       fundsSnap,
       membersSnap,
@@ -2894,40 +2978,50 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       marriageSnap,
       adminsSnap,
     ] = await Promise.all([
+      safeFetch('committee', () => getDoc(doc(db, 'committees', cid)), failed, errorMessages),
       safeFetch('settings', () => getDoc(doc(db, 'committees', cid, 'settings', 'default')), failed, errorMessages),
-      safeFetch('funds', () => getDocs(tenantQuery('funds')), failed, errorMessages),
-      safeFetch('members', () => getDocs(tenantQuery('members')), failed, errorMessages),
-      safeFetch('contributions', () => getDocs(tenantQuery('contributions')), failed, errorMessages),
-      safeFetch('transactions', () => getDocs(tenantQuery('transactions')), failed, errorMessages),
-      safeFetch('bank_accounts', () => getDocs(tenantQuery('bank_accounts')), failed, errorMessages),
-      safeFetch('salaries', () => getDocs(tenantQuery('salaries')), failed, errorMessages),
-      safeFetch('committee_members', () => getDocs(tenantQuery('committee_members')), failed, errorMessages),
-      safeFetch('monthly_closings', () => getDocs(tenantQuery('monthly_closings')), failed, errorMessages),
+      safeFetch('funds', () => fetchTenantSubcol('funds'), failed, errorMessages),
+      safeFetch('members', () => fetchTenantSubcol('members'), failed, errorMessages),
+      safeFetch('contributions', () => fetchTenantSubcol('contributions'), failed, errorMessages),
+      safeFetch('transactions', () => fetchTenantSubcol('transactions'), failed, errorMessages),
+      safeFetch('bank_accounts', () => fetchTenantSubcol('bank_accounts'), failed, errorMessages),
+      safeFetch('salaries', () => fetchTenantSubcol('salaries'), failed, errorMessages),
+      safeFetch('committee_members', () => fetchTenantSubcol('committee_members'), failed, errorMessages),
+      safeFetch('monthly_closings', () => fetchTenantSubcol('monthly_closings'), failed, errorMessages),
       safeFetch(
         'meetings',
         () => getDocs(query(collection(db, 'committees', cid, 'meetings'), where('committeeId', '==', cid), limit(500))),
         failed,
         errorMessages
       ),
-      safeFetch('marriage_fund', () => getDocs(tenantQuery('marriage_fund')), failed, errorMessages),
-      safeFetch('admins', () => getDocs(tenantQuery('admins')), failed, errorMessages),
+      safeFetch('marriage_fund', () => fetchTenantSubcol('marriage_fund'), failed, errorMessages),
+      safeFetch('admins', () => fetchTenantSubcol('admins'), failed, errorMessages),
     ]);
 
+    const rawCommittee =
+      committeeDocSnap && committeeDocSnap.exists() ? (committeeDocSnap.data() as Record<string, unknown>) : null;
     const rawSettings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
-    const settings = rawSettings
-      ? {
-          committeeName: rawSettings.committeeName,
-          committeeAddress: rawSettings.address,
-          village: rawSettings.village,
-          defaultLanguage: rawSettings.defaultLanguage,
-          sadarName: rawSettings.sadarName || '',
-          sadarPhone: rawSettings.sadarPhone || '',
-          sadarPhotoUrl: rawSettings.sadarPhotoUrl || '',
-          secretaryName: rawSettings.secretaryName || '',
-          secretaryPhone: rawSettings.secretaryPhone || '',
-          secretaryPhotoUrl: rawSettings.secretaryPhotoUrl || '',
-        }
-      : null;
+    const resolvedLogoUrl = String(rawSettings?.logoUrl || rawCommittee?.logoUrl || '').trim();
+    const resolvedLogoStoragePath = String(rawSettings?.logoStoragePath || rawCommittee?.logoStoragePath || '').trim();
+    const settings =
+      rawSettings || rawCommittee
+        ? {
+            committeeName: rawSettings?.committeeName || rawCommittee?.committeeName,
+            committeeAddress: rawSettings?.address || rawCommittee?.address,
+            village: rawSettings?.village || rawCommittee?.village,
+            logoUrl: resolvedLogoUrl || undefined,
+            appLogoUrl: resolvedLogoUrl || undefined,
+            logoStoragePath: resolvedLogoStoragePath || undefined,
+            appLogoStoragePath: resolvedLogoStoragePath || undefined,
+            defaultLanguage: rawSettings?.defaultLanguage || 'en',
+            sadarName: rawSettings?.sadarName || '',
+            sadarPhone: rawSettings?.sadarPhone || '',
+            sadarPhotoUrl: rawSettings?.sadarPhotoUrl || '',
+            secretaryName: rawSettings?.secretaryName || '',
+            secretaryPhone: rawSettings?.secretaryPhone || '',
+            secretaryPhotoUrl: rawSettings?.secretaryPhotoUrl || '',
+          }
+        : null;
 
     const funds = fundsSnap ? fundsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
     const members = membersSnap ? membersSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
@@ -2984,6 +3078,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       meetings.length > 0 ||
       marriageFund.length > 0 ||
       admins.length > 0 ||
+      Boolean(resolvedLogoUrl && resolvedLogoUrl !== '/assets/amanat-logo.png') ||
       funds.some((f: any) => Number(f.openingBalance || 0) !== 0 || Number(f.currentBalance || 0) !== 0);
 
     const coreFailed = ['funds', 'members', 'transactions'].some((k) => failed.includes(k));
@@ -3118,15 +3213,26 @@ export async function writeDirectFundToFirestore(
   if (!isValidCommitteeIdFormat(cid)) {
     throw new Error(`Invalid Committee ID format: ${cid}`);
   }
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   const fundPath = `committees/${cid}/funds/${id}`;
+  const fundDocRef = doc(db, 'committees', cid, 'funds', id);
+  let resolvedOwnerUid = committee?.ownerUid || fbUser.uid;
   try {
-    await setDoc(doc(db, 'committees', cid, 'funds', id), {
+    const existingSnap = await getDoc(fundDocRef).catch(() => null);
+    if (existingSnap && existingSnap.exists()) {
+      const existingOwner = existingSnap.data()?.ownerUid;
+      if (typeof existingOwner === 'string' && existingOwner.trim()) {
+        resolvedOwnerUid = existingOwner.trim();
+      }
+    }
+  } catch {
+    // Keep committee.ownerUid || fbUser.uid fallback
+  }
+  try {
+    await setDoc(fundDocRef, {
       id,
       committeeId: cid,
-      ownerUid: fbUser.uid,
+      ownerUid: resolvedOwnerUid,
       code: clip(fund.code || id, 32),
       nameEn: clip(fund.nameEn || 'Fund', 120),
       nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
@@ -3244,7 +3350,13 @@ export async function writeDirectMemberToFirestore(
         updatedAt: serverTimestamp(),
       };
       if (member.pendingSince) payload.pendingSince = clip(member.pendingSince, 16);
-      await setDoc(doc(db, 'members', id), payload);
+      if (member.profilePhotoUrl && member.profilePhotoUrl.length <= 1000 && !member.profilePhotoUrl.startsWith('data:')) {
+        payload.profilePhotoUrl = clip(member.profilePhotoUrl, 1000);
+      }
+      if (member.profilePhotoStoragePath) {
+        payload.profilePhotoStoragePath = clip(member.profilePhotoStoragePath, 300);
+      }
+      await setDoc(doc(db, 'members', id), payload, { merge: true });
       return true;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `members/${id}`);
@@ -3254,18 +3366,21 @@ export async function writeDirectMemberToFirestore(
   if (!isValidCommitteeIdFormat(cid)) {
     throw new Error(`Invalid Committee ID format: ${cid}`);
   }
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   const memberPath = `committees/${cid}/members/${id}`;
   try {
     const ref = doc(db, 'committees', cid, 'members', id);
     const snap = await getDoc(ref).catch(() => null);
+    const safePhoto =
+      member.profilePhotoUrl && member.profilePhotoUrl.length <= 1000 && !member.profilePhotoUrl.startsWith('data:')
+        ? clip(member.profilePhotoUrl, 1000)
+        : '';
+    const safePhotoPath = member.profilePhotoStoragePath ? clip(member.profilePhotoStoragePath, 300) : '';
     if (!snap || !snap.exists()) {
-      await setDoc(ref, {
+      const createPayload: Record<string, unknown> = {
         id,
         committeeId: cid,
-        ownerUid: fbUser.uid,
+        ownerUid: resolveTenantOwnerUid(committee, fbUser),
         memberCode: clip(member.memberCode || id, 32),
         fullName: clip(member.fullName || 'Member', 120).padEnd(2, ' '),
         village: clip(member.village || '', 160),
@@ -3277,9 +3392,12 @@ export async function writeDirectMemberToFirestore(
         status: member.status === 'inactive' ? 'inactive' : 'active',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (safePhoto) createPayload.profilePhotoUrl = safePhoto;
+      if (safePhotoPath) createPayload.profilePhotoStoragePath = safePhotoPath;
+      await setDoc(ref, createPayload);
     } else {
-      await updateDoc(ref, {
+      const updatePayload: Record<string, unknown> = {
         fullName: clip(member.fullName || 'Member', 120).padEnd(2, ' '),
         village: clip(member.village || '', 160),
         phoneMasked: maskPhone(member.phone || ''),
@@ -3289,12 +3407,121 @@ export async function writeDirectMemberToFirestore(
         contributionPeriodMonths: memberContribMonths,
         status: member.status === 'inactive' ? 'inactive' : 'active',
         updatedAt: serverTimestamp(),
-      });
+      };
+      // Preserve existing member photo unless a new photo URL was explicitly passed
+      if (safePhoto) updatePayload.profilePhotoUrl = safePhoto;
+      if (safePhotoPath) updatePayload.profilePhotoStoragePath = safePhotoPath;
+      await updateDoc(ref, updatePayload);
     }
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, memberPath);
   }
+}
+
+/**
+ * Permanently writes a single member's Firebase Storage profile photo URL and storage path
+ * directly to Firestore without affecting any other member or overwriting other profile info.
+ */
+export async function writeDirectMemberPhotoToFirestore(
+  committee: CommitteeProfile | null,
+  params: {
+    memberId?: string | null;
+    userId?: string | null;
+    memberCode?: string;
+    fullName?: string;
+    profilePhotoUrl: string;
+    profilePhotoStoragePath: string;
+  },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    handleFirestoreError(
+      new Error('unauthenticated: Firebase Authentication session is required to save member profile photos.'),
+      OperationType.WRITE,
+      'members/photo'
+    );
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const rawMemberId = String(params.memberId || '').trim();
+  const cleanMemberId = rawMemberId ? sanitizeId(rawMemberId.startsWith('usr_') ? rawMemberId.slice(4) : rawMemberId) : '';
+  const safePhoto =
+    params.profilePhotoUrl && params.profilePhotoUrl.length <= 1000 && !params.profilePhotoUrl.startsWith('data:')
+      ? clip(params.profilePhotoUrl, 1000)
+      : '';
+  const safeStoragePath = safePhoto ? clip(params.profilePhotoStoragePath || '', 300) : '';
+
+  if (isLegacy) {
+    if (!cleanMemberId) return true;
+    const memberRef = doc(db, 'members', cleanMemberId);
+    try {
+      const snap = await getDoc(memberRef).catch(() => null);
+      if (snap && snap.exists()) {
+        await updateDoc(memberRef, {
+          profilePhotoUrl: safePhoto,
+          profilePhotoStoragePath: safeStoragePath,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `members/${cleanMemberId}`);
+    }
+  }
+
+  if (!isValidCommitteeIdFormat(cid)) {
+    throw new Error(`Invalid Committee ID format: ${cid}`);
+  }
+
+  if (cleanMemberId) {
+    const memberRef = doc(db, 'committees', cid, 'members', cleanMemberId);
+    try {
+      const snap = await getDoc(memberRef).catch(() => null);
+      if (snap && snap.exists()) {
+        await updateDoc(memberRef, {
+          profilePhotoUrl: safePhoto,
+          profilePhotoStoragePath: safeStoragePath,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(memberRef, {
+          id: cleanMemberId,
+          committeeId: cid,
+          ownerUid: resolveTenantOwnerUid(committee, fbUser),
+          memberCode: clip(params.memberCode || cleanMemberId, 32),
+          fullName: clip(params.fullName || 'Member', 120).padEnd(2, ' '),
+          monthlyAmount: 500,
+          status: 'active',
+          profilePhotoUrl: safePhoto,
+          profilePhotoStoragePath: safeStoragePath,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `committees/${cid}/members/${cleanMemberId}`);
+    }
+  }
+
+  // Also update user_profiles/{fbUser.uid} if it exists for self-updates
+  const profileDocId = sanitizeId(String(params.userId || fbUser.uid));
+  if (profileDocId) {
+    const profileRef = doc(db, 'committees', cid, 'user_profiles', profileDocId);
+    try {
+      const profSnap = await getDoc(profileRef).catch(() => null);
+      if (profSnap && profSnap.exists()) {
+        await updateDoc(profileRef, {
+          profilePhotoUrl: safePhoto,
+          profilePhotoStoragePath: safeStoragePath,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Non-fatal if user_profiles doc is not provisioned yet; members doc is already updated
+    }
+  }
+
+  return true;
 }
 
 /**
@@ -3417,9 +3644,7 @@ export async function writeDirectTransactionToFirestore(
   if (!isValidCommitteeIdFormat(cid)) {
     throw new Error(`Invalid Committee ID format: ${cid}`);
   }
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   const txnPath = `committees/${cid}/transactions/${id}`;
   try {
     const ref = doc(db, 'committees', cid, 'transactions', id);
@@ -3428,7 +3653,7 @@ export async function writeDirectTransactionToFirestore(
       const tDoc: Record<string, unknown> = {
         id,
         committeeId: cid,
-        ownerUid: fbUser.uid,
+        ownerUid: resolveTenantOwnerUid(committee, fbUser),
         txnNumber: clip(txn.txnNumber || id, 48),
         date: tDate,
         monthKey: mKey,
@@ -3491,9 +3716,7 @@ export async function writeDirectSettingsToFirestore(
     return syncSettingsToFirestore(settings);
   }
   if (!isValidCommitteeIdFormat(cid)) return false;
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   const settingsPath = `committees/${cid}/settings/default`;
   try {
     const settingsPayload: Record<string, unknown> = {
@@ -3506,22 +3729,26 @@ export async function writeDirectSettingsToFirestore(
       updatedAt: serverTimestamp(),
     };
     const safeLogo = settings.appLogoUrl || committee?.logoUrl || '';
-    if (safeLogo && safeLogo.length <= 500 && !safeLogo.startsWith('data:')) {
-      settingsPayload.logoUrl = clip(safeLogo, 500);
+    if (safeLogo && safeLogo.length <= 1000 && !safeLogo.startsWith('data:')) {
+      settingsPayload.logoUrl = clip(safeLogo, 1000);
+    }
+    const safeLogoPath = settings.appLogoStoragePath || committee?.logoStoragePath || '';
+    if (safeLogoPath) {
+      settingsPayload.logoStoragePath = clip(safeLogoPath, 300);
     }
     if (settings.sadarName) settingsPayload.sadarName = clip(settings.sadarName, 120);
     if (settings.sadarPhone) settingsPayload.sadarPhone = clip(settings.sadarPhone, 24);
-    if (settings.sadarPhotoUrl && settings.sadarPhotoUrl.length <= 500 && !settings.sadarPhotoUrl.startsWith('data:')) {
-      settingsPayload.sadarPhotoUrl = clip(settings.sadarPhotoUrl, 500);
+    if (settings.sadarPhotoUrl && settings.sadarPhotoUrl.length <= 1000 && !settings.sadarPhotoUrl.startsWith('data:')) {
+      settingsPayload.sadarPhotoUrl = clip(settings.sadarPhotoUrl, 1000);
     }
     if (settings.secretaryName) settingsPayload.secretaryName = clip(settings.secretaryName, 120);
     if (settings.secretaryPhone) settingsPayload.secretaryPhone = clip(settings.secretaryPhone, 24);
     if (
       settings.secretaryPhotoUrl &&
-      settings.secretaryPhotoUrl.length <= 500 &&
+      settings.secretaryPhotoUrl.length <= 1000 &&
       !settings.secretaryPhotoUrl.startsWith('data:')
     ) {
-      settingsPayload.secretaryPhotoUrl = clip(settings.secretaryPhotoUrl, 500);
+      settingsPayload.secretaryPhotoUrl = clip(settings.secretaryPhotoUrl, 1000);
     }
     await setDoc(doc(db, 'committees', cid, 'settings', 'default'), settingsPayload);
     return true;
@@ -3639,6 +3866,8 @@ export function buildUiStateFromFirestoreSnapshot(
       pendingMonths,
       pendingSince: m.pendingSince ? String(m.pendingSince) : pendingMonths[0] || null,
       monthHistory,
+      profilePhotoUrl: m.profilePhotoUrl ? String(m.profilePhotoUrl) : '',
+      profilePhotoStoragePath: m.profilePhotoStoragePath ? String(m.profilePhotoStoragePath) : '',
       isDemo: Boolean(m.isDemo),
     };
   });
@@ -3820,7 +4049,8 @@ export function buildUiStateFromFirestoreSnapshot(
         appMainNameLocked: true,
         committeeName: String(sRaw.committeeName || committee?.committeeName || 'AMANAT Committee'),
         committeeAddress: String(sRaw.committeeAddress || sRaw.address || committee?.address || ''),
-        appLogoUrl: committee?.logoUrl || '/assets/amanat-logo.png',
+        appLogoUrl: String(sRaw.appLogoUrl || sRaw.logoUrl || committee?.logoUrl || '/assets/amanat-logo.png'),
+        appLogoStoragePath: String(sRaw.appLogoStoragePath || sRaw.logoStoragePath || committee?.logoStoragePath || ''),
         defaultLanguage: (sRaw.defaultLanguage === 'hi' || sRaw.defaultLanguage === 'ur' ? sRaw.defaultLanguage : 'en'),
         memberLoginEnabled: sRaw.memberLoginEnabled !== false,
         autoBackupEnabled: sRaw.autoBackupEnabled !== false,
@@ -4109,9 +4339,10 @@ export async function writeDirectContributionBatchToFirestore(
 
   if (isLegacy) {
     await ensureLegacyAdminOrThrow(fbUser);
-  } else if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser).catch(() => {});
+  } else {
+    await ensureCommitteeDocInitializedIfOwner(committee, fbUser).catch(() => {});
   }
+  const tenantOwnerUid = resolveTenantOwnerUid(committee, fbUser);
 
   let batch = writeBatch(db);
   let ops = 0;
@@ -4141,7 +4372,7 @@ export async function writeDirectContributionBatchToFirestore(
       batch.set(doc(db, 'contributions', contribId), cDoc);
     } else {
       cDoc.committeeId = cid;
-      cDoc.ownerUid = fbUser.uid;
+      cDoc.ownerUid = tenantOwnerUid;
       batch.set(doc(db, 'committees', cid, 'contributions', contribId), cDoc);
     }
     ops += 1;
@@ -4195,11 +4426,9 @@ export async function writeDirectBankAccountToFirestore(
   }
 
   if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   payload.committeeId = cid;
-  payload.ownerUid = fbUser.uid;
+  payload.ownerUid = resolveTenantOwnerUid(committee, fbUser);
   await setDoc(doc(db, 'committees', cid, 'bank_accounts', id), payload);
   return true;
 }
@@ -4239,13 +4468,11 @@ export async function writeDirectStaffToFirestore(
   }
 
   if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   await setDoc(doc(db, 'committees', cid, 'salaries', id), {
     id,
     committeeId: cid,
-    ownerUid: fbUser.uid,
+    ownerUid: resolveTenantOwnerUid(committee, fbUser),
     name: clip(st.name || 'Staff Member', 120),
     designation: clip(st.designation || 'Staff', 100),
     institution: st.institution === 'madrasa' ? 'madrasa' : 'masjid',
@@ -4301,9 +4528,7 @@ export async function writeDirectCommitteePositionToFirestore(
   }
 
   if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   const tenureStart =
     clip(pos.termStart || pos.appointmentDate, 10).length === 10
       ? clip(pos.termStart || pos.appointmentDate, 10)
@@ -4314,7 +4539,7 @@ export async function writeDirectCommitteePositionToFirestore(
   const posDoc: Record<string, unknown> = {
     id,
     committeeId: cid,
-    ownerUid: fbUser.uid,
+    ownerUid: resolveTenantOwnerUid(committee, fbUser),
     roleKey: validRoleKey,
     roleTitle: clip(pos.designationEn || pos.roleKey || 'Committee Member', 100),
     fullName: clip(pos.fullName || 'Committee Member', 120),
@@ -4366,11 +4591,9 @@ export async function writeDirectMonthlyClosingToFirestore(
   }
 
   if (!isValidCommitteeIdFormat(cid)) throw new Error('Invalid Committee ID.');
-  if (committee) {
-    await registerCommitteeInFirestore(committee, fbUser);
-  }
+  await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
   clDoc.committeeId = cid;
-  clDoc.ownerUid = fbUser.uid;
+  clDoc.ownerUid = resolveTenantOwnerUid(committee, fbUser);
   await setDoc(doc(db, 'committees', cid, 'monthly_closings', mk), clDoc);
   return true;
 }
@@ -4525,6 +4748,7 @@ export function isCloudDataMutationPath(method: string, path: string): boolean {
     path.startsWith('/api/submissions') ||
     path.startsWith('/api/settings') ||
     path.startsWith('/api/committees/current') ||
+    path.startsWith('/api/profiles/') ||
     path.startsWith('/api/member-signups/')
   );
 }
@@ -5491,15 +5715,55 @@ async function executeCommitApiMutationToFirestore(
     return { committed: true, entity: 'submissions' };
   }
 
-  // 13. Settings & Committee Profile
+  // 13. Settings, Committee Profile & Member Profile Photos
   if (path === '/api/settings' && resObj.settings) {
     const ok = await writeDirectSettingsToFirestore(committee, resObj.settings, fbUser);
     if (!ok) throw new Error('Cloud Firestore failed to persist settings.');
     return { committed: true, entity: 'settings' };
   }
   if (path === '/api/committees/current' && method === 'PUT' && resObj.committee) {
-    await registerCommitteeInFirestore(resObj.committee, fbUser);
+    const updatedCommittee = resObj.committee as CommitteeProfile;
+    if (updatedCommittee.isLegacy || getCommitteeStorageId(updatedCommittee) === 'CMT-SGN-0001') {
+      await writeDirectSettingsToFirestore(
+        updatedCommittee,
+        {
+          committeeName: updatedCommittee.committeeName,
+          committeeAddress: updatedCommittee.address,
+          appLogoUrl: updatedCommittee.logoUrl,
+          appLogoStoragePath: updatedCommittee.logoStoragePath,
+          dualApprovalEnabled: true,
+          dualApprovalLimit: 5000,
+          reminderDayOfMonth: 5,
+          reminderFrequency: 'monthly',
+          defaultMonthlyContribution: 500,
+          hideMemberPhonesForMembers: false,
+          isDemoDataActive: false,
+          lastBackupAt: null,
+        },
+        fbUser
+      );
+    } else {
+      await registerCommitteeInFirestore(updatedCommittee, fbUser);
+    }
     return { committed: true, entity: 'committee_profile' };
+  }
+  if (path.startsWith('/api/profiles/') && method === 'PATCH' && resObj.profile) {
+    const prof = resObj.profile as Record<string, any>;
+    if (reqBody.profilePhotoUrl !== undefined || prof.profilePhotoUrl !== undefined) {
+      await writeDirectMemberPhotoToFirestore(
+        committee,
+        {
+          memberId: prof.memberId || null,
+          userId: prof.userId || null,
+          memberCode: prof.memberCode || prof.username,
+          fullName: prof.fullName,
+          profilePhotoUrl: String(prof.profilePhotoUrl || ''),
+          profilePhotoStoragePath: String(prof.profilePhotoStoragePath || ''),
+        },
+        fbUser
+      );
+    }
+    return { committed: true, entity: 'user_profiles' };
   }
 
   // 14. Owner Control Panel Accounts & Admin Role Promotions/Revocations
@@ -5903,6 +6167,8 @@ export async function fetchMemberProfileFromFirestore(
       contributionPeriodMonths,
       joiningDate: String(mData.joiningDate || new Date().toISOString().slice(0, 10)),
       status: mData.status === 'inactive' ? 'inactive' : 'active',
+      profilePhotoUrl: mData.profilePhotoUrl ? String(mData.profilePhotoUrl) : '',
+      profilePhotoStoragePath: mData.profilePhotoStoragePath ? String(mData.profilePhotoStoragePath) : '',
       totalPaid,
       outstandingAmount,
       pendingMonths,

@@ -32,6 +32,7 @@ export interface CommitteeProfile {
   village: string;
   address: string;
   logoUrl: string;
+  logoStoragePath?: string;
   ownerUniqueId: string;
   ownerName: string;
   ownerMobile: string;
@@ -58,6 +59,7 @@ export interface AuthUser {
   credentialsClaimed?: boolean;
   hasOwnerPin?: boolean;
   profilePhotoUrl?: string;
+  profilePhotoStoragePath?: string;
   joiningDate?: string;
   village?: string;
   committeeId?: string;
@@ -78,6 +80,7 @@ export interface OwnerManagedAccount {
   credentialsClaimed: boolean;
   hasOwnerPin: boolean;
   profilePhotoUrl?: string;
+  profilePhotoStoragePath?: string;
   joiningDate?: string;
   village?: string;
   createdAt: string;
@@ -236,6 +239,7 @@ export interface MemberSummary {
   userId?: string | null;
   userRole?: UserRole;
   profilePhotoUrl?: string;
+  profilePhotoStoragePath?: string;
   isPrivateRedacted?: boolean;
 }
 
@@ -495,6 +499,7 @@ export interface AppSettings {
   committeeName: string;
   committeeAddress: string;
   appLogoUrl?: string;
+  appLogoStoragePath?: string;
   defaultLanguage?: Language;
   memberLoginEnabled?: boolean;
   autoBackupEnabled?: boolean;
@@ -754,6 +759,7 @@ export interface UserProfileData {
   phone: string;
   email?: string;
   profilePhotoUrl: string;
+  profilePhotoStoragePath?: string;
   village: string;
   joiningDate: string;
   accountStatus: AccountStatus;

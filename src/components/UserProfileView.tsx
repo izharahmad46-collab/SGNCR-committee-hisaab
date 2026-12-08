@@ -28,8 +28,16 @@ import {
 import { apiRequest } from '../lib/api';
 import { callingClient } from '../lib/callingClient';
 import {
+  auth,
+  buildMemberPhotoStoragePath,
+  ensureFirebaseAuthSession,
+  uploadPermanentImageToFirebaseStorage,
+} from '../firebase';
+import {
   buildMemberFallbackPayload,
   fetchMemberProfileFromFirestore,
+  isFirebaseTenantAuthenticated,
+  writeDirectMemberPhotoToFirestore,
 } from '../lib/firestoreSync';
 import {
   APP_MAIN_NAME,
@@ -247,7 +255,8 @@ function buildProfileFromMemberSources(params: {
     roleLabel: loadedMember?.userRole === 'owner' ? 'Owner' : loadedMember?.userRole && loadedMember.userRole !== 'member' ? 'Admin' : 'Member',
     phone,
     email,
-    profilePhotoUrl: '',
+    profilePhotoUrl: loadedMember?.profilePhotoUrl || fsMember?.profilePhotoUrl || '',
+    profilePhotoStoragePath: loadedMember?.profilePhotoStoragePath || fsMember?.profilePhotoStoragePath || '',
     village,
     joiningDate,
     accountStatus: status === 'inactive' ? 'inactive' : 'active',
@@ -331,8 +340,28 @@ export const UserProfileView: React.FC<Props> = ({
         ? '/api/profiles/me'
         : `/api/profiles/${encodeURIComponent(String(targetUserId))}`;
       const res = await apiRequest<{ profile: UserProfileData }>(endpoint);
-      setProfile(res.profile);
-      setEditPhone(res.profile.phone || '');
+      let loadedProfile = res.profile;
+      // Ensure permanent Firestore/loaded member photo is always shown even if SQLite was recycled
+      if (!loadedProfile.profilePhotoUrl) {
+        let recoveredPhotoUrl = fallbackMember?.profilePhotoUrl || '';
+        let recoveredPhotoPath = fallbackMember?.profilePhotoStoragePath || '';
+        if (!recoveredPhotoUrl && lookupId) {
+          const fsFallback = await fetchMemberProfileFromFirestore(committee, lookupId).catch(() => null);
+          if (fsFallback?.member?.profilePhotoUrl) {
+            recoveredPhotoUrl = fsFallback.member.profilePhotoUrl;
+            recoveredPhotoPath = fsFallback.member.profilePhotoStoragePath || '';
+          }
+        }
+        if (recoveredPhotoUrl) {
+          loadedProfile = {
+            ...loadedProfile,
+            profilePhotoUrl: recoveredPhotoUrl,
+            profilePhotoStoragePath: recoveredPhotoPath,
+          };
+        }
+      }
+      setProfile(loadedProfile);
+      setEditPhone(loadedProfile.phone || '');
     } catch (err: any) {
       // Never bypass genuine 403 privacy isolation blocks
       if (err?.status === 403) {
@@ -376,6 +405,8 @@ export const UserProfileView: React.FC<Props> = ({
             contributionPeriodMonths: built.contributionPeriodMonths,
             joiningDate: built.joiningDate,
             status: built.accountStatus === 'inactive' ? 'inactive' : 'active',
+            profilePhotoUrl: built.profilePhotoUrl || '',
+            profilePhotoStoragePath: built.profilePhotoStoragePath || '',
             monthHistory: built.monthHistory,
           });
           void apiRequest('/api/members/sync-from-firestore', {
@@ -454,20 +485,94 @@ export const UserProfileView: React.FC<Props> = ({
     }
   };
 
+  const canManageThisPhoto = Boolean(
+    profile && ((isViewingSelf && profile.canEditPhoto) || viewerIsOwner || viewerIsAdmin)
+  );
+
   const handlePhotoFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !isViewingSelf) return;
+    if (!file || !profile || !canManageThisPhoto) return;
+    if (!['image/png', 'image/jpeg', 'image/jpg', 'image/webp'].includes(file.type)) {
+      setError('Profile photo must be a PNG, JPG, or WebP image.');
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setError('Profile photo must be under 3 MB.');
+      return;
+    }
     setUploadingPhoto(true);
     setError(null);
     setNotice(null);
     try {
-      const dataUrl = await resizeImageToBase64(file, 320);
-      const res = await apiRequest<{ ok: boolean; profile: UserProfileData }>('/api/profiles/me', {
-        method: 'PATCH',
-        body: { profilePhotoUrl: dataUrl },
+      const dataUrl = await resizeImageToBase64(file, 360);
+      let activeFbUser = auth.currentUser;
+      if (!activeFbUser) {
+        const ensured = await ensureFirebaseAuthSession({
+          mode: 'anonymous',
+          emitErrorOnFailure: true,
+        });
+        activeFbUser = ensured.user || auth.currentUser;
+      }
+      if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
+        throw new Error(
+          '[unauthenticated] Firebase Auth session is required to upload profile photos permanently to Firebase Storage.'
+        );
+      }
+
+      const storageCommitteeKey =
+        committee?.storageCommitteeId || committee?.committeeId || profile.committee.committeeId || 'CMT-SGN-0001';
+      const photoOwnerKey = profile.memberId || profile.userId;
+      const storagePath = buildMemberPhotoStoragePath(storageCommitteeKey, photoOwnerKey, dataUrl);
+      const uploaded = await uploadPermanentImageToFirebaseStorage({
+        fileOrDataUrl: dataUrl,
+        storagePath,
       });
-      setProfile(res.profile);
-      setNotice('Profile photo updated.');
+
+      const endpoint = isViewingSelf
+        ? '/api/profiles/me'
+        : `/api/profiles/${encodeURIComponent(profile.memberId || profile.userId)}/photo`;
+
+      try {
+        const res = await apiRequest<{ ok: boolean; profile: UserProfileData }>(endpoint, {
+          method: 'PATCH',
+          body: {
+            profilePhotoUrl: uploaded.downloadUrl,
+            profilePhotoStoragePath: uploaded.storagePath,
+          },
+        });
+        setProfile({
+          ...res.profile,
+          profilePhotoUrl: res.profile.profilePhotoUrl || uploaded.downloadUrl,
+          profilePhotoStoragePath: res.profile.profilePhotoStoragePath || uploaded.storagePath,
+        });
+      } catch (apiErr: any) {
+        // If backend SQLite restarted and returned 404, still persist directly to Firestore
+        if (apiErr?.status === 404) {
+          await writeDirectMemberPhotoToFirestore(
+            committee,
+            {
+              memberId: profile.memberId || profile.userId,
+              userId: profile.userId,
+              profilePhotoUrl: uploaded.downloadUrl,
+              profilePhotoStoragePath: uploaded.storagePath,
+            },
+            activeFbUser
+          );
+          setProfile((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  profilePhotoUrl: uploaded.downloadUrl,
+                  profilePhotoStoragePath: uploaded.storagePath,
+                }
+              : prev
+          );
+        } else {
+          throw apiErr;
+        }
+      }
+
+      setNotice('Profile photo saved permanently to Firebase Storage.');
       onProfileUpdated?.();
     } catch (err: any) {
       setError(err?.message || 'Unable to update profile photo.');
@@ -478,16 +583,43 @@ export const UserProfileView: React.FC<Props> = ({
   };
 
   const handleRemovePhoto = async () => {
-    if (!isViewingSelf) return;
+    if (!profile || !canManageThisPhoto) return;
     setUploadingPhoto(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ ok: boolean; profile: UserProfileData }>('/api/profiles/me', {
-        method: 'PATCH',
-        body: { profilePhotoUrl: '' },
-      });
-      setProfile(res.profile);
+      const endpoint = isViewingSelf
+        ? '/api/profiles/me'
+        : `/api/profiles/${encodeURIComponent(profile.memberId || profile.userId)}/photo`;
+      try {
+        const res = await apiRequest<{ ok: boolean; profile: UserProfileData }>(endpoint, {
+          method: 'PATCH',
+          body: { profilePhotoUrl: '', profilePhotoStoragePath: '' },
+        });
+        setProfile({
+          ...res.profile,
+          profilePhotoUrl: '',
+          profilePhotoStoragePath: '',
+        });
+      } catch (apiErr: any) {
+        if (apiErr?.status === 404 && auth.currentUser && isFirebaseTenantAuthenticated(auth.currentUser)) {
+          await writeDirectMemberPhotoToFirestore(
+            committee,
+            {
+              memberId: profile.memberId || profile.userId,
+              userId: profile.userId,
+              profilePhotoUrl: '',
+              profilePhotoStoragePath: '',
+            },
+            auth.currentUser
+          );
+          setProfile((prev) =>
+            prev ? { ...prev, profilePhotoUrl: '', profilePhotoStoragePath: '' } : prev
+          );
+        } else {
+          throw apiErr;
+        }
+      }
       setNotice('Profile photo removed.');
       onProfileUpdated?.();
     } catch (err: any) {
@@ -643,7 +775,7 @@ export const UserProfileView: React.FC<Props> = ({
                   {(profile.fullName || 'U').slice(0, 1).toUpperCase()}
                 </div>
               )}
-              {isViewingSelf && profile.canEditPhoto && (
+              {canManageThisPhoto && (
                 <button
                   type="button"
                   disabled={uploadingPhoto}
