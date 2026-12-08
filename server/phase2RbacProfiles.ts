@@ -208,14 +208,17 @@ function buildUserProfilePayload(targetUser: any, viewerRole: string) {
     role: targetUser.role,
     roleLabel,
     phone: targetUser.phone || memberRow?.phone || '',
+    email: targetUser.firebase_email || '',
     profilePhotoUrl: targetUser.profile_photo_url || '',
     village: targetUser.village || memberRow?.village || committee?.village || '',
     joiningDate: targetUser.joining_date || memberRow?.joining_date || String(targetUser.created_at || '').slice(0, 10),
     accountStatus,
     isActive: Boolean(targetUser.is_active) && accountStatus === 'active',
-    memberId: targetUser.member_id || null,
+    memberId: targetUser.member_id || memberRow?.id || null,
     memberCode: memberRow?.member_code || targetUser.username,
     monthlyAmount: memberRow ? Number(memberRow.monthly_amount) : 0,
+    contributionFrequency: memberRow?.contribution_frequency || 'monthly',
+    contributionPeriodMonths: Number(memberRow?.contribution_period_months || 1),
     createdAt: targetUser.created_at,
     committee: {
       committeeId,
@@ -431,16 +434,50 @@ export function registerPhase2ProfileRoutes(
     }
 
     // Lookup inside the caller's committee DB ONLY (strict tenant isolation)
-    const targetUser =
+    const strippedMemberId = rawId.startsWith('usr_') ? rawId.slice(4) : rawId;
+    let targetUser =
       (db.prepare(`SELECT * FROM users WHERE id = ?`).get(rawId) as any) ||
-      (db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(rawId) as any);
+      (db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(rawId) as any) ||
+      (strippedMemberId !== rawId
+        ? (db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(strippedMemberId) as any)
+        : null);
+
+    // Fallback: if the member exists in `members` table without a separate `users` login row,
+    // construct a synthetic member user wrapper so clicking "Profile" ALWAYS works!
+    let memberOnlyRow: any = null;
+    if (!targetUser) {
+      memberOnlyRow =
+        (db.prepare(`SELECT * FROM members WHERE id = ?`).get(rawId) as any) ||
+        (strippedMemberId !== rawId
+          ? (db.prepare(`SELECT * FROM members WHERE id = ?`).get(strippedMemberId) as any)
+          : null) ||
+        (db.prepare(`SELECT * FROM members WHERE LOWER(member_code) = LOWER(?)`).get(rawId) as any);
+      if (memberOnlyRow) {
+        targetUser = {
+          id: `usr_${memberOnlyRow.id}`,
+          username: memberOnlyRow.member_code || memberOnlyRow.id,
+          full_name: memberOnlyRow.full_name,
+          role: 'member',
+          member_id: memberOnlyRow.id,
+          phone: memberOnlyRow.phone || '',
+          firebase_email: '',
+          profile_photo_url: '',
+          village: memberOnlyRow.village || '',
+          joining_date: memberOnlyRow.joining_date || '',
+          account_status: memberOnlyRow.status === 'inactive' ? 'inactive' : 'active',
+          is_active: memberOnlyRow.status === 'inactive' ? 0 : 1,
+          created_at: memberOnlyRow.joining_date || new Date().toISOString(),
+        };
+      }
+    }
 
     // If caller is a regular Member trying to access ANY ID other than their own, immediately return 403
     if (!isAdminRole(req.user!.role)) {
       const isOwnUser =
         rawId === req.user!.id ||
-        (req.user!.memberId && rawId === req.user!.memberId) ||
-        (targetUser && targetUser.id === req.user!.id);
+        (req.user!.memberId && (rawId === req.user!.memberId || strippedMemberId === req.user!.memberId)) ||
+        (targetUser && targetUser.id === req.user!.id) ||
+        (memberOnlyRow && req.user!.memberId && memberOnlyRow.id === req.user!.memberId);
       if (!isOwnUser) {
         res.status(403).json({
           error:

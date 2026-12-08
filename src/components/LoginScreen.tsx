@@ -487,18 +487,53 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const idToken = await fbUser.getIdToken(true);
       await ensureFirebaseUserProfile(fbUser).catch(() => {});
       const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
-      const preferredCid = committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : cachedMeta?.committeeId;
+      const manualCid = committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : '';
+      const preferredCid = manualCid || cachedMeta?.committeeId;
       let discoveryFailed = false;
-      let selectedBootstrap = cachedMeta || undefined;
+      let selectedBootstrap: CommitteeProfile | undefined = cachedMeta || undefined;
       try {
         const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser);
         const picked = selectPrimaryCommitteeForOwner(ownedCommittees, preferredCid);
         if (picked) {
           selectedBootstrap = picked;
+        } else {
+          // Also check linked committees where this Google user is registered as Owner, Admin, or Member in Firestore
+          const recoveredMatches = await recoverCommitteesFromFirestore(fbUser);
+          const bestMatch =
+            (preferredCid
+              ? recoveredMatches.find(
+                  (m) =>
+                    m.committeeId.toUpperCase() === preferredCid ||
+                    String(m.storageCommitteeId || '').toUpperCase() === preferredCid
+                )
+              : null) ||
+            recoveredMatches.find((m) => m.storageCommitteeId !== 'CMT-SGN-0001') ||
+            recoveredMatches[0];
+          if (bestMatch && bestMatch.committeeId) {
+            selectedBootstrap = {
+              committeeId: bestMatch.committeeId,
+              storageCommitteeId: bestMatch.storageCommitteeId || bestMatch.committeeId,
+              committeeName: bestMatch.committeeName || 'Committee Workspace',
+              village: bestMatch.village || '',
+              address: bestMatch.village || '',
+              logoUrl: '/assets/amanat-logo.png',
+              ownerUniqueId: bestMatch.loginId || fbUser.email || '',
+              ownerName: bestMatch.fullName || fbUser.displayName || 'Committee Owner',
+              ownerMobile: '',
+              ownerEmail: fbUser.email || null,
+              ownerUid: fbUser.uid,
+              isLegacy: bestMatch.storageCommitteeId === 'CMT-SGN-0001',
+              status: 'active',
+              createdAt: '',
+              updatedAt: '',
+            };
+          }
         }
       } catch {
         discoveryFailed = true;
       }
+
+      const resolvedCommitteeId = manualCid || selectedBootstrap?.committeeId || undefined;
       const res = await apiRequest<{
         token?: string;
         user?: AuthUser;
@@ -509,7 +544,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         skipAuth: true,
         body: {
           idToken,
-          committeeId: committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : undefined,
+          committeeId: resolvedCommitteeId,
           committeeBootstrap: selectedBootstrap,
           allowAutoProvision: !discoveryFailed,
         },

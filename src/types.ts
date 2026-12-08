@@ -752,6 +752,7 @@ export interface UserProfileData {
   role: UserRole;
   roleLabel: string;
   phone: string;
+  email?: string;
   profilePhotoUrl: string;
   village: string;
   joiningDate: string;
@@ -760,6 +761,8 @@ export interface UserProfileData {
   memberId: string | null;
   memberCode: string;
   monthlyAmount: number;
+  contributionFrequency?: ContributionFrequency;
+  contributionPeriodMonths?: ContributionPeriodMonths;
   createdAt: string;
   committee: {
     committeeId: string;

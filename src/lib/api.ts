@@ -35,6 +35,7 @@ let activeCloudCommitHook: CloudCommitHook | null = null;
 export interface PreFlightCloudSaveResult {
   savedDirectly: boolean;
   clientRecordId?: string;
+  enrichedBody?: Record<string, any>;
   syntheticResponse?: Record<string, unknown>;
 }
 
@@ -220,8 +221,18 @@ export async function apiRequest<T = any>(
           ? (cleanBody as Record<string, any>)
           : undefined;
       preFlightResult = await activePreFlightCloudSaveHook({ method, path, body: bodyObj });
-      if (preFlightResult?.clientRecordId && bodyObj && !bodyObj.clientRecordId) {
-        cleanBody = { ...bodyObj, clientRecordId: preFlightResult.clientRecordId };
+      if (preFlightResult?.enrichedBody && typeof preFlightResult.enrichedBody === 'object') {
+        cleanBody = sanitizeJsonPayload({
+          ...(bodyObj || {}),
+          ...preFlightResult.enrichedBody,
+        });
+      }
+      const nextBodyObj =
+        cleanBody && typeof cleanBody === 'object' && !Array.isArray(cleanBody)
+          ? (cleanBody as Record<string, any>)
+          : undefined;
+      if (preFlightResult?.clientRecordId && nextBodyObj && !nextBodyObj.clientRecordId) {
+        cleanBody = { ...nextBodyObj, clientRecordId: preFlightResult.clientRecordId };
       }
     } catch (preErr) {
       // Surface the exact Firebase error immediately on screen so no Firestore write fails silently,
@@ -300,9 +311,15 @@ export async function apiRequest<T = any>(
   }
 
   if (!res.ok) {
-    // If backend is waking up / restarting (5xx) AND direct Firestore write ALREADY succeeded,
-    // return the permanently saved Firestore record cleanly so the user never loses data!
-    if (res.status >= 500 && preFlightResult?.savedDirectly && preFlightResult.syntheticResponse) {
+    // If backend is waking up / restarting (5xx) OR its ephemeral SQLite cache reset (404 Member/Account not found)
+    // AND direct Firestore write ALREADY succeeded, return the permanently saved Firestore record cleanly
+    // so the user is NEVER blocked or shown a false "Member not found." error!
+    const isCacheReset404 =
+      res.status === 404 &&
+      typeof data === 'object' &&
+      data &&
+      /member not found|account not found|not found/i.test(String((data as any).error || ''));
+    if ((res.status >= 500 || isCacheReset404) && preFlightResult?.savedDirectly && preFlightResult.syntheticResponse) {
       const fallbackResp = {
         ok: true,
         savedDirectlyToFirestore: true,

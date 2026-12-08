@@ -4446,6 +4446,7 @@ export function isCloudDataMutationPath(method: string, path: string): boolean {
   if (
     path.startsWith('/api/auth/') ||
     path.startsWith('/api/sync/') ||
+    path.startsWith('/api/members/sync-from-firestore') ||
     path.startsWith('/api/uploads/') ||
     path.startsWith('/api/calling/') ||
     path.startsWith('/api/public/') ||
@@ -4496,27 +4497,67 @@ function generateShortClientId(prefix: string): string {
  * zero duplicates) and a `syntheticResponse` so data is permanently preserved in Firestore
  * even if the backend server is waking up or returns a 5xx/network error.
  */
+function shiftMonthKeyLocal(monthKey: string, deltaMonths: number): string {
+  const [yStr, mStr] = String(monthKey || '').split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(y) || !Number.isFinite(m)) {
+    return new Date().toISOString().slice(0, 7);
+  }
+  const d = new Date(Date.UTC(y, m - 1 + deltaMonths, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+export function buildMemberFallbackPayload(member?: MemberSummary | null): Record<string, any> | undefined {
+  if (!member) return undefined;
+  return {
+    id: member.id,
+    memberCode: member.memberCode,
+    fullName: member.fullName,
+    phone: member.phone || '',
+    village: member.village || '',
+    monthlyAmount: Number(member.monthlyAmount || 500),
+    contributionFrequency: member.contributionFrequency || 'monthly',
+    contributionPeriodMonths: Number(member.contributionPeriodMonths || 1),
+    joiningDate: member.joiningDate || new Date().toISOString().slice(0, 10),
+    status: member.status === 'inactive' ? 'inactive' : 'active',
+    monthHistory: Array.isArray(member.monthHistory)
+      ? member.monthHistory.slice(-36).map((mh) => ({
+          monthKey: mh.monthKey,
+          expected: Number(mh.expected || member.monthlyAmount || 500),
+          paid: Number(mh.paid || 0),
+          remaining: Number(mh.remaining || 0),
+          status: mh.status,
+        }))
+      : [],
+  };
+}
+
 export async function preCommitMutationToFirestore(
   committee: CommitteeProfile | null,
   evt: { method: string; path: string; body?: Record<string, any> },
   fbUser: FirebaseUser,
-  actor?: { id: string; fullName: string }
+  actor?: { id: string; fullName: string },
+  localContext?: { members?: MemberSummary[] }
 ): Promise<{
   savedDirectly: boolean;
   clientRecordId?: string;
+  enrichedBody?: Record<string, any>;
   syntheticResponse?: Record<string, unknown>;
 } | null> {
   if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return null;
   const method = String(evt.method || '').toUpperCase();
   const path = String(evt.path || '').split('?')[0];
   const body = evt.body || {};
+  const localMembers = Array.isArray(localContext?.members) ? localContext!.members : [];
 
   // Ensure fresh Firebase ID token before direct write
   await fbUser.getIdToken(false).catch(() => {});
 
   const todayISO = new Date().toISOString().slice(0, 10);
+  const currentMonthKey = todayISO.slice(0, 7);
 
-  // 1. Add / Edit Member -> Direct Firestore setDoc / updateDoc
+  // 1. Add / Edit / Access / Delete Member -> Direct Firestore setDoc / updateDoc / deleteDoc
   if (path === '/api/members' && method === 'POST') {
     const fullName = String(body.fullName || '').trim();
     const phone = String(body.phone || '').trim();
@@ -4530,6 +4571,7 @@ export async function preCommitMutationToFirestore(
       String(body.memberCode || '')
         .trim()
         .toUpperCase() || `M-${clientRecordId.slice(-4).toUpperCase()}`;
+    const monthlyAmt = Math.max(1, Number(body.monthlyAmount || 500));
     const ok = await writeDirectMemberToFirestore(
       committee,
       {
@@ -4538,7 +4580,7 @@ export async function preCommitMutationToFirestore(
         fullName,
         phone,
         village,
-        monthlyAmount: Math.max(1, Number(body.monthlyAmount || 500)),
+        monthlyAmount: monthlyAmt,
         contributionFrequency: body.contributionFrequency,
         contributionPeriodMonths: body.contributionPeriodMonths,
         joiningDate: body.joiningDate || todayISO,
@@ -4554,6 +4596,22 @@ export async function preCommitMutationToFirestore(
         id: clientRecordId,
         memberCode,
         initialPassword: String(body.password || 'Member@123'),
+        member: {
+          id: clientRecordId,
+          memberCode,
+          fullName,
+          phone,
+          village,
+          monthlyAmount: monthlyAmt,
+          contributionFrequency: body.contributionFrequency || 'monthly',
+          contributionPeriodMonths: Number(body.contributionPeriodMonths || 1),
+          joiningDate: body.joiningDate || todayISO,
+          status: 'active',
+          totalPaid: 0,
+          outstandingAmount: monthlyAmt,
+          pendingMonths: [currentMonthKey],
+          monthHistory: [],
+        },
       },
     };
   }
@@ -4561,29 +4619,79 @@ export async function preCommitMutationToFirestore(
   if (/^\/api\/members\/[^/]+$/.test(path) && method === 'PUT') {
     const memberId = path.split('/').pop() || '';
     if (!memberId) return null;
-    const ok = await writeDirectMemberToFirestore(
-      committee,
-      {
-        id: memberId,
-        ...(body.fullName ? { fullName: String(body.fullName).trim() } : {}),
-        ...(body.phone !== undefined ? { phone: String(body.phone || '').trim() } : {}),
-        ...(body.village !== undefined ? { village: String(body.village || '').trim() } : {}),
-        ...(body.monthlyAmount !== undefined ? { monthlyAmount: Math.max(1, Number(body.monthlyAmount)) } : {}),
-        ...(body.contributionFrequency ? { contributionFrequency: body.contributionFrequency } : {}),
-        ...(body.contributionPeriodMonths ? { contributionPeriodMonths: body.contributionPeriodMonths } : {}),
-        ...(body.status ? { status: body.status === 'inactive' ? 'inactive' : 'active' } : {}),
-      },
-      fbUser
-    );
+    const existingMember = localMembers.find((m) => m.id === memberId) || null;
+    const memberFallback = buildMemberFallbackPayload(existingMember);
+    const mergedMember: Partial<MemberSummary> & { id: string } = {
+      ...(existingMember || {}),
+      id: memberId,
+      memberCode: existingMember?.memberCode || String(body.memberCode || `M-${memberId.slice(-4).toUpperCase()}`),
+      fullName: body.fullName ? String(body.fullName).trim() : existingMember?.fullName || 'Member',
+      phone: body.phone !== undefined ? String(body.phone || '').trim() : existingMember?.phone || '',
+      village: body.village !== undefined ? String(body.village || '').trim() : existingMember?.village || '',
+      monthlyAmount:
+        body.monthlyAmount !== undefined
+          ? Math.max(1, Number(body.monthlyAmount))
+          : Number(existingMember?.monthlyAmount || 500),
+      contributionFrequency: body.contributionFrequency || existingMember?.contributionFrequency || 'monthly',
+      contributionPeriodMonths: ([1, 3, 6, 12].includes(
+        Number(body.contributionPeriodMonths || existingMember?.contributionPeriodMonths || 1)
+      )
+        ? Number(body.contributionPeriodMonths || existingMember?.contributionPeriodMonths || 1)
+        : 1) as 1 | 3 | 6 | 12,
+      joiningDate: body.joiningDate || existingMember?.joiningDate || todayISO,
+      status: body.status ? (body.status === 'inactive' ? 'inactive' : 'active') : existingMember?.status || 'active',
+    };
+    const ok = await writeDirectMemberToFirestore(committee, mergedMember, fbUser);
     if (!ok) return null;
     return {
       savedDirectly: true,
       clientRecordId: memberId,
-      syntheticResponse: { id: memberId },
+      enrichedBody: memberFallback ? { memberFallback } : undefined,
+      syntheticResponse: { id: memberId, member: mergedMember },
     };
   }
 
-  // 2. Add / Edit Admin -> Direct Firestore setDoc / updateDoc
+  if (/^\/api\/admin\/members\/[^/]+\/access$/.test(path) && method === 'POST') {
+    const memberId = path.split('/')[4] || '';
+    if (!memberId) return null;
+    const existingMember = localMembers.find((m) => m.id === memberId) || null;
+    const memberFallback = buildMemberFallbackPayload(existingMember);
+    const nextActive = body.isActive !== undefined ? Boolean(body.isActive) : existingMember?.status !== 'inactive';
+    const nextStatus = nextActive ? 'active' : 'inactive';
+    const mergedMember: Partial<MemberSummary> & { id: string } = {
+      ...(existingMember || {}),
+      id: memberId,
+      memberCode: existingMember?.memberCode || `M-${memberId.slice(-4).toUpperCase()}`,
+      fullName: existingMember?.fullName || 'Member',
+      phone: existingMember?.phone || '',
+      village: existingMember?.village || '',
+      monthlyAmount: Number(existingMember?.monthlyAmount || 500),
+      joiningDate: existingMember?.joiningDate || todayISO,
+      status: nextStatus,
+    };
+    const ok = await writeDirectMemberToFirestore(committee, mergedMember, fbUser);
+    if (!ok) return null;
+    return {
+      savedDirectly: true,
+      clientRecordId: memberId,
+      enrichedBody: memberFallback ? { memberFallback } : undefined,
+      syntheticResponse: { id: memberId, isActive: nextActive, member: mergedMember },
+    };
+  }
+
+  if (/^\/api\/members\/[^/]+$/.test(path) && method === 'DELETE') {
+    const memberId = path.split('/').pop() || '';
+    if (!memberId) return null;
+    const ok = await deleteDirectMemberInFirestore(committee, memberId, fbUser);
+    if (!ok) return null;
+    return {
+      savedDirectly: true,
+      clientRecordId: memberId,
+      syntheticResponse: { id: memberId, mode: 'deleted', deletedMemberId: memberId },
+    };
+  }
+
+  // 2. Add / Edit / Status Admin -> Direct Firestore setDoc / updateDoc
   if (path === '/api/owner/accounts' && method === 'POST') {
     const roleStr = String(body.role || '');
     if (!['admin_main', 'admin_secondary', 'committee_admin'].includes(roleStr)) return null;
@@ -4614,13 +4722,13 @@ export async function preCommitMutationToFirestore(
       savedDirectly: true,
       clientRecordId,
       syntheticResponse: {
-        account: { id: clientRecordId, username, fullName, role: roleStr },
+        account: { id: clientRecordId, username, fullName, role: roleStr, accountStatus: body.accountStatus || 'active' },
       },
     };
   }
 
   if (/^\/api\/owner\/accounts\/[^/]+$/.test(path) && method === 'PUT') {
-    const roleStr = String(body.role || '');
+    const roleStr = String(body.role || 'committee_admin');
     if (!['admin_main', 'admin_secondary', 'committee_admin'].includes(roleStr)) return null;
     const acctId = path.split('/').pop() || '';
     if (!acctId) return null;
@@ -4643,45 +4751,211 @@ export async function preCommitMutationToFirestore(
     return {
       savedDirectly: true,
       clientRecordId: acctId,
-      syntheticResponse: { id: acctId },
+      syntheticResponse: {
+        id: acctId,
+        account: {
+          id: acctId,
+          username: String(body.username || acctId).trim(),
+          fullName: String(body.fullName || 'Committee Admin').trim(),
+          role: roleStr,
+          accountStatus: body.accountStatus || 'active',
+        },
+      },
     };
   }
 
-  // 3. Record Member Contribution -> Direct Firestore Transaction + Contribution write
-  if (/^\/api\/members\/[^/]+\/contributions$/.test(path) && method === 'POST') {
-    const memberId = path.split('/')[3] || '';
-    const amount = Number(body.amount || 0);
-    if (!memberId || !Number.isFinite(amount) || amount <= 0) return null;
-    const clientRecordId = generateShortClientId('txn');
-    const txnDate = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : todayISO;
-    const txnNumber = `TXN-${txnDate.replace(/-/g, '')}-${clientRecordId.slice(-4).toUpperCase()}`;
-    const ok = await writeDirectTransactionToFirestore(
+  if (/^\/api\/owner\/accounts\/[^/]+\/status$/.test(path) && method === 'PATCH') {
+    const acctId = path.split('/')[4] || '';
+    const accountStatus = String(body.accountStatus || 'active');
+    if (!acctId || !['active', 'inactive', 'suspended'].includes(accountStatus)) return null;
+    const ok = await writeDirectCommitteeAdminToFirestore(
       committee,
       {
-        id: clientRecordId,
-        txnNumber,
-        date: txnDate,
-        monthKey: txnDate.slice(0, 7),
-        type: 'income',
-        category: 'Monthly Contribution',
-        fundId: String(body.fundId || 'masjid_general'),
-        paymentMethod: body.paymentMethod === 'UPI' || body.paymentMethod === 'Bank' ? body.paymentMethod : 'Cash',
-        amount,
-        partyName: String(body.memberName || body.partyName || memberId).slice(0, 160),
-        memberId,
-        description: String(body.notes || body.description || `Member contribution (${body.monthKey || txnDate.slice(0, 7)})`),
-        status: 'approved',
-        createdBy: actor?.id || fbUser.uid,
-        createdByName: actor?.fullName || fbUser.displayName || fbUser.email || 'Admin',
-        isDemo: false,
+        id: acctId,
+        username: String(body.username || acctId).trim(),
+        fullName: String(body.fullName || 'Committee Admin').trim(),
+        role: String(body.role || 'committee_admin'),
+        accountStatus,
+        isActive: accountStatus === 'active',
       },
       fbUser
     );
     if (!ok) return null;
     return {
       savedDirectly: true,
+      clientRecordId: acctId,
+      syntheticResponse: { id: acctId, accountStatus },
+    };
+  }
+
+  // 3. Record Member Contribution (Monthly 1M, Quarterly 3M, Half-Yearly 6M, Yearly 12M, or Partial)
+  //    -> Direct Firestore write to members/{id} + contributions/{id}_{month} + transactions/{txnId}
+  //    AND injects memberFallback so backend SQLite auto-upserts if Render cache reset!
+  if (/^\/api\/members\/[^/]+\/contributions$/.test(path) && method === 'POST') {
+    const memberId = path.split('/')[3] || '';
+    if (!memberId) return null;
+    const existingMember = localMembers.find((m) => m.id === memberId) || null;
+    const memberFallback = buildMemberFallbackPayload(existingMember);
+    const defaultMonthly = Math.max(1, Number(body.amountPerMonth || existingMember?.monthlyAmount || 500));
+
+    // Reconstruct exact month allocations matching server.ts logic
+    let allocations: Array<{ monthKey: string; amount: number }> = [];
+    if (Array.isArray(body.monthPayments) && body.monthPayments.length > 0) {
+      allocations = body.monthPayments
+        .map((mp: any) => ({ monthKey: String(mp?.monthKey || ''), amount: Number(mp?.amount || 0) }))
+        .filter((mp) => /^\d{4}-\d{2}$/.test(mp.monthKey) && Number.isFinite(mp.amount) && mp.amount > 0);
+    } else if (
+      (body.contributionPeriodMonths !== undefined || body.contributionFrequency !== undefined) &&
+      (!Array.isArray(body.months) || body.months.length === 0)
+    ) {
+      const freqMap: Record<string, number> = { monthly: 1, quarterly: 3, half_yearly: 6, yearly: 12 };
+      const periodMonths =
+        [1, 3, 6, 12].includes(Number(body.contributionPeriodMonths))
+          ? Number(body.contributionPeriodMonths)
+          : freqMap[String(body.contributionFrequency || '').toLowerCase()] || 1;
+      const baseStart =
+        typeof body.startMonthKey === 'string' && /^\d{4}-\d{2}$/.test(body.startMonthKey)
+          ? body.startMonthKey
+          : currentMonthKey;
+      const generated: string[] = [];
+      for (let i = 0; i < periodMonths; i += 1) {
+        generated.push(shiftMonthKeyLocal(baseStart, i));
+      }
+      const perMonth =
+        body.customTotalAmount !== undefined && Number(body.customTotalAmount) > 0
+          ? Math.round((Number(body.customTotalAmount) / generated.length) * 100) / 100
+          : defaultMonthly;
+      allocations = generated.map((mk) => ({ monthKey: mk, amount: perMonth }));
+    } else if (Array.isArray(body.months) && body.months.length > 0) {
+      const validMonths = body.months.map((m: any) => String(m)).filter((mk: string) => /^\d{4}-\d{2}$/.test(mk));
+      if (body.customTotalAmount !== undefined && Number(body.customTotalAmount) > 0 && validMonths.length === 1) {
+        allocations = [{ monthKey: validMonths[0], amount: Number(body.customTotalAmount) }];
+      } else {
+        allocations = validMonths.map((mk: string) => ({ monthKey: mk, amount: defaultMonthly }));
+      }
+    } else if (Number(body.amount || body.customTotalAmount || 0) > 0) {
+      const mk =
+        typeof body.monthKey === 'string' && /^\d{4}-\d{2}$/.test(body.monthKey) ? body.monthKey : currentMonthKey;
+      allocations = [{ monthKey: mk, amount: Number(body.amount || body.customTotalAmount) }];
+    }
+
+    const totalAmount = Math.round(allocations.reduce((s, a) => s + a.amount, 0) * 100) / 100;
+    if (allocations.length === 0 || !Number.isFinite(totalAmount) || totalAmount <= 0) {
+      return memberFallback ? { savedDirectly: false, enrichedBody: { memberFallback } } : null;
+    }
+
+    const clientRecordId =
+      typeof body.clientRecordId === 'string' && /^[a-zA-Z0-9_-]{6,64}$/.test(body.clientRecordId)
+        ? body.clientRecordId
+        : generateShortClientId('txn');
+    const txnDate = typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : todayISO;
+    const txnNumber = `TXN-${txnDate.replace(/-/g, '')}-${clientRecordId.slice(-4).toUpperCase()}`;
+    const paymentMethod: 'Cash' | 'UPI' | 'Bank' =
+      body.paymentMethod === 'UPI' || body.paymentMethod === 'Bank' ? body.paymentMethod : 'Cash';
+    const memberDisplayName = existingMember
+      ? `${existingMember.fullName} (${existingMember.memberCode})`
+      : String(body.memberName || body.partyName || memberId).slice(0, 160);
+    const firstMonth = allocations[0].monthKey;
+    const lastMonth = allocations[allocations.length - 1].monthKey;
+    const categoryLabel =
+      allocations.length >= 12
+        ? 'Yearly Contribution'
+        : allocations.length >= 6
+        ? 'Half-Yearly Contribution'
+        : allocations.length >= 3
+        ? 'Quarterly Contribution'
+        : 'Monthly Contribution';
+    const description = body.notes
+      ? `${String(body.notes)} · ${firstMonth}${allocations.length > 1 ? ` to ${lastMonth}` : ''}`
+      : allocations.length > 1
+      ? `Contribution (${allocations.length} months): ${firstMonth} to ${lastMonth}`
+      : `Contribution for ${firstMonth} (₹${totalAmount})`;
+
+    // Merge allocations into member's monthHistory for immediate Firestore + UI consistency
+    const historyMap = new Map<string, MemberSummary['monthHistory'][number]>();
+    for (const mh of existingMember?.monthHistory || []) {
+      historyMap.set(mh.monthKey, { ...mh });
+    }
+    for (const alloc of allocations) {
+      const prev = historyMap.get(alloc.monthKey);
+      const expected = Math.max(1, Number(prev?.expected || defaultMonthly));
+      const paid = Math.round((Number(prev?.paid || 0) + alloc.amount) * 100) / 100;
+      const remaining = Math.max(0, Math.round((expected - paid) * 100) / 100);
+      const st: 'paid' | 'partial' | 'unpaid' = paid >= expected ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
+      historyMap.set(alloc.monthKey, {
+        monthKey: alloc.monthKey,
+        expected,
+        paid,
+        remaining,
+        status: st,
+        dueStatus: st,
+        paidDate: txnDate,
+        txnNumber,
+      });
+    }
+    const updatedHistory = Array.from(historyMap.values()).sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+    const nextTotalPaid = updatedHistory.reduce((s, h) => s + Number(h.paid || 0), 0);
+    const nextOutstanding = updatedHistory
+      .filter((h) => h.monthKey <= currentMonthKey)
+      .reduce((s, h) => s + Math.max(0, Number(h.remaining || 0)), 0);
+    const nextPendingMonths = updatedHistory
+      .filter((h) => h.monthKey <= currentMonthKey && Number(h.remaining || 0) > 0)
+      .map((h) => h.monthKey);
+
+    const updatedMember: Partial<MemberSummary> & { id: string } = {
+      ...(existingMember || {}),
+      id: memberId,
+      memberCode: existingMember?.memberCode || `M-${memberId.slice(-4).toUpperCase()}`,
+      fullName: existingMember?.fullName || String(body.memberName || 'Member'),
+      phone: existingMember?.phone || '',
+      village: existingMember?.village || '',
+      monthlyAmount: Number(existingMember?.monthlyAmount || defaultMonthly),
+      contributionFrequency: existingMember?.contributionFrequency || 'monthly',
+      contributionPeriodMonths: ([1, 3, 6, 12].includes(Number(existingMember?.contributionPeriodMonths || 1))
+        ? Number(existingMember?.contributionPeriodMonths || 1)
+        : 1) as 1 | 3 | 6 | 12,
+      joiningDate: existingMember?.joiningDate || todayISO,
+      status: existingMember?.status || 'active',
+      totalPaid: nextTotalPaid,
+      outstandingAmount: nextOutstanding,
+      pendingMonths: nextPendingMonths,
+      monthHistory: updatedHistory,
+    };
+
+    const createdTxn: Partial<TransactionRecord> & { id: string } = {
+      id: clientRecordId,
+      txnNumber,
+      date: txnDate,
+      monthKey: txnDate.slice(0, 7),
+      type: 'income',
+      category: categoryLabel,
+      fundId: String(body.fundId || 'masjid_general'),
+      paymentMethod,
+      amount: totalAmount,
+      partyName: memberDisplayName,
+      memberId,
+      description,
+      status: 'approved',
+      createdBy: actor?.id || fbUser.uid,
+      createdByName: actor?.fullName || fbUser.displayName || fbUser.email || 'Admin',
+      isDemo: false,
+    };
+
+    const ok = await writeDirectContributionBatchToFirestore(committee, updatedMember, createdTxn, fbUser);
+    if (!ok) return memberFallback ? { savedDirectly: false, enrichedBody: { memberFallback } } : null;
+    return {
+      savedDirectly: true,
       clientRecordId,
-      syntheticResponse: { id: clientRecordId, txnNumber, status: 'approved' },
+      enrichedBody: memberFallback ? { memberFallback } : undefined,
+      syntheticResponse: {
+        id: clientRecordId,
+        txnId: clientRecordId,
+        txnNumber,
+        totalAmount,
+        status: 'approved',
+        member: updatedMember,
+        transaction: createdTxn,
+      },
     };
   }
 
@@ -5268,6 +5542,159 @@ export async function recoverCommitteesFromFirestore(fbUser: FirebaseUser): Prom
   }
 
   return results;
+}
+
+/**
+ * Direct client-side Firestore reader for a single Member's profile, contribution ledger,
+ * and linked receipt transactions (`committees/{committeeId}/members/{memberId}`,
+ * `contributions`, and `transactions`). Never fails with "User profile not found"
+ * when the member exists in Firestore without a separate backend login row.
+ */
+export async function fetchMemberProfileFromFirestore(
+  committee: CommitteeProfile | null,
+  rawMemberId: string,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<{
+  member: Partial<MemberSummary> & { id: string; email?: string };
+  monthHistory: MemberSummary['monthHistory'];
+  transactions: Array<Partial<TransactionRecord> & { id: string }>;
+} | null> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return null;
+  const cleanRaw = String(rawMemberId || '').trim();
+  const memberId = sanitizeId(cleanRaw.startsWith('usr_') ? cleanRaw.slice(4) : cleanRaw);
+  if (!memberId) return null;
+
+  await fbUser.getIdToken(false).catch(() => {});
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  if (!isLegacy && !isValidCommitteeIdFormat(cid)) return null;
+
+  const memberRef = isLegacy
+    ? doc(db, 'members', memberId)
+    : doc(db, 'committees', cid, 'members', memberId);
+  const contribCol = isLegacy
+    ? collection(db, 'contributions')
+    : collection(db, 'committees', cid, 'contributions');
+  const txnCol = isLegacy
+    ? collection(db, 'transactions')
+    : collection(db, 'committees', cid, 'transactions');
+
+  const [memberSnap, contribSnap, txnSnap] = await Promise.all([
+    getDoc(memberRef).catch(() => null),
+    getDocs(query(contribCol, where('memberId', '==', memberId))).catch(() => null),
+    getDocs(query(txnCol, where('memberId', '==', memberId))).catch(() => null),
+  ]);
+
+  if (!memberSnap || !memberSnap.exists()) {
+    return null;
+  }
+
+  const mData = memberSnap.data() as Record<string, any>;
+  const monthlyAmount = Math.max(1, Number(mData.monthlyAmount || 500));
+  const rawPeriod = Number(mData.contributionPeriodMonths || 1);
+  const contributionPeriodMonths = ([1, 3, 6, 12].includes(rawPeriod) ? rawPeriod : 1) as 1 | 3 | 6 | 12;
+  const contributionFrequency = (['monthly', 'quarterly', 'half_yearly', 'yearly'].includes(
+    String(mData.contributionFrequency || '')
+  )
+    ? String(mData.contributionFrequency)
+    : contributionPeriodMonths === 12
+    ? 'yearly'
+    : contributionPeriodMonths === 6
+    ? 'half_yearly'
+    : contributionPeriodMonths === 3
+    ? 'quarterly'
+    : 'monthly') as MemberSummary['contributionFrequency'];
+
+  const monthHistory: MemberSummary['monthHistory'] = [];
+  if (contribSnap) {
+    for (const d of contribSnap.docs) {
+      const c = d.data() as Record<string, any>;
+      const mk = String(c.monthKey || '');
+      if (!/^\d{4}-\d{2}$/.test(mk)) continue;
+      const expected = Math.max(1, Number(c.expectedAmount || monthlyAmount));
+      const paid = Math.max(0, Number(c.paidAmount || 0));
+      const remaining = Math.max(0, Number(c.remainingAmount ?? Math.max(0, expected - paid)));
+      const st = (['paid', 'partial', 'unpaid', 'overdue'].includes(String(c.status))
+        ? String(c.status)
+        : paid >= expected
+        ? 'paid'
+        : paid > 0
+        ? 'partial'
+        : 'unpaid') as 'paid' | 'partial' | 'unpaid' | 'overdue';
+      monthHistory.push({
+        monthKey: mk,
+        expected,
+        paid,
+        remaining,
+        status: st === 'overdue' ? 'unpaid' : st,
+        dueStatus: st,
+        paidDate: c.paidDate ? String(c.paidDate) : undefined,
+        txnNumber: c.txnNumber ? String(c.txnNumber) : undefined,
+      });
+    }
+    monthHistory.sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+  }
+
+  const transactions: Array<Partial<TransactionRecord> & { id: string }> = [];
+  if (txnSnap) {
+    for (const d of txnSnap.docs) {
+      const t = d.data() as Record<string, any>;
+      transactions.push({
+        id: String(t.id || d.id),
+        txnNumber: String(t.txnNumber || d.id),
+        date: String(t.date || new Date().toISOString().slice(0, 10)),
+        createdAt: t.createdAt?.toDate ? t.createdAt.toDate().toISOString() : String(t.date || ''),
+        monthKey: String(t.monthKey || String(t.date || '').slice(0, 7)),
+        type: (t.type === 'expense' || t.type === 'transfer' || t.type === 'reversal' ? t.type : 'income') as TransactionRecord['type'],
+        category: String(t.category || 'Monthly Contribution'),
+        fundId: String(t.fundId || 'masjid_general'),
+        paymentMethod: (t.paymentMethod === 'UPI' || t.paymentMethod === 'Bank' ? t.paymentMethod : 'Cash') as TransactionRecord['paymentMethod'],
+        amount: Math.max(0, Number(t.amount || 0)),
+        partyName: String(t.partyName || mData.fullName || ''),
+        memberId,
+        description: String(t.description || ''),
+        status: (t.status === 'pending_approval' || t.status === 'rejected' ? t.status : 'approved') as TransactionRecord['status'],
+      });
+    }
+    transactions.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  }
+
+  const curMonth = new Date().toISOString().slice(0, 7);
+  const totalPaidFromHistory = monthHistory.reduce((s, h) => s + Number(h.paid || 0), 0);
+  const totalPaidFromTxns = transactions
+    .filter((t) => t.status === 'approved' && t.type === 'income')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+  const totalPaid = Math.max(Number(mData.totalPaid || 0), totalPaidFromHistory, totalPaidFromTxns);
+  const pendingMonths = monthHistory
+    .filter((h) => h.monthKey <= curMonth && Number(h.remaining || 0) > 0)
+    .map((h) => h.monthKey);
+  const outstandingFromHistory = monthHistory
+    .filter((h) => h.monthKey <= curMonth)
+    .reduce((s, h) => s + Math.max(0, Number(h.remaining || 0)), 0);
+  const outstandingAmount =
+    monthHistory.length > 0 ? outstandingFromHistory : Math.max(0, Number(mData.outstandingAmount || 0));
+
+  return {
+    member: {
+      id: memberId,
+      memberCode: String(mData.memberCode || `M-${memberId.slice(-4).toUpperCase()}`),
+      fullName: String(mData.fullName || 'Committee Member'),
+      phone: String(mData.phone || ''),
+      email: mData.email ? String(mData.email) : undefined,
+      village: String(mData.village || committee?.village || ''),
+      monthlyAmount,
+      contributionFrequency,
+      contributionPeriodMonths,
+      joiningDate: String(mData.joiningDate || new Date().toISOString().slice(0, 10)),
+      status: mData.status === 'inactive' ? 'inactive' : 'active',
+      totalPaid,
+      outstandingAmount,
+      pendingMonths,
+      pendingMonthsCount: pendingMonths.length,
+      monthHistory,
+    },
+    monthHistory,
+    transactions,
+  };
 }
 
 

@@ -2627,31 +2627,64 @@ app.post('/api/auth/firebase-login', async (req, res) => {
     }
     targetCommitteeId = c.committeeId;
   } else if (email === PRIMARY_OWNER_EMAIL && verifiedAccount.emailVerified) {
-    const restoredLegacy =
-      committeeBootstrap && normalizeCommitteeId(String(committeeBootstrap.storageCommitteeId || '')) === LEGACY_COMMITTEE_ID
-        ? tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap)
-        : null;
-    targetCommitteeId = restoredLegacy?.committeeId || activeLegacyCommittee?.committeeId || LEGACY_COMMITTEE_ID;
-  } else {
-    const ownedByUid = getCommitteeByOwnerUid(verifiedAccount.localId);
-    const ownedByEmail = ownedByUid || getCommitteeByOwnerEmail(email);
-    if (ownedByEmail) {
-      targetCommitteeId = ownedByEmail.committeeId;
-    } else {
-      let bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
-      if (!bootstrapped) {
-        const ownedCloud = await fetchOwnedCommitteesFromFirestoreRest(idToken, verifiedAccount.localId);
-        if (ownedCloud.length > 0) {
-          bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(ownedCloud[0]);
-        }
+    // Prefer any verified custom committee owned by this user in Firestore before falling back to legacy CMT-SGN-0001
+    const bootStorageCid = normalizeCommitteeId(String(committeeBootstrap?.storageCommitteeId || committeeBootstrap?.committeeId || ''));
+    let resolvedOwnerCommittee: ReturnType<typeof getCommitteeById> = null;
+    if (committeeBootstrap && bootStorageCid) {
+      resolvedOwnerCommittee = tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap);
+    }
+    if (!resolvedOwnerCommittee) {
+      const localOwned = getCommitteeByOwnerUid(verifiedAccount.localId);
+      if (localOwned && !localOwned.isLegacy) {
+        resolvedOwnerCommittee = localOwned;
       }
-      if (bootstrapped) {
-        targetCommitteeId = bootstrapped.committeeId;
-      } else {
-        const existingMemberCommittees = findLoginCommitteeIds(email);
-        if (existingMemberCommittees.length > 0) {
-          targetCommitteeId = existingMemberCommittees[0];
-        } else if (!shouldAutoProvision) {
+    }
+    if (!resolvedOwnerCommittee) {
+      const ownedCloud = await fetchOwnedCommitteesFromFirestoreRest(idToken, verifiedAccount.localId);
+      const preferredCloud =
+        ownedCloud.find(
+          (item) => normalizeCommitteeId(String(item.storageCommitteeId || item.committeeId || '')) !== LEGACY_COMMITTEE_ID
+        ) || ownedCloud[0];
+      if (preferredCloud) {
+        resolvedOwnerCommittee = tryBootstrapCommitteeFromFirestoreMeta(preferredCloud);
+      }
+    }
+    targetCommitteeId = resolvedOwnerCommittee?.committeeId || activeLegacyCommittee?.committeeId || LEGACY_COMMITTEE_ID;
+  } else {
+    // Prefer verified Firestore bootstrap metadata (when matching this user) or Firestore REST discovery
+    // over a stale local cache so Google Sign-In ALWAYS loads the user's real linked committee.
+    const bootOwnerUid = String(committeeBootstrap?.ownerUid || '').trim();
+    const bootOwnerEmail = String(committeeBootstrap?.ownerEmail || '').trim().toLowerCase();
+    const bootMatchesUser =
+      Boolean(committeeBootstrap) &&
+      ((bootOwnerUid && bootOwnerUid === verifiedAccount.localId) || (bootOwnerEmail && bootOwnerEmail === email));
+
+    let bootstrapped: ReturnType<typeof getCommitteeById> = bootMatchesUser
+      ? tryBootstrapCommitteeFromFirestoreMeta(committeeBootstrap)
+      : null;
+
+    if (!bootstrapped) {
+      const ownedByUid = getCommitteeByOwnerUid(verifiedAccount.localId);
+      const ownedByEmail = ownedByUid || getCommitteeByOwnerEmail(email);
+      if (ownedByEmail) {
+        bootstrapped = ownedByEmail;
+      }
+    }
+
+    if (!bootstrapped) {
+      const ownedCloud = await fetchOwnedCommitteesFromFirestoreRest(idToken, verifiedAccount.localId);
+      if (ownedCloud.length > 0) {
+        bootstrapped = tryBootstrapCommitteeFromFirestoreMeta(ownedCloud[0]);
+      }
+    }
+
+    if (bootstrapped) {
+      targetCommitteeId = bootstrapped.committeeId;
+    } else {
+      const existingMemberCommittees = findLoginCommitteeIds(email);
+      if (existingMemberCommittees.length > 0) {
+        targetCommitteeId = existingMemberCommittees[0];
+      } else if (!shouldAutoProvision) {
           // CRITICAL DATA SAFETY: Never silently create a brand-new empty committee when
           // Firebase Cloud committee discovery failed transiently on cold start / reconnect.
           res.status(503).json({
@@ -2679,7 +2712,6 @@ app.post('/api/auth/firebase-login', async (req, res) => {
           isNewOwnerCommittee = true;
         }
       }
-    }
   }
 
   const resolvedCommitteeRecord = getCommitteeById(targetCommitteeId);
@@ -3734,10 +3766,147 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
   });
 });
 
+/**
+ * Auto-upsert helper for Render ephemeral SQLite cache resets:
+ * If a member exists in Firebase Firestore (loaded on the frontend, e.g. mem_c2b33592e411)
+ * but local SQLite reset after Render sleep/restart, seamlessly upsert the member into SQLite
+ * using the verified Firestore fallback payload so edits, access changes, and contributions NEVER 404.
+ */
+function ensureMemberInLocalSqlite(
+  memberId: string,
+  committeeId: string,
+  fallback?: Record<string, any> | null
+): any | null {
+  const existing = db.prepare(`SELECT * FROM members WHERE id = ?`).get(memberId) as any;
+  if (existing) return existing;
+
+  if (!/^[a-zA-Z0-9._-]{2,80}$/.test(memberId)) return null;
+  const fb = fallback && typeof fallback === 'object' ? fallback : {};
+
+  const rawName = String(fb.fullName || fb.memberName || fb.partyName || '').trim();
+  const fullName = rawName.length >= 1 ? rawName.slice(0, 120) : `Member ${memberId.slice(-4).toUpperCase()}`;
+  const phone = String(fb.phone || '').trim().slice(0, 24);
+  const village = String(fb.village || '').trim().slice(0, 160);
+  const rawAmt = Number(fb.monthlyAmount || fb.amountPerMonth || getAppSettings().defaultMonthlyContribution || 500);
+  const monthlyAmount = Number.isFinite(rawAmt) && rawAmt >= 1 ? rawAmt : 500;
+  const freqNorm = normalizeContributionFrequency(fb.contributionFrequency, fb.contributionPeriodMonths);
+  const joiningDate =
+    typeof fb.joiningDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fb.joiningDate)
+      ? fb.joiningDate
+      : getTodayISO();
+  const status = fb.status === 'inactive' ? 'inactive' : 'active';
+
+  let memberCode = String(fb.memberCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 24);
+  if (!memberCode) {
+    memberCode = `M-${memberId.replace(/[^a-zA-Z0-9]/g, '').slice(-5).toUpperCase() || crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  }
+  if (db.prepare(`SELECT 1 FROM members WHERE UPPER(member_code) = UPPER(?)`).get(memberCode)) {
+    memberCode = `M-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  }
+
+  db.prepare(
+    `INSERT OR IGNORE INTO members (
+       id, member_code, full_name, phone, village, monthly_amount,
+       contribution_frequency, contribution_period_months, joining_date, status, is_demo
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+  ).run(
+    memberId,
+    memberCode,
+    fullName,
+    phone,
+    village,
+    monthlyAmount,
+    freqNorm.frequency,
+    freqNorm.periodMonths,
+    joiningDate,
+    status
+  );
+
+  const userId = `usr_${memberId}`;
+  const existingUser = db.prepare(`SELECT 1 FROM users WHERE id = ? OR member_id = ?`).get(userId, memberId);
+  if (!existingUser) {
+    let loginUsername = memberCode;
+    if (db.prepare(`SELECT 1 FROM users WHERE UPPER(username) = UPPER(?)`).get(loginUsername)) {
+      loginUsername = `${memberCode}_${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+    }
+    const passHash = bcrypt.hashSync('Member@123', 10);
+    db.prepare(
+      `INSERT OR IGNORE INTO users (
+         id, username, password_hash, full_name, role, member_id, phone,
+         is_active, account_status, joining_date, village, created_at
+       ) VALUES (?, ?, ?, ?, 'member', ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      userId,
+      loginUsername,
+      passHash,
+      fullName,
+      memberId,
+      phone,
+      status === 'active' ? 1 : 0,
+      status === 'active' ? 'active' : 'inactive',
+      joiningDate,
+      village,
+      new Date().toISOString()
+    );
+    syncUserLoginDirectory(committeeId, userId, loginUsername, '', 'member', phone);
+  }
+
+  // Restore any historical month rows passed from Firestore so dues stay accurate
+  if (Array.isArray(fb.monthHistory) && fb.monthHistory.length > 0) {
+    const now = new Date().toISOString();
+    const insContrib = db.prepare(
+      `INSERT OR IGNORE INTO contributions (id, member_id, month_key, expected_amount, paid_amount, due_date, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const mh of fb.monthHistory) {
+      const mk = String(mh?.monthKey || '');
+      if (!/^\d{4}-\d{2}$/.test(mk)) continue;
+      const exp = Math.max(1, Number(mh?.expected || monthlyAmount));
+      const paid = Math.max(0, Number(mh?.paid || 0));
+      const st = paid >= exp ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
+      insContrib.run(
+        `${memberId}_${mk}`,
+        memberId,
+        mk,
+        exp,
+        paid,
+        `${mk}-${String(DEFAULT_REMINDER_DAY).padStart(2, '0')}`,
+        st,
+        now,
+        now
+      );
+    }
+  }
+
+  syncContributionsDuesForAllMembers();
+  return db.prepare(`SELECT * FROM members WHERE id = ?`).get(memberId) as any;
+}
+
+// Sync a Firestore-loaded member into local SQLite (used when opening Profile, editing, or recording contributions after Render cache reset)
+app.post('/api/members/sync-from-firestore', requireAuth, requireAdmin, (req, res) => {
+  const rawMember = req.body?.member && typeof req.body.member === 'object' ? req.body.member : req.body || {};
+  const memberId = String(rawMember.id || req.body?.memberId || '').trim();
+  if (!/^[a-zA-Z0-9._-]{2,80}$/.test(memberId)) {
+    res.status(400).json({ error: 'Valid member ID is required.' });
+    return;
+  }
+  const row = ensureMemberInLocalSqlite(memberId, req.user!.committeeId, rawMember);
+  if (!row) {
+    res.status(400).json({ error: 'Unable to sync member record.' });
+    return;
+  }
+  const syncedMember = computeMembers(false).find((m) => m.id === memberId) || null;
+  res.json({ ok: true, memberId, member: syncedMember });
+});
+
 // Phase 2 RBAC: Only the Committee Owner may edit member profile/amount, suspend/deactivate, or reset passwords
 app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
+  const existing = ensureMemberInLocalSqlite(id, req.user!.committeeId, req.body?.memberFallback || req.body);
   if (!existing) {
     res.status(404).json({ error: 'Member not found.' });
     return;
@@ -3849,7 +4018,7 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
 app.post('/api/admin/members/:id/access', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const { isActive, resetPassword, reason } = req.body || {};
-  const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
+  const member = ensureMemberInLocalSqlite(id, req.user!.committeeId, req.body?.memberFallback || req.body);
   if (!member) {
     res.status(404).json({ error: 'Member not found.' });
     return;
@@ -3902,7 +4071,8 @@ app.delete('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const existing = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
   if (!existing) {
-    res.status(404).json({ error: 'Member not found.' });
+    broadcastUpdate('members');
+    res.json({ ok: true, mode: 'deleted', syncedFromCacheReset: true });
     return;
   }
 
@@ -3979,7 +4149,7 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
     date,
     notes,
   } = req.body || {};
-  const member = db.prepare(`SELECT * FROM members WHERE id = ?`).get(id) as any;
+  const member = ensureMemberInLocalSqlite(id, req.user!.committeeId, req.body?.memberFallback || req.body);
   if (!member) {
     res.status(404).json({ error: 'Member not found.' });
     return;
@@ -4052,7 +4222,13 @@ app.post('/api/members/:id/contributions', requireAuth, requireAdmin, (req, res)
   const targetFund = fundId || 'masjid_general';
   const bankId = method === 'Cash' ? null : SINGLE_BANK_ID;
 
-  const txnId = crypto.randomUUID();
+  const rawClientTxnId = typeof req.body?.clientRecordId === 'string' ? req.body.clientRecordId.trim() : '';
+  const validClientTxnId =
+    /^[a-zA-Z0-9_-]{6,64}$/.test(rawClientTxnId) &&
+    !db.prepare(`SELECT 1 FROM transactions WHERE id = ?`).get(rawClientTxnId)
+      ? rawClientTxnId
+      : '';
+  const txnId = validClientTxnId || crypto.randomUUID();
   const txnNumber = generateTxnNumber(payDate);
   const now = new Date().toISOString();
   const firstMonth = allocations[0].monthKey;
@@ -7037,9 +7213,75 @@ app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {
   res.status(201).json({ ok: true, account: serializeUserRow(created) });
 });
 
+/**
+ * Auto-upsert helper for Admin/Member accounts after a Render SQLite cache reset.
+ * Strictly prohibits creating an 'owner' role or assigning PRIMARY_OWNER_EMAIL.
+ */
+function ensureAccountInLocalSqlite(
+  accountId: string,
+  committeeId: string,
+  fallback?: Record<string, any> | null
+): any | null {
+  const existing = db.prepare(`SELECT * FROM users WHERE id = ?`).get(accountId) as any;
+  if (existing) return existing;
+
+  if (!/^[a-zA-Z0-9._-]{2,80}$/.test(accountId)) return null;
+  const fb = fallback && typeof fallback === 'object' ? fallback : {};
+  const rawRole = String(fb.role || 'committee_admin').trim();
+  const safeRole = ['admin_main', 'admin_secondary', 'committee_admin', 'member'].includes(rawRole)
+    ? rawRole
+    : 'committee_admin';
+
+  const rawUsername = String(fb.username || '').trim().slice(0, 40);
+  let cleanUsername = /^[a-zA-Z0-9._@-]{3,40}$/.test(rawUsername)
+    ? rawUsername
+    : `acct_${accountId.replace(/[^a-zA-Z0-9._-]/g, '').slice(-8) || crypto.randomBytes(3).toString('hex')}`;
+  if (db.prepare(`SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)`).get(cleanUsername)) {
+    cleanUsername = `${cleanUsername.slice(0, 30)}_${crypto.randomBytes(2).toString('hex')}`;
+  }
+
+  const cleanName = String(fb.fullName || cleanUsername).trim().slice(0, 120) || 'Committee User';
+  const cleanPhone = String(fb.phone || '').trim().slice(0, 24);
+  const rawEmail = String(fb.firebaseEmail || fb.email || '').trim().toLowerCase().slice(0, 200);
+  const cleanEmail = rawEmail && rawEmail !== PRIMARY_OWNER_EMAIL ? rawEmail : '';
+  const cleanStatus: AccountStatusType =
+    fb.accountStatus === 'suspended' ? 'suspended' : fb.accountStatus === 'inactive' ? 'inactive' : 'active';
+  const isActive = cleanStatus === 'active' ? 1 : 0;
+  const perms = parseAdminPermissions(fb.permissions, safeRole);
+  const passHash = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `INSERT OR IGNORE INTO users (
+       id, username, password_hash, full_name, role, member_id, phone,
+       two_factor_enabled, two_factor_secret, is_active, account_status,
+       firebase_email, permissions_json, owner_pin_hash, credentials_claimed, joining_date, village, created_at
+     ) VALUES (?, ?, ?, ?, ?, NULL, ?, 0, '123456', ?, ?, ?, ?, '', 1, ?, '', ?)`
+  ).run(
+    accountId,
+    cleanUsername,
+    passHash,
+    cleanName,
+    safeRole,
+    cleanPhone,
+    isActive,
+    cleanStatus,
+    cleanEmail,
+    JSON.stringify(perms),
+    getTodayISO(),
+    now
+  );
+
+  const inserted = db.prepare(`SELECT * FROM users WHERE id = ?`).get(accountId) as any;
+  if (inserted) {
+    syncUserLoginDirectory(committeeId, inserted.id, inserted.username, inserted.firebase_email || '', inserted.role, inserted.phone || '');
+  }
+  return inserted || null;
+}
+
 app.put('/api/owner/accounts/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
-  const target = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as any;
+  const target = ensureAccountInLocalSqlite(id, req.user!.committeeId, req.body?.accountFallback || req.body);
   if (!target) {
     res.status(404).json({ error: 'Account not found.' });
     return;
@@ -7199,7 +7441,7 @@ app.patch('/api/owner/accounts/:id/status', requireAuth, requireOwner, (req, res
     return;
   }
 
-  const target = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as any;
+  const target = ensureAccountInLocalSqlite(id, req.user!.committeeId, req.body?.accountFallback || req.body);
   if (!target) {
     res.status(404).json({ error: 'Account not found.' });
     return;

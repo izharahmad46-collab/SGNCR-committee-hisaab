@@ -35,6 +35,7 @@ import {
   registerCloudCommitHook,
   registerPreFlightCloudSaveHook,
   setAuthToken,
+  subscribeToApiMutations,
   subscribeToLiveUpdates,
   subscribeToServerRestart,
 } from './lib/api';
@@ -61,6 +62,7 @@ import {
   loadCommitteeSnapshotCache,
   loadLatestCommitteeSnapshotFromFirestore,
   preCommitMutationToFirestore,
+  recoverCommitteesFromFirestore,
   registerCommitteeInFirestore,
   saveLastCommitteeMetaForUid,
   selectPrimaryCommitteeForOwner,
@@ -236,6 +238,7 @@ export default function App() {
   const userRef = useRef<AuthUser | null>(null);
   const committeeRef = useRef<CommitteeProfile | null>(null);
   const firebaseUserRef = useRef<FirebaseUser | null>(null);
+  const membersRef = useRef<MemberSummary[]>([]);
   const initialDataLoadedRef = useRef<boolean>(false);
   const cloudHydrationStateRef = useRef<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const remoteHydrateTimerRef = useRef<number | null>(null);
@@ -251,6 +254,10 @@ export default function App() {
   useEffect(() => {
     firebaseUserRef.current = firebaseUser;
   }, [firebaseUser]);
+
+  useEffect(() => {
+    membersRef.current = members;
+  }, [members]);
 
   useEffect(() => {
     initialDataLoadedRef.current = initialDataLoaded;
@@ -474,6 +481,28 @@ export default function App() {
       const picked = selectPrimaryCommitteeForOwner(ownedCommittees, cachedMeta?.committeeId);
       if (picked) {
         selectedBootstrap = picked;
+      } else {
+        const recoveredMatches = await recoverCommitteesFromFirestore(fbUser);
+        const firstMatch = recoveredMatches[0];
+        if (firstMatch && firstMatch.committeeId) {
+          selectedBootstrap = {
+            committeeId: firstMatch.committeeId,
+            storageCommitteeId: firstMatch.storageCommitteeId || firstMatch.committeeId,
+            committeeName: firstMatch.committeeName || 'Committee Workspace',
+            village: firstMatch.village || '',
+            address: firstMatch.village || '',
+            logoUrl: '/assets/amanat-logo.png',
+            ownerUniqueId: firstMatch.loginId || fbUser.email || '',
+            ownerName: firstMatch.fullName || fbUser.displayName || 'Committee Owner',
+            ownerMobile: '',
+            ownerEmail: fbUser.email || null,
+            ownerUid: fbUser.uid,
+            isLegacy: firstMatch.storageCommitteeId === 'CMT-SGN-0001',
+            status: 'active',
+            createdAt: '',
+            updatedAt: '',
+          };
+        }
       }
     } catch {
       // Fall back safely to cached metadata if available; NEVER auto-provision a new empty committee on recovery
@@ -490,6 +519,7 @@ export default function App() {
       skipAuth: true,
       body: {
         idToken,
+        committeeId: selectedBootstrap?.committeeId || undefined,
         committeeBootstrap: selectedBootstrap,
         // CRITICAL DATA SAFETY: Silent session recovery on startup / 401 / Render restart MUST NEVER
         // auto-create a brand-new empty committee if local SQLite was wiped.
@@ -1099,10 +1129,67 @@ export default function App() {
       }
       if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return null;
       const activeCommittee = committeeRef.current;
-      return preCommitMutationToFirestore(activeCommittee, evt, activeFbUser, {
-        id: currentUser.id,
-        fullName: currentUser.fullName,
-      });
+      return preCommitMutationToFirestore(
+        activeCommittee,
+        evt,
+        activeFbUser,
+        {
+          id: currentUser.id,
+          fullName: currentUser.fullName,
+        },
+        { members: membersRef.current }
+      );
+    });
+
+    // Immediate UI update whenever a direct Firestore save bypassed a backend 404/5xx cache reset
+    const unsubDirectFallback = subscribeToApiMutations((evt) => {
+      if (!evt.response?.savedDirectlyToFirestore) return;
+      setFirestoreWriteError(null);
+      const deletedId = evt.response.deletedMemberId ? String(evt.response.deletedMemberId) : '';
+      if (deletedId) {
+        setMembers((prev) => prev.filter((m) => m.id !== deletedId));
+      }
+      if (evt.response.member && typeof evt.response.member === 'object' && evt.response.member.id) {
+        const nextMember = evt.response.member as MemberSummary;
+        setMembers((prev) => {
+          const idx = prev.findIndex((m) => m.id === nextMember.id);
+          if (idx === -1) return [nextMember, ...prev];
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], ...nextMember };
+          return copy;
+        });
+      }
+      if (evt.response.transaction && typeof evt.response.transaction === 'object' && evt.response.transaction.id) {
+        const nextTxn = evt.response.transaction as TransactionRecord;
+        setTransactions((prev) => {
+          if (prev.some((t) => t.id === nextTxn.id)) return prev;
+          return [nextTxn, ...prev];
+        });
+        const amt = Number(nextTxn.amount || 0);
+        if (amt > 0 && nextTxn.type === 'income') {
+          const curMonth = new Date().toISOString().slice(0, 7);
+          const isCash = nextTxn.paymentMethod === 'Cash';
+          setSummary((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  totalBalance: Number(prev.totalBalance || 0) + amt,
+                  totalCashBalance: isCash ? Number(prev.totalCashBalance || 0) + amt : Number(prev.totalCashBalance || 0),
+                  totalBankBalance: !isCash ? Number(prev.totalBankBalance || 0) + amt : Number(prev.totalBankBalance || 0),
+                  monthlyIncome:
+                    nextTxn.monthKey === curMonth
+                      ? Number(prev.monthlyIncome || 0) + amt
+                      : Number(prev.monthlyIncome || 0),
+                  monthlyContributionsReceived:
+                    nextTxn.monthKey === curMonth
+                      ? Number(prev.monthlyContributionsReceived || 0) + amt
+                      : Number(prev.monthlyContributionsReceived || 0),
+                  totalContributionsReceived: Number(prev.totalContributionsReceived || 0) + amt,
+                }
+              : prev
+          );
+        }
+      }
     });
 
     const unregister = registerCloudCommitHook(async (evt) => {
@@ -1209,6 +1296,7 @@ export default function App() {
 
     return () => {
       unregisterPreFlight();
+      unsubDirectFallback();
       unregister();
     };
   }, [user, lang, showToast]);
@@ -2363,6 +2451,10 @@ export default function App() {
           {activeTab === 'profile' && (
             <UserProfileView
               user={user}
+              fallbackMember={members.find((m) => m.id === user.memberId || m.userId === user.id) || null}
+              committee={committee}
+              transactions={transactions}
+              funds={funds}
               lang={lang}
               numeralSystem={numerals}
               onProfileUpdated={async () => {
@@ -2410,6 +2502,8 @@ export default function App() {
               members={members}
               funds={funds}
               bankAccounts={bankAccounts}
+              committee={committee}
+              transactions={transactions}
               initialFilter={subContext}
               onRefresh={loadAllData}
               onNotify={showToast}

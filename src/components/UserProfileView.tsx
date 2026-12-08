@@ -12,6 +12,7 @@ import {
   Landmark,
   Loader2,
   Lock,
+  Mail,
   MapPin,
   Phone,
   PhoneCall,
@@ -27,6 +28,10 @@ import {
 import { apiRequest } from '../lib/api';
 import { callingClient } from '../lib/callingClient';
 import {
+  buildMemberFallbackPayload,
+  fetchMemberProfileFromFirestore,
+} from '../lib/firestoreSync';
+import {
   APP_MAIN_NAME,
   APP_MAIN_NAME_UR,
   COMMITTEE_LOGO_URL,
@@ -34,17 +39,30 @@ import {
   formatMonthKey,
 } from '../i18n/translations';
 import {
+  CONTRIBUTION_PERIOD_OPTIONS,
+  isAdminRole,
   isOwnerRole,
   type AuthUser,
+  type CommitteeProfile,
+  type ContributionPeriodMonths,
+  type FundSummary,
   type Language,
+  type MemberSummary,
   type NumeralSystem,
+  type TransactionRecord,
   type UserActivityData,
   type UserProfileData,
+  type UserProfileLinkedFund,
+  type UserProfileTransaction,
 } from '../types';
 
 interface Props {
   user: AuthUser;
   targetUserId?: string;
+  fallbackMember?: MemberSummary | null;
+  committee?: CommitteeProfile | null;
+  transactions?: TransactionRecord[];
+  funds?: FundSummary[];
   lang: Language;
   numeralSystem: NumeralSystem;
   onProfileUpdated?: () => void;
@@ -81,9 +99,196 @@ function resizeImageToBase64(file: File, maxDim = 320): Promise<string> {
   });
 }
 
+function buildProfileFromMemberSources(params: {
+  memberId: string;
+  loadedMember?: MemberSummary | null;
+  firestoreData?: Awaited<ReturnType<typeof fetchMemberProfileFromFirestore>> | null;
+  allTransactions?: TransactionRecord[];
+  funds?: FundSummary[];
+  committee?: CommitteeProfile | null;
+  viewer: AuthUser;
+}): UserProfileData | null {
+  const { memberId, loadedMember, firestoreData, allTransactions = [], funds = [], committee, viewer } = params;
+  const fsMember = firestoreData?.member || null;
+  if (!loadedMember && !fsMember) return null;
+
+  const id = loadedMember?.id || fsMember?.id || memberId;
+  const memberCode = loadedMember?.memberCode || fsMember?.memberCode || `M-${id.slice(-4).toUpperCase()}`;
+  const fullName = loadedMember?.fullName || fsMember?.fullName || 'Committee Member';
+  const phone = loadedMember?.phone || fsMember?.phone || '';
+  const email = fsMember?.email || '';
+  const village = loadedMember?.village || fsMember?.village || committee?.village || '';
+  const joiningDate = loadedMember?.joiningDate || fsMember?.joiningDate || new Date().toISOString().slice(0, 10);
+  const monthlyAmount = Number(loadedMember?.monthlyAmount || fsMember?.monthlyAmount || 500);
+  const periodMonths = ([1, 3, 6, 12].includes(
+    Number(loadedMember?.contributionPeriodMonths || fsMember?.contributionPeriodMonths || 1)
+  )
+    ? Number(loadedMember?.contributionPeriodMonths || fsMember?.contributionPeriodMonths || 1)
+    : 1) as ContributionPeriodMonths;
+  const contributionFrequency =
+    loadedMember?.contributionFrequency ||
+    fsMember?.contributionFrequency ||
+    (periodMonths === 12 ? 'yearly' : periodMonths === 6 ? 'half_yearly' : periodMonths === 3 ? 'quarterly' : 'monthly');
+  const status = (loadedMember?.status || fsMember?.status) === 'inactive' ? 'inactive' : 'active';
+
+  // Merge monthHistory from loadedMember & Firestore (preferring entries with paid amounts)
+  const historyMap = new Map<string, MemberSummary['monthHistory'][number]>();
+  for (const mh of loadedMember?.monthHistory || []) {
+    historyMap.set(mh.monthKey, mh);
+  }
+  for (const mh of firestoreData?.monthHistory || []) {
+    const prev = historyMap.get(mh.monthKey);
+    if (!prev || Number(mh.paid || 0) >= Number(prev.paid || 0)) {
+      historyMap.set(mh.monthKey, mh);
+    }
+  }
+  const monthHistory = Array.from(historyMap.values()).sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+
+  // Merge transactions linked to this member from both loaded state & Firestore
+  const fundNameMap = new Map<string, string>();
+  for (const f of funds) {
+    fundNameMap.set(f.id, f.nameEn || f.id);
+  }
+  const txnMap = new Map<string, Partial<TransactionRecord> & { id: string }>();
+  for (const t of allTransactions) {
+    if (t.memberId === id || (memberCode && String(t.partyName || '').includes(`(${memberCode})`))) {
+      txnMap.set(t.id, t);
+    }
+  }
+  for (const t of firestoreData?.transactions || []) {
+    if (t.id) txnMap.set(t.id, t);
+  }
+
+  const chrono = Array.from(txnMap.values())
+    .filter((t) => t.status !== 'rejected')
+    .sort((a, b) => {
+      const da = String(a.date || '');
+      const db = String(b.date || '');
+      if (da !== db) return da < db ? -1 : 1;
+      return String(a.createdAt || '') < String(b.createdAt || '') ? -1 : 1;
+    });
+
+  let running = 0;
+  let totalDepositFromTxns = 0;
+  let totalPaymentFromTxns = 0;
+  const linkedFundMap = new Map<string, UserProfileLinkedFund>();
+
+  const profileTxns: UserProfileTransaction[] = chrono.map((t) => {
+    const amount = Math.max(0, Number(t.amount || 0));
+    const txType: 'deposit' | 'payment' | 'reversal' =
+      t.type === 'reversal' ? 'reversal' : t.type === 'expense' ? 'payment' : 'deposit';
+    const fundId = String(t.fundId || 'masjid_general');
+    const fundName = fundNameMap.get(fundId) || fundId;
+    const isApproved = !t.status || t.status === 'approved';
+    if (isApproved) {
+      if (txType === 'deposit') {
+        running += amount;
+        totalDepositFromTxns += amount;
+      } else if (txType === 'payment') {
+        running -= amount;
+        totalPaymentFromTxns += amount;
+      }
+      const existingFund = linkedFundMap.get(fundId) || {
+        fundId,
+        fundName,
+        totalDeposit: 0,
+        totalPayment: 0,
+        count: 0,
+      };
+      if (txType === 'deposit') existingFund.totalDeposit += amount;
+      if (txType === 'payment') existingFund.totalPayment += amount;
+      existingFund.count += 1;
+      linkedFundMap.set(fundId, existingFund);
+    }
+    return {
+      id: t.id,
+      date: String(t.date || joiningDate),
+      createdAt: String(t.createdAt || t.date || ''),
+      txnNumber: String(t.txnNumber || t.id),
+      type: txType,
+      category: String(t.category || 'Monthly Contribution'),
+      fundId,
+      fundName,
+      paymentMethod: String(t.paymentMethod || 'Cash'),
+      amount,
+      description: String(t.description || ''),
+      status: String(t.status || 'approved'),
+      source: 'ledger',
+      runningBalance: running,
+    };
+  });
+
+  const curMonth = new Date().toISOString().slice(0, 7);
+  const totalPaidHistory = monthHistory.reduce((s, h) => s + Number(h.paid || 0), 0);
+  const totalDeposit = Math.max(
+    totalDepositFromTxns,
+    totalPaidHistory,
+    Number(loadedMember?.totalPaid || 0),
+    Number(fsMember?.totalPaid || 0)
+  );
+  const totalExpected =
+    monthHistory.length > 0
+      ? monthHistory.filter((h) => h.monthKey <= curMonth).reduce((s, h) => s + Number(h.expected || monthlyAmount), 0)
+      : Number(loadedMember?.totalExpected || 0);
+  const pendingMonths =
+    monthHistory.length > 0
+      ? monthHistory.filter((h) => h.monthKey <= curMonth && Number(h.remaining || 0) > 0).map((h) => h.monthKey)
+      : loadedMember?.pendingMonths || fsMember?.pendingMonths || [];
+  const outstandingDues =
+    monthHistory.length > 0
+      ? monthHistory.filter((h) => h.monthKey <= curMonth).reduce((s, h) => s + Math.max(0, Number(h.remaining || 0)), 0)
+      : Number(loadedMember?.outstandingAmount ?? fsMember?.outstandingAmount ?? 0);
+
+  return {
+    userId: loadedMember?.userId || `usr_${id}`,
+    username: memberCode,
+    fullName,
+    role: loadedMember?.userRole || 'member',
+    roleLabel: loadedMember?.userRole === 'owner' ? 'Owner' : loadedMember?.userRole && loadedMember.userRole !== 'member' ? 'Admin' : 'Member',
+    phone,
+    email,
+    profilePhotoUrl: '',
+    village,
+    joiningDate,
+    accountStatus: status === 'inactive' ? 'inactive' : 'active',
+    isActive: status === 'active',
+    memberId: id,
+    memberCode,
+    monthlyAmount,
+    contributionFrequency,
+    contributionPeriodMonths: periodMonths,
+    createdAt: joiningDate,
+    committee: {
+      committeeId: committee?.committeeId || viewer.committeeId || 'CMT-SGN-0001',
+      committeeName: committee?.committeeName || 'Committee Workspace',
+      village: committee?.village || village,
+      address: committee?.address || '',
+      logoUrl: committee?.logoUrl || COMMITTEE_LOGO_URL,
+    },
+    allowMemberPhotoChange: false,
+    canEditPhoto: isOwnerRole(viewer.role),
+    financialSummary: {
+      totalDeposit,
+      totalPayment: totalPaymentFromTxns,
+      currentBalance: totalDeposit - totalPaymentFromTxns,
+      totalExpected,
+      outstandingDues,
+      pendingMonthsCount: pendingMonths.length,
+      pendingMonths,
+      linkedFunds: Array.from(linkedFundMap.values()).sort((a, b) => b.totalDeposit - a.totalDeposit),
+    },
+    monthHistory,
+    transactions: profileTxns.reverse(),
+  };
+}
+
 export const UserProfileView: React.FC<Props> = ({
   user,
   targetUserId,
+  fallbackMember = null,
+  committee = null,
+  transactions = [],
+  funds = [],
   lang,
   numeralSystem,
   onProfileUpdated,
@@ -92,6 +297,7 @@ export const UserProfileView: React.FC<Props> = ({
 }) => {
   const isViewingSelf = !targetUserId || targetUserId === user.id || (Boolean(user.memberId) && targetUserId === user.memberId);
   const viewerIsOwner = isOwnerRole(user.role);
+  const viewerIsAdmin = isAdminRole(user.role);
 
   const [profile, setProfile] = useState<UserProfileData | null>(null);
   const [activity, setActivity] = useState<UserActivityData | null>(null);
@@ -119,6 +325,7 @@ export const UserProfileView: React.FC<Props> = ({
   const loadProfile = async () => {
     setLoading(true);
     setError(null);
+    const lookupId = String(fallbackMember?.id || targetUserId || user.memberId || user.id || '').trim();
     try {
       const endpoint = isViewingSelf
         ? '/api/profiles/me'
@@ -127,7 +334,59 @@ export const UserProfileView: React.FC<Props> = ({
       setProfile(res.profile);
       setEditPhone(res.profile.phone || '');
     } catch (err: any) {
-      setError(err?.message || 'Failed to load profile.');
+      // Never bypass genuine 403 privacy isolation blocks
+      if (err?.status === 403) {
+        setError(err?.message || 'Forbidden: You do not have permission to view this profile.');
+        setLoading(false);
+        return;
+      }
+
+      // Build profile directly from loaded member record + Firebase Cloud Firestore
+      // so clicking "Profile" NEVER fails with "User profile not found in your committee."
+      const firestoreData = lookupId
+        ? await fetchMemberProfileFromFirestore(committee, lookupId).catch(() => null)
+        : null;
+
+      const built = buildProfileFromMemberSources({
+        memberId: lookupId,
+        loadedMember: fallbackMember,
+        firestoreData,
+        allTransactions: transactions,
+        funds,
+        committee,
+        viewer: user,
+      });
+
+      if (built) {
+        setProfile(built);
+        setEditPhone(built.phone || '');
+        setError(null);
+
+        // Auto-sync missing member into backend SQLite in the background (Admin/Owner only)
+        if (viewerIsAdmin && built.memberId) {
+          const syncPayload = buildMemberFallbackPayload({
+            ...(fallbackMember || ({} as MemberSummary)),
+            id: built.memberId,
+            memberCode: built.memberCode,
+            fullName: built.fullName,
+            phone: built.phone,
+            village: built.village,
+            monthlyAmount: built.monthlyAmount,
+            contributionFrequency: built.contributionFrequency,
+            contributionPeriodMonths: built.contributionPeriodMonths,
+            joiningDate: built.joiningDate,
+            status: built.accountStatus === 'inactive' ? 'inactive' : 'active',
+            monthHistory: built.monthHistory,
+          });
+          void apiRequest('/api/members/sync-from-firestore', {
+            method: 'POST',
+            skipCloudCommit: true,
+            body: { member: syncPayload },
+          }).catch(() => {});
+        }
+      } else {
+        setError(err?.message || 'Failed to load profile.');
+      }
     } finally {
       setLoading(false);
     }
@@ -432,6 +691,12 @@ export const UserProfileView: React.FC<Props> = ({
                   <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span className="tabular-nums">{profile.phone || 'Not set'}</span>
                 </div>
+                {profile.email && (
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="truncate">{profile.email}</span>
+                  </div>
+                )}
                 <div className="flex items-center gap-1.5">
                   <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span className="truncate">{profile.village || profile.committee.village || '—'}</span>
@@ -440,6 +705,20 @@ export const UserProfileView: React.FC<Props> = ({
                   <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span>Joined: {profile.joiningDate || '—'}</span>
                 </div>
+                {profile.monthlyAmount > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <Wallet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>
+                      {(CONTRIBUTION_PERIOD_OPTIONS.find(
+                        (o) => o.months === (profile.contributionPeriodMonths || 1)
+                      ) || CONTRIBUTION_PERIOD_OPTIONS[0]).shortLabel}{' '}
+                      ·{' '}
+                      <strong className="font-data text-slate-800 dark:text-slate-100">
+                        {formatINR(profile.monthlyAmount * (profile.contributionPeriodMonths || 1), numeralSystem)}
+                      </strong>
+                    </span>
+                  </div>
+                )}
                 <div className="flex items-center gap-1.5 sm:col-span-2 lg:col-span-3">
                   <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span className="truncate font-medium text-slate-800 dark:text-slate-200">

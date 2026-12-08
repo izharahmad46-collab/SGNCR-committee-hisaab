@@ -36,6 +36,11 @@ import {
 import { formatINR, formatMonthKey, t, toDisplayDigits } from '../i18n/translations';
 import { PendingSignupsPanel } from './PendingSignupsPanel';
 import { UserProfileView } from './UserProfileView';
+import {
+  buildMemberFallbackPayload,
+  fetchMemberProfileFromFirestore,
+} from '../lib/firestoreSync';
+import type { CommitteeProfile, TransactionRecord } from '../types';
 
 interface MembersViewProps {
   user: AuthUser;
@@ -44,6 +49,8 @@ interface MembersViewProps {
   members: MemberSummary[];
   funds: FundSummary[];
   bankAccounts: BankAccountRecord[];
+  committee?: CommitteeProfile | null;
+  transactions?: TransactionRecord[];
   initialFilter?: string;
   onRefresh: () => void;
   onNotify: (msg: string, type?: 'success' | 'error') => void;
@@ -73,6 +80,8 @@ export const MembersView: React.FC<MembersViewProps> = ({
   members,
   funds,
   bankAccounts,
+  committee = null,
+  transactions = [],
   initialFilter,
   onRefresh,
   onNotify,
@@ -311,11 +320,36 @@ export const MembersView: React.FC<MembersViewProps> = ({
     }
   }
 
+  async function ensureMemberSyncedBeforeMutation(member: MemberSummary): Promise<Record<string, any> | undefined> {
+    // Sync latest member record from Firestore first so backend SQLite never returns "Member not found."
+    const fsData = await fetchMemberProfileFromFirestore(committee, member.id).catch(() => null);
+    const merged: MemberSummary = fsData?.member
+      ? {
+          ...member,
+          ...fsData.member,
+          monthHistory:
+            fsData.monthHistory && fsData.monthHistory.length > member.monthHistory.length
+              ? fsData.monthHistory
+              : member.monthHistory,
+        }
+      : member;
+    const memberFallback = buildMemberFallbackPayload(merged);
+    if (memberFallback) {
+      await apiRequest('/api/members/sync-from-firestore', {
+        method: 'POST',
+        skipCloudCommit: true,
+        body: { member: memberFallback },
+      }).catch(() => {});
+    }
+    return memberFallback;
+  }
+
   async function handleUpdateMember(e: React.FormEvent) {
     e.preventDefault();
     if (!editMember) return;
     setSubmitting(true);
     try {
+      const memberFallback = await ensureMemberSyncedBeforeMutation(editMember);
       const periodOpt = getPeriodOptionByFrequency(formFrequency);
       await apiRequest(`/api/members/${editMember.id}`, {
         method: 'PUT',
@@ -328,6 +362,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
           contributionPeriodMonths: periodOpt.months,
           joiningDate: formJoinDate,
           status: formStatus,
+          memberFallback,
         },
       });
       setEditMember(null);
@@ -365,6 +400,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
     }
     setSubmitting(true);
     try {
+      const memberFallback = await ensureMemberSyncedBeforeMutation(collectMember);
       const periodOpt = getPeriodOptionByMonths(collectPeriodMonths);
       const res = await apiRequest<{ txnNumber: string; totalAmount: number; periodLabel?: string }>(
         `/api/members/${collectMember.id}/contributions`,
@@ -380,6 +416,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
             fundId: payFundId,
             date: payDate,
             notes: payNotes,
+            memberFallback,
           },
         }
       );
@@ -973,6 +1010,17 @@ export const MembersView: React.FC<MembersViewProps> = ({
             <UserProfileView
               user={user}
               targetUserId={profileTargetUserId}
+              fallbackMember={
+                members.find(
+                  (m) =>
+                    m.id === profileTargetUserId ||
+                    m.userId === profileTargetUserId ||
+                    `usr_${m.id}` === profileTargetUserId
+                ) || null
+              }
+              committee={committee}
+              transactions={transactions}
+              funds={funds}
               lang={lang}
               numeralSystem={numerals}
               onProfileUpdated={onRefresh}
