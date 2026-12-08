@@ -37,7 +37,6 @@ import {
 import { apiRequest, downloadAppSourceZip } from '../lib/api';
 import {
   syncBankUpiToFirestore,
-  syncFundToFirestore,
   syncSettingsToFirestore,
 } from '../lib/firestoreSync';
 import {
@@ -196,6 +195,7 @@ export function AdminControlPanelView({
     nameHi: '',
     nameUr: '',
     scope: 'general' as 'masjid' | 'madrasa' | 'restricted' | 'general',
+    openingBalance: '0',
     description: '',
     isRestricted: false,
     restrictedRule: '',
@@ -206,11 +206,13 @@ export function AdminControlPanelView({
     nameHi: '',
     nameUr: '',
     scope: 'general' as 'masjid' | 'madrasa' | 'restricted' | 'general',
+    openingBalance: '0',
     description: '',
     isRestricted: false,
     restrictedRule: '',
     isActive: true,
   });
+  const [deleteConfirmFund, setDeleteConfirmFund] = useState<FundSummary | null>(null);
 
   // Income / Expense Control state
   const [quickTxnModal, setQuickTxnModal] = useState<{ type: 'income' | 'expense'; fundId: string } | null>(null);
@@ -585,14 +587,14 @@ export function AdminControlPanelView({
     e.preventDefault();
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ ok: boolean; fund: FundSummary }>('/api/funds', {
+      await apiRequest<{ ok: boolean; fund: FundSummary }>('/api/funds', {
         method: 'POST',
-        body: newFund,
+        body: {
+          ...newFund,
+          openingBalance: Number(newFund.openingBalance || 0),
+        },
       });
-      if (res.fund) {
-        void syncFundToFirestore(res.fund).catch(() => {});
-      }
-      onNotify(`New fund "${newFund.nameEn}" created safely (₹0 opening balance to keep reconciliation balanced).`);
+      onNotify(`New fund "${newFund.nameEn}" added and saved permanently.`);
       setShowAddFund(false);
       setNewFund({
         code: '',
@@ -600,6 +602,7 @@ export function AdminControlPanelView({
         nameHi: '',
         nameUr: '',
         scope: 'general',
+        openingBalance: '0',
         description: '',
         isRestricted: false,
         restrictedRule: '',
@@ -618,14 +621,14 @@ export function AdminControlPanelView({
     if (!editingFund) return;
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ ok: boolean; fund: FundSummary }>(`/api/funds/${editingFund.id}`, {
+      await apiRequest<{ ok: boolean; fund: FundSummary }>(`/api/funds/${editingFund.id}`, {
         method: 'PUT',
-        body: editFundForm,
+        body: {
+          ...editFundForm,
+          openingBalance: Number(editFundForm.openingBalance || 0),
+        },
       });
-      if (res.fund) {
-        void syncFundToFirestore(res.fund).catch(() => {});
-      }
-      onNotify(`Fund "${editFundForm.nameEn}" updated.`);
+      onNotify(`Fund "${editFundForm.nameEn}" updated and saved permanently.`);
       setEditingFund(null);
       await onRefresh();
       await loadAdminOverviewAndRoles();
@@ -639,18 +642,33 @@ export function AdminControlPanelView({
   async function handleToggleFundActive(f: FundSummary) {
     const nextActive = f.isActive === false;
     try {
-      const res = await apiRequest<{ ok: boolean; fund: FundSummary }>(`/api/funds/${f.id}`, {
+      await apiRequest<{ ok: boolean; fund: FundSummary }>(`/api/funds/${f.id}`, {
         method: 'PUT',
         body: { isActive: nextActive },
       });
-      if (res.fund) {
-        void syncFundToFirestore(res.fund).catch(() => {});
-      }
       onNotify(`Fund "${f.nameEn}" marked ${nextActive ? 'ACTIVE' : 'INACTIVE'}.`);
       await onRefresh();
       await loadAdminOverviewAndRoles();
     } catch (err: any) {
       onNotify(err?.message || 'Failed to toggle fund status.', 'error');
+    }
+  }
+
+  async function handleDeleteFund() {
+    if (!deleteConfirmFund) return;
+    setSubmitting(true);
+    try {
+      await apiRequest(`/api/funds/${deleteConfirmFund.id}`, {
+        method: 'DELETE',
+      });
+      onNotify(`Fund "${getFundLabel(deleteConfirmFund, lang)}" deleted permanently.`);
+      setDeleteConfirmFund(null);
+      await onRefresh();
+      await loadAdminOverviewAndRoles();
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to delete fund.', 'error');
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -1477,7 +1495,7 @@ export function AdminControlPanelView({
               className="min-h-[42px] px-4 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
             >
               <Plus className="w-4 h-4" />
-              Create New Fund
+              Add New Fund
             </button>
           </div>
 
@@ -1588,7 +1606,8 @@ export function AdminControlPanelView({
                         nameHi: f.nameHi || '',
                         nameUr: f.nameUr || '',
                         scope: f.scope,
-                        description: f.description || '',
+                        openingBalance: String(Number(f.openingBalance || 0)),
+                        description: f.description || f.restrictedRule || '',
                         isRestricted: f.isRestricted,
                         restrictedRule: f.restrictedRule || '',
                         isActive: f.isActive !== false,
@@ -1604,6 +1623,13 @@ export function AdminControlPanelView({
                     className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-amber-50 dark:hover:bg-amber-950/30"
                   >
                     <Power className="w-3.5 h-3.5" /> {f.isActive === false ? 'Activate' : 'Deactivate'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteConfirmFund(f)}
+                    className="px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 text-xs font-semibold inline-flex items-center gap-1 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Delete
                   </button>
                 </div>
               </div>
@@ -2963,19 +2989,40 @@ export function AdminControlPanelView({
         </ModalShell>
       )}
 
-      {/* Create New Fund Modal */}
+      {/* Add New Fund Modal */}
       {showAddFund && (
-        <ModalShell title="Create New Virtual Fund" onClose={() => setShowAddFund(false)}>
+        <ModalShell title="Add New Fund" onClose={() => setShowAddFund(false)}>
           <form onSubmit={handleCreateFund} className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-semibold mb-1">Fund Code * (e.g. CONSTRUCT)</label>
+                <label className="block text-xs font-semibold mb-1">Fund Name (English) *</label>
                 <input
                   type="text"
                   required
+                  value={newFund.nameEn}
+                  onChange={(e) => setNewFund({ ...newFund, nameEn: e.target.value })}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Fund Code (Optional)</label>
+                <input
+                  type="text"
                   value={newFund.code}
                   onChange={(e) => setNewFund({ ...newFund, code: e.target.value.toUpperCase() })}
+                  placeholder="Auto-generated if blank"
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-data uppercase"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Opening Amount (₹)</label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={newFund.openingBalance}
+                  onChange={(e) => setNewFund({ ...newFund, openingBalance: e.target.value })}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-data"
                 />
               </div>
               <div>
@@ -2992,21 +3039,20 @@ export function AdminControlPanelView({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold mb-1">Fund Name (English) *</label>
-                <input
-                  type="text"
-                  required
-                  value={newFund.nameEn}
-                  onChange={(e) => setNewFund({ ...newFund, nameEn: e.target.value })}
-                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
-                />
-              </div>
-              <div>
                 <label className="block text-xs font-semibold mb-1">Fund Name (Hindi)</label>
                 <input
                   type="text"
                   value={newFund.nameHi}
                   onChange={(e) => setNewFund({ ...newFund, nameHi: e.target.value })}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Fund Name (Urdu)</label>
+                <input
+                  type="text"
+                  value={newFund.nameUr}
+                  onChange={(e) => setNewFund({ ...newFund, nameUr: e.target.value })}
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
                 />
               </div>
@@ -3042,7 +3088,7 @@ export function AdminControlPanelView({
                 Cancel
               </button>
               <button type="submit" disabled={submitting} className="px-4 py-2 rounded-xl bg-[#0B4F32] text-white text-xs font-bold disabled:opacity-60">
-                Create Fund
+                Add New Fund
               </button>
             </div>
           </form>
@@ -3065,6 +3111,16 @@ export function AdminControlPanelView({
                 />
               </div>
               <div>
+                <label className="block text-xs font-semibold mb-1">Opening Amount (₹)</label>
+                <input
+                  type="number"
+                  step="any"
+                  value={editFundForm.openingBalance}
+                  onChange={(e) => setEditFundForm({ ...editFundForm, openingBalance: e.target.value })}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-data"
+                />
+              </div>
+              <div>
                 <label className="block text-xs font-semibold mb-1">Fund Name (Hindi)</label>
                 <input
                   type="text"
@@ -3082,7 +3138,7 @@ export function AdminControlPanelView({
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm"
                 />
               </div>
-              <div>
+              <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold mb-1">Scope</label>
                 <select
                   value={editFundForm.scope}
@@ -3097,7 +3153,7 @@ export function AdminControlPanelView({
               </div>
             </div>
             <div>
-              <label className="block text-xs font-semibold mb-1">Description</label>
+              <label className="block text-xs font-semibold mb-1">Description / Details</label>
               <textarea
                 rows={2}
                 value={editFundForm.description}
@@ -3122,6 +3178,53 @@ export function AdminControlPanelView({
               </button>
             </div>
           </form>
+        </ModalShell>
+      )}
+
+      {/* Delete Fund Confirmation Modal */}
+      {deleteConfirmFund && (
+        <ModalShell title={`Delete Fund (${deleteConfirmFund.code})`} onClose={() => setDeleteConfirmFund(null)}>
+          <div className="space-y-3 text-xs">
+            <p className="text-slate-700 dark:text-slate-300">
+              Are you sure you want to permanently delete{' '}
+              <strong className="text-slate-900 dark:text-slate-100">{getFundLabel(deleteConfirmFund, lang)}</strong>?
+            </p>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 space-y-1">
+              <div>
+                Current Balance:{' '}
+                <strong className="font-data">{formatINR(deleteConfirmFund.currentBalance, numerals)}</strong>
+              </div>
+              <div>
+                Linked Entries: <strong className="font-data">{deleteConfirmFund.transactionCount}</strong>
+              </div>
+            </div>
+            {deleteConfirmFund.transactionCount > 0 ? (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200">
+                This fund has linked transactions and cannot be deleted while entries exist. You may deactivate it instead to preserve financial history.
+              </div>
+            ) : (
+              <p className="text-rose-600 dark:text-rose-400">
+                This will permanently delete the fund from the list and Firebase database.
+              </p>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmFund(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting || deleteConfirmFund.transactionCount > 0}
+                onClick={handleDeleteFund}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {submitting ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
         </ModalShell>
       )}
 

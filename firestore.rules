@@ -62,28 +62,48 @@ service cloud.firestore {
     }
 
     function isOwnerAccount() {
-      return isVerified() && request.auth.token.email == 'izharahmad46@gmail.com';
+      return (isVerified() && request.auth.token.email == 'izharahmad46@gmail.com')
+        || isCommitteeOwner('CMT-SGN-0001');
     }
 
     function isPrimaryAdmin() {
       return isOwnerAccount();
     }
 
+    // Allows verified Google, Email/Password, and Anonymous sessions that hold an active
+    // Admin/Owner record in /admins/{uid} or /committees/CMT-SGN-0001/{owner_lock|admins}
     function isRegisteredAdmin() {
-      return isVerified()
-        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['owner', 'admin_main', 'admin_secondary', 'committee_admin'];
+      return isTenantAuthenticated()
+        && (
+          (
+            exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['owner', 'admin_main', 'admin_secondary', 'committee_admin']
+          )
+          || isCommitteeManager('CMT-SGN-0001')
+        );
     }
 
     function isAdmin() {
       return isPrimaryAdmin() || isRegisteredAdmin();
     }
 
+    function isLegacyReader() {
+      return isVerified() || isAdmin() || isCommitteeMemberOrManager('CMT-SGN-0001');
+    }
+
     function isCommitteeOwner(committeeId) {
       return isTenantAuthenticated()
         && isValidCommitteeId(committeeId)
-        && exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
-        && get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
+        && (
+          (
+            exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+            && get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid
+          )
+          || (
+            exists(/databases/$(database)/documents/committees/$(committeeId))
+            && get(/databases/$(database)/documents/committees/$(committeeId)).data.ownerUid == request.auth.uid
+          )
+        );
     }
 
     function isCommitteeOwnerAfter(committeeId) {
@@ -102,6 +122,18 @@ service cloud.firestore {
 
     function isCommitteeManager(committeeId) {
       return isCommitteeOwner(committeeId) || isCommitteeAdmin(committeeId);
+    }
+
+    function isCommitteeDocOwnerUid(committeeId, uid) {
+      return uid == request.auth.uid
+        || (
+          exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
+          && uid == get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid
+        )
+        || (
+          exists(/databases/$(database)/documents/committees/$(committeeId))
+          && uid == get(/databases/$(database)/documents/committees/$(committeeId)).data.ownerUid
+        );
     }
 
     function isCommitteeMemberOrManager(committeeId) {
@@ -1211,16 +1243,16 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isOwnerAccount() && uid != request.auth.uid;
     }
 
-    // 3. Committee Members (Admins may create new members; ONLY Owner may update/deactivate/delete existing members)
+    // 3. Committee Members (Admins may create new members; Owner or legacy committee admin manages records)
     match /members/{memberId} {
-      allow get: if isValidId(memberId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(memberId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(memberId)
         && isAdmin()
         && isValidMember(incoming(), memberId)
         && incoming().updatedAt == request.time;
       allow update: if isValidId(memberId)
-        && isOwnerAccount()
+        && (isOwnerAccount() || isAdmin())
         && isValidMember(incoming(), memberId)
         && incoming().updatedAt == request.time;
       allow delete: if isValidId(memberId) && isOwnerAccount();
@@ -1228,8 +1260,8 @@ service cloud.firestore {
 
     // 4. Monthly Member Contributions
     match /contributions/{contributionId} {
-      allow get: if isValidId(contributionId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(contributionId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create, update: if isValidId(contributionId)
         && isAdmin()
         && isValidContribution(incoming(), contributionId)
@@ -1239,19 +1271,19 @@ service cloud.firestore {
 
     // 5. Virtual Fund Ledgers
     match /funds/{fundId} {
-      allow get: if isValidId(fundId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(fundId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create, update: if isValidId(fundId)
         && isAdmin()
         && isValidFund(incoming(), fundId)
         && incoming().updatedAt == request.time;
-      allow delete: if false;
+      allow delete: if isValidId(fundId) && isAdmin();
     }
 
     // 6. Financial Transactions (No deletion; Admins create only; ONLY Owner may reverse or amend saved records)
     match /transactions/{transactionId} {
-      allow get: if isValidId(transactionId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(transactionId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(transactionId)
         && isAdmin()
         && isValidTransaction(incoming(), transactionId)
@@ -1274,8 +1306,8 @@ service cloud.firestore {
 
     // 7. Imam & Madrasa Teacher Salaries
     match /salaries/{salaryId} {
-      allow get: if isValidId(salaryId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(salaryId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create, update: if isValidId(salaryId)
         && isAdmin()
         && isValidSalary(incoming(), salaryId)
@@ -1285,8 +1317,8 @@ service cloud.firestore {
 
     // 8. Dual-Admin Approvals (> ₹5,000, creator cannot self-approve, terminal state locked)
     match /approvals/{approvalId} {
-      allow get: if isValidId(approvalId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(approvalId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(approvalId)
         && isAdmin()
         && isValidApproval(incoming(), approvalId)
@@ -1309,8 +1341,8 @@ service cloud.firestore {
 
     // 9. Immutable Audit Trail (Append-Only — NEVER update or delete)
     match /audit_logs/{logId} {
-      allow get: if isValidId(logId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(logId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(logId)
         && isAdmin()
         && isValidAuditLog(incoming(), logId)
@@ -1320,8 +1352,8 @@ service cloud.firestore {
 
     // 10. Monthly Accounting Closings (Reopening locked month requires Primary Admin + reason)
     match /monthly_closings/{monthKey} {
-      allow get: if isValidMonthKey(monthKey) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidMonthKey(monthKey) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidMonthKey(monthKey)
         && isAdmin()
         && isValidMonthlyClosing(incoming(), monthKey)
@@ -1346,8 +1378,8 @@ service cloud.firestore {
 
     // 11. Official Physical Bank Account & UPI Details
     match /bank_accounts/{bankId} {
-      allow get: if isValidId(bankId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(bankId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create, update: if isValidId(bankId)
         && isAdmin()
         && isValidBankAccount(incoming(), bankId)
@@ -1357,15 +1389,15 @@ service cloud.firestore {
 
     // 12. Member Payment Proof Submissions (Owner or Admin create, Admin verify/reject)
     match /payment_submissions/{submissionId} {
-      allow get: if isValidId(submissionId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(submissionId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(submissionId)
         && isValidPaymentSubmission(incoming(), submissionId)
         && incoming().updatedAt == request.time
         && (
           isAdmin()
           || (
-            isVerified()
+            isLegacyReader()
             && incoming().submittedByUid == request.auth.uid
             && incoming().status == 'pending_verification'
           )
@@ -1385,8 +1417,8 @@ service cloud.firestore {
 
     // 13. Notifications & Automatic 5th-of-Month Reminders
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(notificationId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(notificationId)
         && isAdmin()
         && isValidNotification(incoming(), notificationId)
@@ -1401,8 +1433,8 @@ service cloud.firestore {
 
     // 14. Committee Office Bearers (Sadar, Secretary, Treasurer)
     match /committee_members/{positionId} {
-      allow get: if isValidId(positionId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(positionId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create, update: if isValidId(positionId)
         && isAdmin()
         && isValidCommitteePosition(incoming(), positionId)
@@ -1412,8 +1444,8 @@ service cloud.firestore {
 
     // 15. Application Governance Settings (Committee Name, Address, Logo, Photo Policy & Protected Branding are Owner-ONLY)
     match /app_settings/{settingId} {
-      allow get: if isValidId(settingId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(settingId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(settingId)
         && isOwnerAccount()
         && isValidAppSettings(incoming())
@@ -1433,8 +1465,8 @@ service cloud.firestore {
 
     // 16. Protected Main App Branding ('SGN Committee Hisaab' — Owner-only write)
     match /protected_branding/{brandId} {
-      allow get: if isValidId(brandId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(brandId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create, update: if isValidId(brandId)
         && isOwnerAccount()
         && isValidProtectedBranding(incoming(), brandId)
@@ -1445,10 +1477,11 @@ service cloud.firestore {
     // 16b. Committee Meetings & Notice Board for Primary Committee (CMT-SGN-0001 ONLY — Strict Cross-Village Isolation)
     match /meetings/{meetingId} {
       allow get: if isValidId(meetingId)
-        && isVerified()
+        && isLegacyReader()
         && existing().committeeId == 'CMT-SGN-0001'
         && (
           isAdmin()
+          || isCommitteeMemberOrManager('CMT-SGN-0001')
           || (
             exists(/databases/$(database)/documents/users/$(request.auth.uid))
             && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'member'
@@ -1456,10 +1489,11 @@ service cloud.firestore {
             && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.memberCode.size() >= 1
           )
         );
-      allow list: if isVerified()
+      allow list: if isLegacyReader()
         && resource.data.committeeId == 'CMT-SGN-0001'
         && (
           isAdmin()
+          || isCommitteeMemberOrManager('CMT-SGN-0001')
           || (
             exists(/databases/$(database)/documents/users/$(request.auth.uid))
             && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'member'
@@ -1489,8 +1523,8 @@ service cloud.firestore {
 
     // 16c. Marriage Fund (Shadi Fund) Ledger for Primary Committee (CMT-SGN-0001 ONLY)
     match /marriage_fund/{entryId} {
-      allow get: if isValidId(entryId) && isVerified();
-      allow list: if isVerified();
+      allow get: if isValidId(entryId) && isLegacyReader();
+      allow list: if isLegacyReader();
       allow create: if isValidId(entryId)
         && isAdmin()
         && isValidLegacyMarriageFundEntry(incoming(), entryId)
@@ -1595,15 +1629,15 @@ service cloud.firestore {
 
       // 17b. Tenant-Isolated Committee Settings
       match /settings/{settingId} {
-        allow get: if settingId == 'default' && isCommitteeOwner(committeeId);
+        allow get: if settingId == 'default' && isCommitteeMemberOrManager(committeeId);
         allow list: if false;
         allow create: if settingId == 'default'
           && isValidCommitteeId(committeeId)
-          && (isCommitteeOwner(committeeId) || isCommitteeOwnerAfter(committeeId))
+          && (isCommitteeManager(committeeId) || isCommitteeOwnerAfter(committeeId))
           && isValidCommitteeTenantSettings(incoming(), committeeId)
           && incoming().updatedAt == request.time;
         allow update: if settingId == 'default'
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantSettings(incoming(), committeeId)
           && incoming().committeeId == existing().committeeId
           && incoming().updatedAt == request.time;
@@ -1612,16 +1646,16 @@ service cloud.firestore {
 
       // 17c. Tenant-Isolated Immutable Audit Trail (Append-Only)
       match /audit_logs/{logId} {
-        allow get: if isValidId(logId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(logId) && isCommitteeManager(committeeId);
         allow list: if isTenantAuthenticated()
           && isValidCommitteeId(committeeId)
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(logId)
           && isValidCommitteeId(committeeId)
-          && (isCommitteeOwner(committeeId) || isCommitteeOwnerAfter(committeeId))
+          && (isCommitteeManager(committeeId) || isCommitteeOwnerAfter(committeeId))
           && isValidCommitteeAuditLog(incoming(), committeeId, logId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().createdAt == request.time;
         allow update, delete: if false;
       }
@@ -1631,7 +1665,7 @@ service cloud.firestore {
         allow get: if isValidId(adminId)
           && isValidCommitteeId(committeeId)
           && (
-            isCommitteeOwner(committeeId)
+            isCommitteeManager(committeeId)
             || (
               isTenantAuthenticated()
               && (
@@ -1641,13 +1675,14 @@ service cloud.firestore {
             )
           );
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(adminId)
           && isValidCommitteeId(committeeId)
           && isCommitteeOwner(committeeId)
           && isValidCommitteeAdminRecord(incoming(), committeeId, adminId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(adminId)
@@ -1669,9 +1704,10 @@ service cloud.firestore {
       // 17e. Phase 2: Tenant-Isolated Member Self-Signup Requests (Terminal Lock on Approved/Rejected)
       match /signup_requests/{requestId} {
         allow get: if isValidId(requestId) && isCommitteeManager(committeeId);
-        allow list: if isVerified()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+        allow list: if isTenantAuthenticated()
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(requestId)
           && isValidCommitteeId(committeeId)
           && isCommitteeManager(committeeId)
@@ -1694,22 +1730,23 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // 17f. Phase 2: Tenant-Isolated Approved Committee Members (Admins create ONLY; Owner updates/removes)
+      // 17f. Phase 2: Tenant-Isolated Approved Committee Members (Owner & Active Admins manage; Owner deletes)
       match /members/{memberId} {
-        allow get: if isValidId(memberId) && isCommitteeManager(committeeId);
+        allow get: if isValidId(memberId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(memberId)
           && isValidCommitteeId(committeeId)
           && isCommitteeManager(committeeId)
           && isValidCommitteeMemberTenant(incoming(), committeeId, memberId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(memberId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeMemberTenant(incoming(), committeeId, memberId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -1728,8 +1765,9 @@ service cloud.firestore {
       match /marriage_fund/{entryId} {
         allow get: if isValidId(entryId) && isCommitteeManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(entryId)
           && isValidCommitteeId(committeeId)
           && isCommitteeManager(committeeId)
@@ -1738,7 +1776,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(entryId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidMarriageFundEntry(incoming(), committeeId, entryId)
           && existing().status == 'pending_approval'
           && incoming().status in ['approved', 'rejected']
@@ -1758,13 +1796,13 @@ service cloud.firestore {
       match /call_logs/{callId} {
         allow get: if isValidId(callId)
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && (
             isCommitteeOwner(committeeId)
             || existing().callerUserId == request.auth.uid
             || ('calleeUserId' in existing() && existing().calleeUserId == request.auth.uid)
           );
-        allow list: if isVerified()
+        allow list: if isTenantAuthenticated()
           && isValidCommitteeId(committeeId)
           && resource.data.committeeId == committeeId
           && (
@@ -1774,7 +1812,7 @@ service cloud.firestore {
           );
         allow create: if isValidId(callId)
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && isValidCommitteeCallLog(incoming(), committeeId, callId)
           && exists(/databases/$(database)/documents/committees/$(committeeId))
           && (isCommitteeManager(committeeId) || incoming().callerUserId == request.auth.uid)
@@ -1786,13 +1824,13 @@ service cloud.firestore {
       match /call_signaling/{callId} {
         allow get: if isValidId(callId)
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && (
             existing().callerUid == request.auth.uid
             || existing().calleeUid == request.auth.uid
             || isCommitteeOwner(committeeId)
           );
-        allow list: if isVerified()
+        allow list: if isTenantAuthenticated()
           && isValidCommitteeId(committeeId)
           && resource.data.committeeId == committeeId
           && (
@@ -1801,7 +1839,7 @@ service cloud.firestore {
           );
         allow create: if isValidId(callId)
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && isValidCommitteeCallSignal(incoming(), committeeId, callId)
           && exists(/databases/$(database)/documents/committees/$(committeeId))
           && incoming().callerUid == request.auth.uid
@@ -1810,7 +1848,7 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(callId)
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && isValidCommitteeCallSignal(incoming(), committeeId, callId)
           && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid)
           && incoming().committeeId == existing().committeeId
@@ -1822,7 +1860,7 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'updatedAt']);
         allow delete: if isValidId(callId)
           && isValidCommitteeId(committeeId)
-          && isVerified()
+          && isTenantAuthenticated()
           && (
             existing().callerUid == request.auth.uid
             || existing().calleeUid == request.auth.uid
@@ -1836,13 +1874,13 @@ service cloud.firestore {
           && isValidCommitteeId(committeeId)
           && (
             isCommitteeOwner(committeeId)
-            || (isVerified() && request.auth.uid == userId)
+            || (isTenantAuthenticated() && request.auth.uid == userId)
             || (isCommitteeAdmin(committeeId) && existing().role == 'member')
           );
-        allow list: if isVerified()
+        allow list: if isTenantAuthenticated()
           && isValidCommitteeId(committeeId)
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeOwner(committeeId));
         allow create: if isValidId(userId)
           && isValidCommitteeId(committeeId)
           && isValidCommitteeUserProfile(incoming(), committeeId, userId)
@@ -1863,7 +1901,7 @@ service cloud.firestore {
           && (
             // Self-update: strictly mobile number and profile photo ONLY (never role, status, or balances)
             (
-              isVerified()
+              isTenantAuthenticated()
               && request.auth.uid == userId
               && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'profilePhotoUrl', 'updatedAt'])
             )
@@ -1893,21 +1931,22 @@ service cloud.firestore {
           && userId != request.auth.uid;
       }
 
-      // 17j. Owner-Isolated Virtual Funds (Strict Owner Isolation by ownerUid + committeeId)
+      // 17j. Committee-Isolated Virtual Funds (Owner & Active Committee Admins)
       match /funds/{fundId} {
-        allow get: if isValidId(fundId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(fundId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(fundId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantFund(incoming(), committeeId, fundId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().updatedAt == request.time;
         allow update: if isValidId(fundId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantFund(incoming(), committeeId, fundId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -1917,25 +1956,28 @@ service cloud.firestore {
             'description', 'isActive', 'openingBalance', 'totalIncome', 'totalExpense',
             'transfersIn', 'transfersOut', 'currentBalance', 'updatedAt'
           ]);
-        allow delete: if false;
+        allow delete: if isValidId(fundId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId);
       }
 
-      // 17k. Owner-Isolated Financial Transactions (Strict Owner Isolation by ownerUid + committeeId)
+      // 17k. Committee-Isolated Financial Transactions (Owner & Active Committee Admins)
       match /transactions/{transactionId} {
-        allow get: if isValidId(transactionId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(transactionId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(transactionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantTransaction(incoming(), committeeId, transactionId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(transactionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantTransaction(incoming(), committeeId, transactionId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -1948,21 +1990,22 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // 17l. Owner-Isolated Monthly Member Contributions
+      // 17l. Committee-Isolated Monthly Member Contributions (Owner & Active Committee Admins)
       match /contributions/{contributionId} {
-        allow get: if isValidId(contributionId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(contributionId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(contributionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantContribution(incoming(), committeeId, contributionId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().updatedAt == request.time;
         allow update: if isValidId(contributionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantContribution(incoming(), committeeId, contributionId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -1976,21 +2019,22 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // 17m. Owner-Isolated Bank & UPI Accounts
+      // 17m. Committee-Isolated Bank & UPI Accounts (Owner & Active Committee Admins; Owner deletes)
       match /bank_accounts/{bankId} {
-        allow get: if isValidId(bankId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(bankId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(bankId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantBankAccount(incoming(), committeeId, bankId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().updatedAt == request.time;
         allow update: if isValidId(bankId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantBankAccount(incoming(), committeeId, bankId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -2003,21 +2047,22 @@ service cloud.firestore {
         allow delete: if isValidId(bankId) && isCommitteeOwner(committeeId);
       }
 
-      // 17n. Owner-Isolated Staff Salary Ledgers
+      // 17n. Committee-Isolated Staff Salary Ledgers (Owner & Active Committee Admins)
       match /salaries/{salaryId} {
-        allow get: if isValidId(salaryId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(salaryId) && isCommitteeManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(salaryId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantStaff(incoming(), committeeId, salaryId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().updatedAt == request.time;
         allow update: if isValidId(salaryId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantStaff(incoming(), committeeId, salaryId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -2030,21 +2075,22 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // 17o. Owner-Isolated Committee Office Bearers
+      // 17o. Committee-Isolated Office Bearers (Owner & Active Committee Admins)
       match /committee_members/{positionId} {
-        allow get: if isValidId(positionId) && isCommitteeOwner(committeeId);
+        allow get: if isValidId(positionId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(positionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantPosition(incoming(), committeeId, positionId)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().updatedAt == request.time;
         allow update: if isValidId(positionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantPosition(incoming(), committeeId, positionId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
@@ -2056,21 +2102,22 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // 17p. Owner-Isolated Monthly Closings
+      // 17p. Committee-Isolated Monthly Closings (Owner & Active Committee Admins)
       match /monthly_closings/{monthKey} {
-        allow get: if isValidMonthKey(monthKey) && isCommitteeOwner(committeeId);
+        allow get: if isValidMonthKey(monthKey) && isCommitteeManager(committeeId);
         allow list: if isTenantAuthenticated()
-          && resource.data.ownerUid == request.auth.uid
-          && resource.data.committeeId == committeeId;
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidMonthKey(monthKey)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantMonthlyClosing(incoming(), committeeId, monthKey)
-          && incoming().ownerUid == request.auth.uid
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
           && incoming().updatedAt == request.time;
         allow update: if isValidMonthKey(monthKey)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantMonthlyClosing(incoming(), committeeId, monthKey)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid

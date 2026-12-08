@@ -241,16 +241,30 @@ export function isFirebaseTenantAuthenticated(fbUser: FirebaseUser | null): bool
 }
 
 export async function isFirebaseAdminUser(fbUser: FirebaseUser | null): Promise<boolean> {
-  if (!fbUser || !fbUser.emailVerified) return false;
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
   if (isPrimaryFirebaseAdmin(fbUser)) return true;
-  const path = `admins/${fbUser.uid}`;
+  const uid = sanitizeId(fbUser.uid);
+  const path = `admins/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'admins', fbUser.uid));
-    if (!snap.exists()) return false;
-    const role = snap.data()?.role;
-    return role === 'owner' || role === 'admin_main' || role === 'admin_secondary' || role === 'committee_admin';
+    const [adminSnap, legacyAdminSnap, legacyLockSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', uid)).catch(() => null),
+      getDoc(doc(db, 'committees', 'CMT-SGN-0001', 'admins', uid)).catch(() => null),
+      getDoc(doc(db, 'committees', 'CMT-SGN-0001', 'owner_lock', 'primary')).catch(() => null),
+    ]);
+    if (adminSnap && adminSnap.exists()) {
+      const role = adminSnap.data()?.role;
+      if (role === 'owner' || role === 'admin_main' || role === 'admin_secondary' || role === 'committee_admin') {
+        return true;
+      }
+    }
+    if (legacyAdminSnap && legacyAdminSnap.exists() && legacyAdminSnap.data()?.status === 'active') {
+      return true;
+    }
+    if (legacyLockSnap && legacyLockSnap.exists() && legacyLockSnap.data()?.ownerUid === fbUser.uid) {
+      return true;
+    }
+    return false;
   } catch (error) {
-    // Non-admins may not have an admins doc; only escalate unexpected failures
     const msg = error instanceof Error ? error.message.toLowerCase() : '';
     if (msg.includes('permission')) return false;
     handleFirestoreError(error, OperationType.GET, path);
@@ -1278,9 +1292,6 @@ export function subscribeToFirestoreUpdates(
   const cid = getCommitteeStorageId(committee);
   const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
 
-  if (isLegacy && !fbUser.emailVerified) {
-    return () => {};
-  }
   if (!isLegacy && !isValidCommitteeIdFormat(cid)) {
     return () => {};
   }
@@ -2739,9 +2750,6 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
   }
 
   const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
-  if (isLegacy && !fbUser.emailVerified) {
-    return empty;
-  }
   if (!isLegacy && !isValidCommitteeIdFormat(cid)) {
     return { ...empty, loadError: `Invalid Committee ID "${cid}".` };
   }
@@ -3139,6 +3147,47 @@ export async function writeDirectFundToFirestore(
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, fundPath);
+  }
+}
+
+/**
+ * Immediately deletes a Fund document directly in Firebase Firestore so deleted funds
+ * never reappear on page reload, logout/login, or Render server restart.
+ */
+export async function deleteDirectFundInFirestore(
+  committee: CommitteeProfile | null,
+  fundId: string,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    handleFirestoreError(
+      new Error('unauthenticated: Firebase Authentication session is required to delete Fund records.'),
+      OperationType.DELETE,
+      `funds/${fundId}`
+    );
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(fundId);
+  if (!id) return false;
+
+  if (isLegacy) {
+    await ensureLegacyAdminOrThrow(fbUser);
+    try {
+      await deleteDoc(doc(db, 'funds', id));
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `funds/${id}`);
+    }
+  }
+  if (!isValidCommitteeIdFormat(cid)) {
+    throw new Error(`Invalid Committee ID format: ${cid}`);
+  }
+  const fundPath = `committees/${cid}/funds/${id}`;
+  try {
+    await deleteDoc(doc(db, 'committees', cid, 'funds', id));
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, fundPath);
   }
 }
 
@@ -4020,7 +4069,7 @@ async function ensureLegacyAdminOrThrow(fbUser: FirebaseUser): Promise<void> {
   if (!allowed) {
     handleFirestoreError(
       new Error(
-        'permission-denied: Legacy committee CMT-SGN-0001 requires verified Primary Admin Google Sign-In to save permanently to Firebase Firestore.'
+        'permission-denied: Active Admin or Owner authorization in Firestore is required to write to CMT-SGN-0001.'
       ),
       OperationType.WRITE,
       'committees/CMT-SGN-0001'
@@ -4538,7 +4587,7 @@ export async function preCommitMutationToFirestore(
   evt: { method: string; path: string; body?: Record<string, any> },
   fbUser: FirebaseUser,
   actor?: { id: string; fullName: string },
-  localContext?: { members?: MemberSummary[] }
+  localContext?: { members?: MemberSummary[]; funds?: FundSummary[] }
 ): Promise<{
   savedDirectly: boolean;
   clientRecordId?: string;
@@ -4550,12 +4599,164 @@ export async function preCommitMutationToFirestore(
   const path = String(evt.path || '').split('?')[0];
   const body = evt.body || {};
   const localMembers = Array.isArray(localContext?.members) ? localContext!.members : [];
+  const localFunds = Array.isArray(localContext?.funds) ? localContext!.funds : [];
 
   // Ensure fresh Firebase ID token before direct write
   await fbUser.getIdToken(false).catch(() => {});
 
   const todayISO = new Date().toISOString().slice(0, 10);
   const currentMonthKey = todayISO.slice(0, 7);
+
+  // 0. Add / Edit / Delete Virtual Fund -> Direct Firestore setDoc / deleteDoc
+  if (path === '/api/funds' && method === 'POST') {
+    const cleanNameEn = String(body.nameEn || '').trim().slice(0, 120);
+    if (!cleanNameEn) return null;
+    const rawCode = String(body.code || cleanNameEn)
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]/g, '')
+      .slice(0, 24);
+    const cleanCode = rawCode.length >= 2 ? rawCode : `FUND_${Date.now().toString(36).slice(-4).toUpperCase()}`;
+    const clientRecordId =
+      typeof body.clientRecordId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(body.clientRecordId)
+        ? body.clientRecordId
+        : generateShortClientId(`fund_${cleanCode.toLowerCase().slice(0, 12)}`);
+    const validScope = (['masjid', 'madrasa', 'restricted', 'general'].includes(String(body.scope))
+      ? String(body.scope)
+      : 'general') as FundSummary['scope'];
+    const cleanDesc = String(body.description || body.restrictedRule || '').trim().slice(0, 400);
+    const cleanRule = String(body.restrictedRule || cleanDesc).trim().slice(0, 300);
+    const openingBal =
+      body.openingBalance !== undefined && body.openingBalance !== '' && Number.isFinite(Number(body.openingBalance))
+        ? Number(body.openingBalance)
+        : 0;
+    const newFundObj: FundSummary = {
+      id: clientRecordId,
+      code: cleanCode,
+      nameEn: cleanNameEn,
+      nameHi: String(body.nameHi || cleanNameEn).trim().slice(0, 120),
+      nameUr: String(body.nameUr || cleanNameEn).trim().slice(0, 120),
+      description: cleanDesc,
+      scope: validScope,
+      isRestricted: Boolean(body.isRestricted),
+      isActive: true,
+      restrictedRule: cleanRule,
+      openingBalance: openingBal,
+      totalIncome: 0,
+      totalExpense: 0,
+      transfersIn: 0,
+      transfersOut: 0,
+      currentBalance: openingBal,
+      pendingCount: 0,
+      transactionCount: 0,
+    };
+    const ok = await writeDirectFundToFirestore(committee, newFundObj, fbUser);
+    if (!ok) return null;
+    return {
+      savedDirectly: true,
+      clientRecordId,
+      syntheticResponse: {
+        ok: true,
+        id: clientRecordId,
+        code: cleanCode,
+        fund: newFundObj,
+      },
+    };
+  }
+
+  if (/^\/api\/funds\/[^/]+$/.test(path) && method === 'PUT') {
+    const fundId = path.split('/').pop() || '';
+    if (!fundId) return null;
+    const existingFund = localFunds.find((f) => f.id === fundId) || null;
+    const nextNameEn = body.nameEn !== undefined ? String(body.nameEn).trim().slice(0, 120) : existingFund?.nameEn || 'Fund';
+    if (!nextNameEn) return null;
+    const nextCode =
+      body.code !== undefined && String(body.code).trim()
+        ? String(body.code).trim().toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 24) || existingFund?.code || fundId
+        : existingFund?.code || fundId;
+    const nextDesc =
+      body.description !== undefined
+        ? String(body.description).trim().slice(0, 400)
+        : existingFund?.description || existingFund?.restrictedRule || '';
+    const nextRestricted = body.isRestricted !== undefined ? Boolean(body.isRestricted) : Boolean(existingFund?.isRestricted);
+    const nextRule =
+      body.restrictedRule !== undefined
+        ? String(body.restrictedRule).trim().slice(0, 300)
+        : body.description !== undefined && !nextRestricted
+        ? nextDesc.slice(0, 300)
+        : existingFund?.restrictedRule || nextDesc.slice(0, 300);
+    const nextScope = (['masjid', 'madrasa', 'restricted', 'general'].includes(String(body.scope))
+      ? String(body.scope)
+      : existingFund?.scope || 'general') as FundSummary['scope'];
+    const nextOpening =
+      body.openingBalance !== undefined && body.openingBalance !== '' && Number.isFinite(Number(body.openingBalance))
+        ? Number(body.openingBalance)
+        : Number(existingFund?.openingBalance || 0);
+    const totalIncome = Math.max(0, Number(existingFund?.totalIncome || 0));
+    const totalExpense = Math.max(0, Number(existingFund?.totalExpense || 0));
+    const transfersIn = Math.max(0, Number(existingFund?.transfersIn || 0));
+    const transfersOut = Math.max(0, Number(existingFund?.transfersOut || 0));
+    const mergedFund: FundSummary = {
+      id: fundId,
+      code: nextCode,
+      nameEn: nextNameEn,
+      nameHi: body.nameHi !== undefined ? String(body.nameHi).trim().slice(0, 120) : existingFund?.nameHi || nextNameEn,
+      nameUr: body.nameUr !== undefined ? String(body.nameUr).trim().slice(0, 120) : existingFund?.nameUr || nextNameEn,
+      description: nextDesc,
+      scope: nextScope,
+      isRestricted: nextRestricted,
+      isActive: body.isActive !== undefined ? Boolean(body.isActive) : existingFund?.isActive !== false,
+      restrictedRule: nextRule,
+      openingBalance: nextOpening,
+      totalIncome,
+      totalExpense,
+      transfersIn,
+      transfersOut,
+      currentBalance: nextOpening + totalIncome + transfersIn - totalExpense - transfersOut,
+      pendingCount: Number(existingFund?.pendingCount || 0),
+      transactionCount: Number(existingFund?.transactionCount || 0),
+    };
+    const ok = await writeDirectFundToFirestore(committee, mergedFund, fbUser);
+    if (!ok) return null;
+    return {
+      savedDirectly: true,
+      clientRecordId: fundId,
+      enrichedBody: existingFund ? { fundFallback: existingFund } : undefined,
+      syntheticResponse: {
+        ok: true,
+        fund: mergedFund,
+      },
+    };
+  }
+
+  if (/^\/api\/funds\/[^/]+$/.test(path) && method === 'DELETE') {
+    const fundId = path.split('/').pop() || '';
+    if (!fundId) return null;
+    const existingFund = localFunds.find((f) => f.id === fundId) || null;
+    // Never pre-delete a fund in Firestore if it has linked transactions — let backend enforce protection
+    if (existingFund && Number(existingFund.transactionCount || 0) > 0) {
+      return null;
+    }
+    const ok = await deleteDirectFundInFirestore(committee, fundId, fbUser);
+    if (!ok) return null;
+    // Also ensure all remaining funds exist in Firestore so Render restarts never resurrect the deleted fund
+    const remainingFunds = localFunds.filter((f) => f.id !== fundId);
+    if (remainingFunds.length > 0) {
+      await Promise.all(
+        remainingFunds.map((rf) => writeDirectFundToFirestore(committee, rf, fbUser).catch(() => false))
+      );
+    }
+    return {
+      savedDirectly: true,
+      clientRecordId: fundId,
+      syntheticResponse: {
+        ok: true,
+        id: fundId,
+        deletedFundId: fundId,
+        mode: 'deleted',
+      },
+    };
+  }
 
   // 1. Add / Edit / Access / Delete Member -> Direct Firestore setDoc / updateDoc / deleteDoc
   if (path === '/api/members' && method === 'POST') {
@@ -5066,6 +5267,22 @@ async function executeCommitApiMutationToFirestore(
 
   // 1. Funds
   if (path.startsWith('/api/funds')) {
+    if (method === 'DELETE') {
+      const id = path.split('/').pop() || '';
+      if (id) {
+        const ok = await deleteDirectFundInFirestore(committee, id, fbUser);
+        if (!ok) throw new Error('Cloud Firestore failed to delete the Fund record.');
+        // Keep remaining funds synced in Firestore so deleted funds stay deleted across restarts
+        if (Array.isArray(resObj.funds) && resObj.funds.length > 0) {
+          await Promise.all(
+            resObj.funds.map((rf: any) =>
+              rf?.id ? writeDirectFundToFirestore(committee, rf, fbUser).catch(() => false) : Promise.resolve(false)
+            )
+          );
+        }
+        return { committed: true, entity: 'funds' };
+      }
+    }
     const fundObj =
       resObj.fund ||
       (Array.isArray(resObj.funds) && resObj.id

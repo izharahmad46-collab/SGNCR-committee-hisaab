@@ -3156,36 +3156,64 @@ app.get('/api/funds', requireAuth, (_req, res) => {
 });
 
 app.post('/api/funds', requireAuth, requireAdmin, (req, res) => {
-  const { code, nameEn, nameHi, nameUr, description, scope, isRestricted, restrictedRule } = req.body || {};
+  const {
+    code,
+    nameEn,
+    nameHi,
+    nameUr,
+    description,
+    scope,
+    isRestricted,
+    restrictedRule,
+    openingBalance,
+    clientRecordId,
+  } = req.body || {};
   const cleanNameEn = String(nameEn || '').trim().slice(0, 120);
   if (!cleanNameEn) {
     res.status(400).json({ error: 'Fund name (English) is required.' });
     return;
   }
-  const cleanCode = String(code || cleanNameEn)
+  const hasExplicitCode = typeof code === 'string' && code.trim().length > 0;
+  let cleanCode = String(hasExplicitCode ? code : cleanNameEn)
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9_]/g, '')
     .slice(0, 24);
   if (!cleanCode || cleanCode.length < 2) {
-    res.status(400).json({ error: 'Valid fund code (2–24 letters/digits) is required.' });
-    return;
+    cleanCode = `FUND_${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
   }
   const existingCode = db.prepare(`SELECT id FROM funds WHERE UPPER(code) = ?`).get(cleanCode);
   if (existingCode) {
-    res.status(409).json({ error: `Fund code "${cleanCode}" already exists. Please choose a unique code.` });
-    return;
+    if (hasExplicitCode) {
+      res.status(409).json({ error: `Fund code "${cleanCode}" already exists. Please choose a unique code.` });
+      return;
+    }
+    cleanCode = `${cleanCode.slice(0, 18)}_${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
   }
 
   const validScope = ['masjid', 'madrasa', 'restricted', 'general'].includes(scope) ? scope : 'general';
-  const id = `fund_${cleanCode.toLowerCase()}_${crypto.randomUUID().slice(0, 4)}`;
+  const requestedId =
+    typeof clientRecordId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(clientRecordId.trim())
+      ? clientRecordId.trim()
+      : '';
+  const idAlreadyExists = requestedId
+    ? Boolean(db.prepare(`SELECT id FROM funds WHERE id = ?`).get(requestedId))
+    : false;
+  const id =
+    requestedId && !idAlreadyExists
+      ? requestedId
+      : `fund_${cleanCode.toLowerCase()}_${crypto.randomUUID().slice(0, 4)}`;
   const maxOrderRow = db.prepare(`SELECT COALESCE(MAX(sort_order), 10) as m FROM funds`).get() as { m: number };
   const cleanDesc = String(description || restrictedRule || '').trim().slice(0, 400);
   const cleanRule = String(restrictedRule || cleanDesc).trim().slice(0, 300);
+  const openingBal =
+    openingBalance !== undefined && openingBalance !== '' && Number.isFinite(Number(openingBalance))
+      ? Number(openingBalance)
+      : 0;
 
   db.prepare(
     `INSERT INTO funds (id, code, name_en, name_hi, name_ur, description, scope, is_restricted, restricted_rule, opening_balance, sort_order, is_active)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 1)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
   ).run(
     id,
     cleanCode,
@@ -3196,6 +3224,7 @@ app.post('/api/funds', requireAuth, requireAdmin, (req, res) => {
     validScope,
     isRestricted ? 1 : 0,
     cleanRule,
+    openingBal,
     Number(maxOrderRow.m) + 1
   );
 
@@ -3212,9 +3241,10 @@ app.post('/api/funds', requireAuth, requireAdmin, (req, res) => {
       scope: validScope,
       isRestricted: Boolean(isRestricted),
       description: cleanDesc,
+      openingBalance: openingBal,
       isActive: true,
     },
-    reason: 'New virtual fund ledger created via Admin Control Panel',
+    reason: 'New virtual fund ledger created',
   });
 
   broadcastUpdate('funds');
@@ -3230,30 +3260,117 @@ app.post('/api/funds', requireAuth, requireAdmin, (req, res) => {
 
 app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
   const { id } = req.params;
-  const existing = db.prepare(`SELECT * FROM funds WHERE id = ?`).get(id) as any;
+  let existing = db.prepare(`SELECT * FROM funds WHERE id = ?`).get(id) as any;
+  const {
+    code,
+    nameEn,
+    nameHi,
+    nameUr,
+    description,
+    scope,
+    isRestricted,
+    restrictedRule,
+    openingBalance,
+    isActive,
+    reason,
+    fundFallback,
+  } = req.body || {};
+
+  // Auto-upsert from Firestore fallback if Render SQLite cache reset before editing a custom fund
+  if (!existing && (fundFallback || nameEn)) {
+    const fb = fundFallback && typeof fundFallback === 'object' ? fundFallback : {};
+    const fallbackNameEn = String(nameEn || fb.nameEn || 'Fund').trim().slice(0, 120);
+    const fallbackCode = String(code || fb.code || id)
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]/g, '')
+      .slice(0, 24) || `FUND_${crypto.randomUUID().slice(0, 4).toUpperCase()}`;
+    const fallbackScope = ['masjid', 'madrasa', 'restricted', 'general'].includes(scope || fb.scope)
+      ? scope || fb.scope
+      : 'general';
+    const maxOrderRow = db.prepare(`SELECT COALESCE(MAX(sort_order), 10) as m FROM funds`).get() as { m: number };
+    db.prepare(
+      `INSERT OR IGNORE INTO funds (id, code, name_en, name_hi, name_ur, description, scope, is_restricted, restricted_rule, opening_balance, sort_order, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      fallbackCode,
+      fallbackNameEn,
+      String(nameHi ?? fb.nameHi ?? fallbackNameEn).trim().slice(0, 120),
+      String(nameUr ?? fb.nameUr ?? fallbackNameEn).trim().slice(0, 120),
+      String(description ?? fb.description ?? '').trim().slice(0, 400),
+      fallbackScope,
+      (isRestricted !== undefined ? isRestricted : fb.isRestricted) ? 1 : 0,
+      String(restrictedRule ?? fb.restrictedRule ?? description ?? fb.description ?? '').trim().slice(0, 300),
+      Number.isFinite(Number(openingBalance ?? fb.openingBalance)) ? Number(openingBalance ?? fb.openingBalance) : 0,
+      Number(maxOrderRow.m) + 1,
+      (isActive !== undefined ? isActive : fb.isActive) === false ? 0 : 1
+    );
+    existing = db.prepare(`SELECT * FROM funds WHERE id = ?`).get(id) as any;
+  }
+
   if (!existing) {
     res.status(404).json({ error: 'Fund ledger not found.' });
     return;
   }
-  const { nameEn, nameHi, nameUr, description, scope, isRestricted, restrictedRule, isActive, reason } = req.body || {};
+
   const nextNameEn = nameEn !== undefined ? String(nameEn).trim().slice(0, 120) : existing.name_en;
   if (!nextNameEn) {
     res.status(400).json({ error: 'Fund name cannot be empty.' });
     return;
   }
+
+  let nextCode = existing.code;
+  if (code !== undefined && String(code).trim()) {
+    const cleanCode = String(code)
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_]/g, '')
+      .slice(0, 24);
+    if (cleanCode.length >= 2 && cleanCode !== String(existing.code).toUpperCase()) {
+      const codeConflict = db.prepare(`SELECT id FROM funds WHERE UPPER(code) = ? AND id != ?`).get(cleanCode, id);
+      if (codeConflict) {
+        res.status(409).json({ error: `Fund code "${cleanCode}" is already used by another fund.` });
+        return;
+      }
+      nextCode = cleanCode;
+    }
+  }
+
   const nextNameHi = nameHi !== undefined ? String(nameHi).trim().slice(0, 120) : existing.name_hi;
   const nextNameUr = nameUr !== undefined ? String(nameUr).trim().slice(0, 120) : existing.name_ur;
   const nextDesc = description !== undefined ? String(description).trim().slice(0, 400) : existing.description || existing.restricted_rule || '';
-  const nextRule = restrictedRule !== undefined ? String(restrictedRule).trim().slice(0, 300) : existing.restricted_rule;
+  const nextRule =
+    restrictedRule !== undefined
+      ? String(restrictedRule).trim().slice(0, 300)
+      : description !== undefined && !existing.is_restricted
+      ? nextDesc.slice(0, 300)
+      : existing.restricted_rule;
   const nextScope = scope && ['masjid', 'madrasa', 'restricted', 'general'].includes(scope) ? scope : existing.scope;
   const nextRestricted = isRestricted !== undefined ? (isRestricted ? 1 : 0) : existing.is_restricted;
   const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : existing.is_active ?? 1;
+  const nextOpeningBalance =
+    openingBalance !== undefined && openingBalance !== '' && Number.isFinite(Number(openingBalance))
+      ? Number(openingBalance)
+      : Number(existing.opening_balance || 0);
 
   db.prepare(
     `UPDATE funds
-     SET name_en = ?, name_hi = ?, name_ur = ?, description = ?, scope = ?, is_restricted = ?, restricted_rule = ?, is_active = ?
+     SET code = ?, name_en = ?, name_hi = ?, name_ur = ?, description = ?, scope = ?, is_restricted = ?, restricted_rule = ?, opening_balance = ?, is_active = ?
      WHERE id = ?`
-  ).run(nextNameEn, nextNameHi, nextNameUr, nextDesc, nextScope, nextRestricted, nextRule, nextActive, id);
+  ).run(
+    nextCode,
+    nextNameEn,
+    nextNameHi,
+    nextNameUr,
+    nextDesc,
+    nextScope,
+    nextRestricted,
+    nextRule,
+    nextOpeningBalance,
+    nextActive,
+    id
+  );
 
   addAuditLog({
     adminId: req.user!.id,
@@ -3262,18 +3379,22 @@ app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
     entityType: 'funds',
     entityId: id,
     beforeData: {
+      code: existing.code,
       nameEn: existing.name_en,
       description: existing.description || existing.restricted_rule,
+      openingBalance: Number(existing.opening_balance || 0),
       isRestricted: Boolean(existing.is_restricted),
       isActive: Boolean(existing.is_active ?? 1),
     },
     afterData: {
+      code: nextCode,
       nameEn: nextNameEn,
       description: nextDesc,
+      openingBalance: nextOpeningBalance,
       isRestricted: Boolean(nextRestricted),
       isActive: Boolean(nextActive),
     },
-    reason: String(reason || 'Fund details or status updated via Admin Control Panel').slice(0, 400),
+    reason: String(reason || 'Fund details, amount, or status updated').slice(0, 400),
   });
 
   broadcastUpdate('funds');
@@ -3282,6 +3403,77 @@ app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
     ok: true,
     fund: allFunds.find((f) => f.id === id) || null,
     funds: allFunds,
+  });
+});
+
+app.delete('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
+  const { id } = req.params;
+  const existing = db.prepare(`SELECT * FROM funds WHERE id = ?`).get(id) as any;
+  if (!existing) {
+    broadcastUpdate('funds');
+    res.json({
+      ok: true,
+      id,
+      deletedFundId: id,
+      mode: 'deleted',
+      syncedFromCacheReset: true,
+      funds: computeFunds(),
+    });
+    return;
+  }
+
+  const txnCount = Number(
+    (
+      db
+        .prepare(`SELECT COUNT(*) as c FROM transactions WHERE fund_id = ? OR target_fund_id = ?`)
+        .get(id, id) as { c: number } | undefined
+    )?.c || 0
+  );
+  const staffCount = Number(
+    (db.prepare(`SELECT COUNT(*) as c FROM staff WHERE fund_id = ?`).get(id) as { c: number } | undefined)?.c || 0
+  );
+  const subCount = Number(
+    (
+      db
+        .prepare(`SELECT COUNT(*) as c FROM payment_submissions WHERE fund_id = ?`)
+        .get(id) as { c: number } | undefined
+    )?.c || 0
+  );
+
+  if (txnCount > 0 || staffCount > 0 || subCount > 0) {
+    const linkedTotal = txnCount + staffCount + subCount;
+    res.status(409).json({
+      error: `Cannot delete "${existing.name_en}" because it has ${linkedTotal} linked financial record(s). To protect financial history, deactivate it instead or remove linked entries first.`,
+    });
+    return;
+  }
+
+  db.prepare(`DELETE FROM funds WHERE id = ?`).run(id);
+
+  addAuditLog({
+    adminId: req.user!.id,
+    adminName: req.user!.fullName,
+    action: 'FUND_DELETED',
+    entityType: 'funds',
+    entityId: id,
+    beforeData: {
+      id: existing.id,
+      code: existing.code,
+      nameEn: existing.name_en,
+      description: existing.description || existing.restricted_rule,
+      openingBalance: Number(existing.opening_balance || 0),
+    },
+    afterData: null,
+    reason: 'Fund permanently deleted (no linked financial transactions)',
+  });
+
+  broadcastUpdate('funds');
+  res.json({
+    ok: true,
+    id,
+    deletedFundId: id,
+    mode: 'deleted',
+    funds: computeFunds(),
   });
 });
 
@@ -8037,40 +8229,91 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       }
     }
 
-    // 2. Funds (non-destructive insert; update opening balance when 0 or after clearing demo seed)
-    const selectFund = db.prepare(`SELECT id, opening_balance FROM funds WHERE id = ?`);
+    // 2. Funds (hydrate additions, edits, opening balance, and deleted-fund cleanup safely from Firestore)
+    const selectFund = db.prepare(`SELECT * FROM funds WHERE id = ?`);
     const insertFund = db.prepare(
-      `INSERT OR IGNORE INTO funds (id, code, name_en, name_hi, name_ur, scope, is_restricted, restricted_rule, opening_balance, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT OR IGNORE INTO funds (id, code, name_en, name_hi, name_ur, description, scope, is_restricted, restricted_rule, opening_balance, sort_order, is_active)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    const updateFundOpening = db.prepare(`UPDATE funds SET opening_balance = ? WHERE id = ?`);
+    const updateFundFromCloud = db.prepare(
+      `UPDATE funds
+       SET code = ?, name_en = ?, name_hi = ?, name_ur = ?, description = ?, scope = ?, is_restricted = ?, restricted_rule = ?, opening_balance = ?, is_active = ?
+       WHERE id = ?`
+    );
 
+    const cloudFundIds = new Set<string>();
     fundsIn.forEach((f: any, idx: number) => {
       const id = String(f?.id || '').trim().slice(0, 80);
       if (!id) return;
+      cloudFundIds.add(id);
       const openingBal = Number.isFinite(Number(f.openingBalance)) ? Number(f.openingBalance) : 0;
-      const existing = selectFund.get(id) as { id: string; opening_balance: number } | undefined;
+      const code = String(f.code || id).trim().slice(0, 32) || id;
+      const scope = ['masjid', 'madrasa', 'restricted', 'general'].includes(f.scope) ? f.scope : 'general';
+      const nameEn = String(f.nameEn || 'Fund').trim().slice(0, 120);
+      const nameHi = String(f.nameHi || nameEn).trim().slice(0, 120);
+      const nameUr = String(f.nameUr || nameEn).trim().slice(0, 120);
+      const desc = String(f.description || f.restrictedRule || '').trim().slice(0, 400);
+      const rule = String(f.restrictedRule || desc).trim().slice(0, 300);
+      const isRestrictedVal = f.isRestricted ? 1 : 0;
+      const isActiveVal = f.isActive === false ? 0 : 1;
+
+      const existing = selectFund.get(id) as any;
       if (!existing) {
-        const code = String(f.code || id).trim().slice(0, 32) || id;
-        const scope = ['masjid', 'madrasa', 'restricted', 'general'].includes(f.scope) ? f.scope : 'general';
         const info = insertFund.run(
           id,
           code,
-          String(f.nameEn || 'Fund').trim().slice(0, 120),
-          String(f.nameHi || f.nameEn || 'Fund').trim().slice(0, 120),
-          String(f.nameUr || f.nameEn || 'Fund').trim().slice(0, 120),
+          nameEn,
+          nameHi,
+          nameUr,
+          desc,
           scope,
-          f.isRestricted ? 1 : 0,
-          String(f.restrictedRule || '').trim().slice(0, 300),
+          isRestrictedVal,
+          rule,
           openingBal,
-          100 + idx
+          100 + idx,
+          isActiveVal
         );
         if (info.changes > 0) restored.funds += 1;
-      } else if ((Number(existing.opening_balance || 0) === 0 || clearedDemoBeforeHydrate) && openingBal !== 0) {
-        updateFundOpening.run(openingBal, id);
+      } else {
+        const nextOpening =
+          openingBal !== 0 || Number(existing.opening_balance || 0) === 0 || clearedDemoBeforeHydrate
+            ? openingBal
+            : Number(existing.opening_balance || 0);
+        updateFundFromCloud.run(
+          code,
+          nameEn,
+          nameHi,
+          nameUr,
+          desc || existing.description || '',
+          scope,
+          isRestrictedVal,
+          rule || existing.restricted_rule || '',
+          nextOpening,
+          isActiveVal,
+          id
+        );
         restored.funds += 1;
       }
     });
+
+    // If Firestore holds an authoritative multi-fund snapshot (e.g., after a fund was deleted and remaining funds synced),
+    // remove any fresh default seed fund that was deleted in Firestore AND has zero linked financial records.
+    if (cloudFundIds.size >= 5) {
+      const localFunds = db.prepare(`SELECT id FROM funds`).all() as Array<{ id: string }>;
+      const countTxns = db.prepare(`SELECT COUNT(*) as c FROM transactions WHERE fund_id = ? OR target_fund_id = ?`);
+      const countStaff = db.prepare(`SELECT COUNT(*) as c FROM staff WHERE fund_id = ?`);
+      const countSubs = db.prepare(`SELECT COUNT(*) as c FROM payment_submissions WHERE fund_id = ?`);
+      const deleteSeedFund = db.prepare(`DELETE FROM funds WHERE id = ?`);
+      for (const lf of localFunds) {
+        if (cloudFundIds.has(lf.id)) continue;
+        const tCount = Number((countTxns.get(lf.id, lf.id) as { c: number } | undefined)?.c || 0);
+        const sCount = Number((countStaff.get(lf.id) as { c: number } | undefined)?.c || 0);
+        const pCount = Number((countSubs.get(lf.id) as { c: number } | undefined)?.c || 0);
+        if (tCount === 0 && sCount === 0 && pCount === 0) {
+          deleteSeedFund.run(lf.id);
+        }
+      }
+    }
 
     // Ensure we know valid fund IDs for transaction FK integrity
     const validFunds = new Set<string>(

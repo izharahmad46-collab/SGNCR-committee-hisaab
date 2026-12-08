@@ -239,6 +239,7 @@ export default function App() {
   const committeeRef = useRef<CommitteeProfile | null>(null);
   const firebaseUserRef = useRef<FirebaseUser | null>(null);
   const membersRef = useRef<MemberSummary[]>([]);
+  const fundsRef = useRef<FundSummary[]>([]);
   const initialDataLoadedRef = useRef<boolean>(false);
   const cloudHydrationStateRef = useRef<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const remoteHydrateTimerRef = useRef<number | null>(null);
@@ -258,6 +259,10 @@ export default function App() {
   useEffect(() => {
     membersRef.current = members;
   }, [members]);
+
+  useEffect(() => {
+    fundsRef.current = funds;
+  }, [funds]);
 
   useEffect(() => {
     initialDataLoadedRef.current = initialDataLoaded;
@@ -1137,7 +1142,7 @@ export default function App() {
           id: currentUser.id,
           fullName: currentUser.fullName,
         },
-        { members: membersRef.current }
+        { members: membersRef.current, funds: fundsRef.current }
       );
     });
 
@@ -1148,6 +1153,20 @@ export default function App() {
       const deletedId = evt.response.deletedMemberId ? String(evt.response.deletedMemberId) : '';
       if (deletedId) {
         setMembers((prev) => prev.filter((m) => m.id !== deletedId));
+      }
+      const deletedFundId = evt.response.deletedFundId ? String(evt.response.deletedFundId) : '';
+      if (deletedFundId) {
+        setFunds((prev) => prev.filter((f) => f.id !== deletedFundId));
+      }
+      if (evt.response.fund && typeof evt.response.fund === 'object' && evt.response.fund.id) {
+        const nextFund = evt.response.fund as FundSummary;
+        setFunds((prev) => {
+          const idx = prev.findIndex((f) => f.id === nextFund.id);
+          if (idx === -1) return [...prev, nextFund];
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], ...nextFund };
+          return copy;
+        });
       }
       if (evt.response.member && typeof evt.response.member === 'object' && evt.response.member.id) {
         const nextMember = evt.response.member as MemberSummary;

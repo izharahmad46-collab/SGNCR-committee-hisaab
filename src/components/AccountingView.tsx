@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Edit3,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import {
@@ -159,6 +160,148 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
   const [entryDesc, setEntryDesc] = useState('');
   const [entryReceiptUrl, setEntryReceiptUrl] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Fund Section Management Modals (Owner/Admin only)
+  const [showAddFundModal, setShowAddFundModal] = useState(false);
+  const [newFundForm, setNewFundForm] = useState({
+    code: '',
+    nameEn: '',
+    nameHi: '',
+    nameUr: '',
+    scope: 'general' as 'masjid' | 'madrasa' | 'restricted' | 'general',
+    openingBalance: '0',
+    description: '',
+    isRestricted: false,
+    restrictedRule: '',
+  });
+  const [editingFund, setEditingFund] = useState<FundSummary | null>(null);
+  const [editFundForm, setEditFundForm] = useState({
+    nameEn: '',
+    nameHi: '',
+    nameUr: '',
+    scope: 'general' as 'masjid' | 'madrasa' | 'restricted' | 'general',
+    openingBalance: '0',
+    description: '',
+    isRestricted: false,
+    restrictedRule: '',
+    isActive: true,
+  });
+  const [deleteFundTarget, setDeleteFundTarget] = useState<FundSummary | null>(null);
+  const [fundActionBusy, setFundActionBusy] = useState(false);
+
+  async function handleCreateFund(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin) return;
+    if (!newFundForm.nameEn.trim()) {
+      onNotify('Please enter a fund name.', 'error');
+      return;
+    }
+    setFundActionBusy(true);
+    try {
+      await apiRequest('/api/funds', {
+        method: 'POST',
+        body: {
+          code: newFundForm.code.trim(),
+          nameEn: newFundForm.nameEn.trim(),
+          nameHi: newFundForm.nameHi.trim() || newFundForm.nameEn.trim(),
+          nameUr: newFundForm.nameUr.trim() || newFundForm.nameEn.trim(),
+          scope: newFundForm.scope,
+          openingBalance: Number(newFundForm.openingBalance || 0),
+          description: newFundForm.description.trim(),
+          isRestricted: newFundForm.isRestricted,
+          restrictedRule: newFundForm.isRestricted
+            ? newFundForm.restrictedRule.trim() || newFundForm.description.trim()
+            : newFundForm.description.trim(),
+        },
+      });
+      onNotify(`New fund "${newFundForm.nameEn.trim()}" added and saved permanently.`);
+      setShowAddFundModal(false);
+      setNewFundForm({
+        code: '',
+        nameEn: '',
+        nameHi: '',
+        nameUr: '',
+        scope: 'general',
+        openingBalance: '0',
+        description: '',
+        isRestricted: false,
+        restrictedRule: '',
+      });
+      await onRefresh();
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to add new fund.', 'error');
+    } finally {
+      setFundActionBusy(false);
+    }
+  }
+
+  function openEditFundModal(f: FundSummary) {
+    if (!isAdmin) return;
+    setEditingFund(f);
+    setEditFundForm({
+      nameEn: f.nameEn || '',
+      nameHi: f.nameHi || '',
+      nameUr: f.nameUr || '',
+      scope: f.scope || 'general',
+      openingBalance: String(Number(f.openingBalance || 0)),
+      description: f.description || f.restrictedRule || '',
+      isRestricted: Boolean(f.isRestricted),
+      restrictedRule: f.restrictedRule || '',
+      isActive: f.isActive !== false,
+    });
+  }
+
+  async function handleSaveEditFund(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin || !editingFund) return;
+    if (!editFundForm.nameEn.trim()) {
+      onNotify('Fund name cannot be empty.', 'error');
+      return;
+    }
+    setFundActionBusy(true);
+    try {
+      await apiRequest(`/api/funds/${editingFund.id}`, {
+        method: 'PUT',
+        body: {
+          nameEn: editFundForm.nameEn.trim(),
+          nameHi: editFundForm.nameHi.trim() || editFundForm.nameEn.trim(),
+          nameUr: editFundForm.nameUr.trim() || editFundForm.nameEn.trim(),
+          scope: editFundForm.scope,
+          openingBalance: Number(editFundForm.openingBalance || 0),
+          description: editFundForm.description.trim(),
+          isRestricted: editFundForm.isRestricted,
+          restrictedRule: editFundForm.isRestricted
+            ? editFundForm.restrictedRule.trim() || editFundForm.description.trim()
+            : editFundForm.description.trim(),
+          isActive: editFundForm.isActive,
+        },
+      });
+      onNotify(`Fund "${editFundForm.nameEn.trim()}" updated and saved permanently.`);
+      setEditingFund(null);
+      await onRefresh();
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to update fund.', 'error');
+    } finally {
+      setFundActionBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteFund() {
+    if (!isAdmin || !deleteFundTarget) return;
+    setFundActionBusy(true);
+    try {
+      await apiRequest(`/api/funds/${deleteFundTarget.id}`, {
+        method: 'DELETE',
+      });
+      onNotify(`Fund "${fundLabel(deleteFundTarget)}" deleted permanently.`);
+      setDeleteFundTarget(null);
+      await onRefresh();
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to delete fund.', 'error');
+    } finally {
+      setFundActionBusy(false);
+    }
+  }
 
   const masjidStats = useMemo(() => {
     const f = funds.find((x) => x.id === 'masjid_general');
@@ -442,7 +585,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Separate Physical Cash</div>
           </div>
           <div>
-            <div className="text-slate-500 dark:text-slate-400">Sum of 10 Virtual Funds</div>
+            <div className="text-slate-500 dark:text-slate-400">Sum of {toDisplayDigits(funds.length, numerals)} Virtual Funds</div>
             <div className="font-data font-bold text-sm text-[#0B4F32] dark:text-emerald-400 mt-0.5">
               {formatINR(reconciliation.sumOfVirtualFunds, numerals)}
             </div>
@@ -453,76 +596,127 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
         </div>
       )}
 
-      {/* TAB 1: ALL 10 SEPARATE FUNDS */}
+      {/* TAB 1: ALL SEPARATE FUNDS (DYNAMIC LIST) */}
       {subTab === 'funds' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {funds.map((f) => (
-            <div
-              key={f.id}
-              className="p-5 rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">{fundLabel(f)}</h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                      {f.code} · {f.isRestricted ? 'Restricted Purpose Fund' : 'General Committee Fund'}
-                    </p>
-                  </div>
-                  <div className="text-right">
-                    <div className="text-xl font-bold font-data text-[#0B4F32] dark:text-emerald-400">
-                      {formatINR(f.currentBalance, numerals)}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">Current Balance</div>
-                  </div>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-2.5 leading-relaxed">
-                  {f.restrictedRule}
-                </p>
+        <div className="space-y-4">
+          {isAdmin && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                Showing {toDisplayDigits(funds.length, numerals)} committee funds
               </div>
-
-              <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
-                <div>
-                  <div className="text-slate-500 dark:text-slate-400">Opening</div>
-                  <div className="font-data font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
-                    {formatINR(f.openingBalance, numerals)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500 dark:text-slate-400">Verified Income</div>
-                  <div className="font-data font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                    +{formatINR(f.totalIncome, numerals)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-500 dark:text-slate-400">Verified Expense</div>
-                  <div className="font-data font-semibold text-rose-700 dark:text-rose-400 mt-0.5">
-                    -{formatINR(f.totalExpense, numerals)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 text-xs pt-2 border-t border-slate-100 dark:border-slate-800">
-                <span className="text-slate-500 dark:text-slate-400">
-                  {toDisplayDigits(f.transactionCount, numerals)} entries
-                  {f.pendingCount > 0 ? ` · ${toDisplayDigits(f.pendingCount, numerals)} pending approval` : ''}
-                  {f.transfersIn - f.transfersOut !== 0
-                    ? ` · Net Transfer: ${formatINR(f.transfersIn - f.transfersOut, numerals)}`
-                    : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFundFilter(f.id);
-                    setSubTab('ledger');
-                  }}
-                  className="font-semibold text-[#0B4F32] dark:text-emerald-400 hover:underline whitespace-nowrap"
-                >
-                  View Ledger →
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddFundModal(true)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add New Fund</span>
+              </button>
             </div>
-          ))}
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {funds.map((f) => (
+              <div
+                key={f.id}
+                className={`p-5 rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4 ${
+                  f.isActive === false ? 'opacity-75' : ''
+                }`}
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">{fundLabel(f)}</h3>
+                        {f.isActive === false && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                            INACTIVE
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {f.code} · {f.isRestricted ? 'Restricted Purpose Fund' : 'General Committee Fund'}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-xl font-bold font-data text-[#0B4F32] dark:text-emerald-400">
+                        {formatINR(f.currentBalance, numerals)}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Current Balance</div>
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-2.5 leading-relaxed">
+                    {f.description || f.restrictedRule}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Opening</div>
+                    <div className="font-data font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                      {formatINR(f.openingBalance, numerals)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Verified Income</div>
+                    <div className="font-data font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                      +{formatINR(f.totalIncome, numerals)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-slate-500 dark:text-slate-400">Verified Expense</div>
+                    <div className="font-data font-semibold text-rose-700 dark:text-rose-400 mt-0.5">
+                      -{formatINR(f.totalExpense, numerals)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {toDisplayDigits(f.transactionCount, numerals)} entries
+                    {f.pendingCount > 0 ? ` · ${toDisplayDigits(f.pendingCount, numerals)} pending approval` : ''}
+                    {f.transfersIn - f.transfersOut !== 0
+                      ? ` · Net Transfer: ${formatINR(f.transfersIn - f.transfersOut, numerals)}`
+                      : ''}
+                  </span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {isAdmin && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditFundModal(f)}
+                          title="Edit Fund"
+                          className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteFundTarget(f)}
+                          title="Delete Fund"
+                          className="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFundFilter(f.id);
+                        setSubTab('ledger');
+                      }}
+                      className="font-semibold text-[#0B4F32] dark:text-emerald-400 hover:underline whitespace-nowrap"
+                    >
+                      View Ledger →
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -636,7 +830,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
               onChange={(e) => setFundFilter(e.target.value)}
               className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#121D18] text-sm"
             >
-              <option value="all">All 10 Funds</option>
+              <option value="all">All {toDisplayDigits(funds.length, numerals)} Funds</option>
               {funds.map((f) => (
                 <option key={f.id} value={f.id}>
                   {fundLabel(f)}
@@ -1155,6 +1349,362 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
               </button>
             </div>
             <img src={receiptPreview} alt="Bill receipt" className="w-full max-h-[70vh] object-contain rounded-xl" />
+          </div>
+        </div>
+      )}
+      {/* Add New Fund Modal (Owner/Admin only) */}
+      {showAddFundModal && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">Add New Fund</h3>
+              <button
+                type="button"
+                onClick={() => setShowAddFundModal(false)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateFund} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Name (English) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newFundForm.nameEn}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, nameEn: e.target.value })}
+                    placeholder="e.g. Construction Fund"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Code (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newFundForm.code}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, code: e.target.value.toUpperCase() })}
+                    placeholder="Auto-generated if blank"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data uppercase"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Name (Hindi)
+                  </label>
+                  <input
+                    type="text"
+                    value={newFundForm.nameHi}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, nameHi: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Name (Urdu)
+                  </label>
+                  <input
+                    type="text"
+                    value={newFundForm.nameUr}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, nameUr: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Opening Amount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={newFundForm.openingBalance}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, openingBalance: e.target.value })}
+                    placeholder="0"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Category / Scope
+                  </label>
+                  <select
+                    value={newFundForm.scope}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, scope: e.target.value as any })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  >
+                    <option value="general">General</option>
+                    <option value="masjid">Masjid</option>
+                    <option value="madrasa">Madrasa</option>
+                    <option value="restricted">Restricted Purpose</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Details / Purpose
+                </label>
+                <textarea
+                  rows={2}
+                  value={newFundForm.description}
+                  onChange={(e) => setNewFundForm({ ...newFundForm, description: e.target.value })}
+                  placeholder="Describe the purpose and usage details of this fund..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newFundForm.isRestricted}
+                  onChange={(e) => setNewFundForm({ ...newFundForm, isRestricted: e.target.checked })}
+                />
+                <span>Restricted Purpose Fund</span>
+              </label>
+              {newFundForm.isRestricted && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Restriction Rule
+                  </label>
+                  <input
+                    type="text"
+                    value={newFundForm.restrictedRule}
+                    onChange={(e) => setNewFundForm({ ...newFundForm, restrictedRule: e.target.value })}
+                    placeholder="e.g. Reserved strictly for construction or relief work"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddFundModal(false)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={fundActionBusy}
+                  className="min-h-[40px] px-5 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold disabled:opacity-60"
+                >
+                  {fundActionBusy ? 'Saving...' : 'Add New Fund'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Fund Modal (Owner/Admin only) */}
+      {editingFund && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                Edit Fund ({editingFund.code})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingFund(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditFund} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Name (English) *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editFundForm.nameEn}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, nameEn: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Opening Amount (₹)
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editFundForm.openingBalance}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, openingBalance: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Name (Hindi)
+                  </label>
+                  <input
+                    type="text"
+                    value={editFundForm.nameHi}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, nameHi: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Name (Urdu)
+                  </label>
+                  <input
+                    type="text"
+                    value={editFundForm.nameUr}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, nameUr: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Category / Scope
+                  </label>
+                  <select
+                    value={editFundForm.scope}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, scope: e.target.value as any })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  >
+                    <option value="general">General</option>
+                    <option value="masjid">Masjid</option>
+                    <option value="madrasa">Madrasa</option>
+                    <option value="restricted">Restricted Purpose</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Details / Description
+                </label>
+                <textarea
+                  rows={2}
+                  value={editFundForm.description}
+                  onChange={(e) => setEditFundForm({ ...editFundForm, description: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div className="flex flex-wrap gap-4">
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editFundForm.isRestricted}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, isRestricted: e.target.checked })}
+                  />
+                  <span>Restricted Purpose Fund</span>
+                </label>
+                <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editFundForm.isActive}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, isActive: e.target.checked })}
+                  />
+                  <span>Fund is Active</span>
+                </label>
+              </div>
+              {editFundForm.isRestricted && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Restriction Rule
+                  </label>
+                  <input
+                    type="text"
+                    value={editFundForm.restrictedRule}
+                    onChange={(e) => setEditFundForm({ ...editFundForm, restrictedRule: e.target.value })}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingFund(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={fundActionBusy}
+                  className="min-h-[40px] px-5 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-semibold disabled:opacity-60"
+                >
+                  {fundActionBusy ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Fund Confirmation Modal (Owner/Admin only) */}
+      {deleteFundTarget && isAdmin && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-base font-bold text-rose-700 dark:text-rose-400">Delete Fund Confirmation</h3>
+              <button
+                type="button"
+                onClick={() => setDeleteFundTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-700 dark:text-slate-300">
+              Are you sure you want to permanently delete{' '}
+              <span className="font-bold text-slate-900 dark:text-slate-100">{fundLabel(deleteFundTarget)}</span>{' '}
+              ({deleteFundTarget.code})?
+            </p>
+            <div className="mt-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-1">
+              <div>
+                Current Balance:{' '}
+                <span className="font-data font-bold text-slate-900 dark:text-slate-100">
+                  {formatINR(deleteFundTarget.currentBalance, numerals)}
+                </span>
+              </div>
+              <div>
+                Linked Entries:{' '}
+                <span className="font-data font-semibold">
+                  {toDisplayDigits(deleteFundTarget.transactionCount, numerals)}
+                </span>
+              </div>
+            </div>
+            {deleteFundTarget.transactionCount > 0 ? (
+              <div className="mt-3 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  This fund has linked financial transactions. To protect existing financial records, it cannot be permanently deleted while entries exist.
+                </span>
+              </div>
+            ) : (
+              <p className="mt-3 text-xs text-rose-600 dark:text-rose-400">
+                This action will permanently remove the fund from the list and Firebase database.
+              </p>
+            )}
+            <div className="flex justify-end gap-2 mt-5">
+              <button
+                type="button"
+                onClick={() => setDeleteFundTarget(null)}
+                className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+              >
+                {t(lang, 'cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={fundActionBusy || deleteFundTarget.transactionCount > 0}
+                onClick={handleConfirmDeleteFund}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {fundActionBusy ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
           </div>
         </div>
       )}
