@@ -147,6 +147,19 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
   const [correctReason, setCorrectReason] = useState('');
   const [receiptPreview, setReceiptPreview] = useState<string | null>(null);
 
+  // Owner-Only Direct Edit & Delete Fund Entry Modals
+  const [editEntryTarget, setEditEntryTarget] = useState<TransactionRecord | null>(null);
+  const [editEntryAmount, setEditEntryAmount] = useState('');
+  const [editEntryDate, setEditEntryDate] = useState('');
+  const [editEntryFundId, setEditEntryFundId] = useState('');
+  const [editEntryMethod, setEditEntryMethod] = useState<'Cash' | 'UPI' | 'Bank'>('Cash');
+  const [editEntryCategory, setEditEntryCategory] = useState('');
+  const [editEntryParty, setEditEntryParty] = useState('');
+  const [editEntryDesc, setEditEntryDesc] = useState('');
+  const [editEntryReason, setEditEntryReason] = useState('');
+  const [deleteEntryTarget, setDeleteEntryTarget] = useState<TransactionRecord | null>(null);
+  const [deleteEntryReason, setDeleteEntryReason] = useState('');
+
   // New Entry form
   const [entryType, setEntryType] = useState<'income' | 'expense' | 'transfer'>('expense');
   const [entryFundId, setEntryFundId] = useState('masjid_general');
@@ -236,7 +249,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
   }
 
   function openEditFundModal(f: FundSummary) {
-    if (!isAdmin) return;
+    if (!isOwner) return;
     setEditingFund(f);
     setEditFundForm({
       nameEn: f.nameEn || '',
@@ -253,7 +266,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
 
   async function handleSaveEditFund(e: React.FormEvent) {
     e.preventDefault();
-    if (!isAdmin || !editingFund) return;
+    if (!isOwner || !editingFund) return;
     if (!editFundForm.nameEn.trim()) {
       onNotify('Fund name cannot be empty.', 'error');
       return;
@@ -287,7 +300,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
   }
 
   async function handleConfirmDeleteFund() {
-    if (!isAdmin || !deleteFundTarget) return;
+    if (!isOwner || !deleteFundTarget) return;
     setFundActionBusy(true);
     try {
       await apiRequest(`/api/funds/${deleteFundTarget.id}`, {
@@ -449,6 +462,106 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
     setCorrectCategory(tx.category || '');
     setCorrectDesc(tx.description || '');
     setCorrectReason('');
+  }
+
+  function openOwnerEditEntry(tx: TransactionRecord) {
+    if (!isOwner) return;
+    setEditEntryTarget(tx);
+    setEditEntryAmount(String(tx.amount));
+    setEditEntryDate(tx.date || new Date().toISOString().slice(0, 10));
+    setEditEntryFundId(tx.fundId || 'masjid_general');
+    setEditEntryMethod(tx.paymentMethod === 'UPI' || tx.paymentMethod === 'Bank' ? tx.paymentMethod : 'Cash');
+    setEditEntryCategory(tx.category || '');
+    setEditEntryParty(tx.partyName || '');
+    setEditEntryDesc(tx.description || '');
+    setEditEntryReason('');
+  }
+
+  async function handleSaveOwnerEditEntry(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editEntryTarget || !isOwner) return;
+    const nextAmt = Number(editEntryAmount);
+    if (!Number.isFinite(nextAmt) || nextAmt <= 0) {
+      onNotify('Please enter a valid positive amount.', 'error');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await apiRequest(`/api/transactions/${editEntryTarget.id}`, {
+        method: 'PUT',
+        body: {
+          amount: nextAmt,
+          date: editEntryDate,
+          fundId: editEntryFundId,
+          paymentMethod: editEntryMethod,
+          category: editEntryCategory.trim(),
+          partyName: editEntryParty.trim(),
+          description: editEntryDesc.trim(),
+          reason:
+            editEntryReason.trim() ||
+            `Owner edited fund entry ${editEntryTarget.txnNumber} (₹${editEntryTarget.amount} → ₹${nextAmt})`,
+          txnFallback: {
+            id: editEntryTarget.id,
+            txnNumber: editEntryTarget.txnNumber,
+            date: editEntryTarget.date,
+            type: editEntryTarget.type,
+            category: editEntryTarget.category,
+            fundId: editEntryTarget.fundId,
+            targetFundId: editEntryTarget.targetFundId,
+            paymentMethod: editEntryTarget.paymentMethod,
+            amount: editEntryTarget.amount,
+            partyName: editEntryTarget.partyName,
+            description: editEntryTarget.description,
+            status: editEntryTarget.status,
+            createdBy: editEntryTarget.createdBy,
+            createdByName: editEntryTarget.createdByName,
+          },
+        },
+      });
+      const oldAmt = editEntryTarget.amount;
+      const txnNo = editEntryTarget.txnNumber;
+      setEditEntryTarget(null);
+      setEditEntryReason('');
+      await onRefresh();
+      onNotify(
+        `Entry ${txnNo} updated (${formatINR(oldAmt, numerals)} → ${formatINR(nextAmt, numerals)}). Total Fund recalculated & audit logged.`,
+        'success'
+      );
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to update fund entry.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleConfirmOwnerDeleteEntry(e: React.FormEvent) {
+    e.preventDefault();
+    if (!deleteEntryTarget || !isOwner) return;
+    setSubmitting(true);
+    try {
+      const txnNo = deleteEntryTarget.txnNumber;
+      const oldAmt = deleteEntryTarget.amount;
+      await apiRequest(`/api/transactions/${deleteEntryTarget.id}`, {
+        method: 'DELETE',
+        body: {
+          oldAmount: oldAmt,
+          reason:
+            deleteEntryReason.trim() ||
+            `Owner deleted fund entry ${txnNo} (${formatINR(oldAmt, numerals)})`,
+        },
+      });
+      setDeleteEntryTarget(null);
+      setDeleteEntryReason('');
+      await onRefresh();
+      onNotify(
+        `Entry ${txnNo} (${formatINR(oldAmt, numerals)}) deleted permanently. Total Fund recalculated & audit logged.`,
+        'success'
+      );
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to delete fund entry.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function handleConfirmCorrection(e: React.FormEvent) {
@@ -680,12 +793,12 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                       : ''}
                   </span>
                   <div className="flex items-center gap-2 flex-wrap">
-                    {isAdmin && (
+                    {isOwner && (
                       <>
                         <button
                           type="button"
                           onClick={() => openEditFundModal(f)}
-                          title="Edit Fund"
+                          title="Edit Fund (Owner Only)"
                           className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
@@ -694,7 +807,7 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setDeleteFundTarget(f)}
-                          title="Delete Fund"
+                          title="Delete Fund (Owner Only)"
                           className="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 font-semibold inline-flex items-center gap-1 whitespace-nowrap"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -786,20 +899,45 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                             {tx.txnNumber} · {tx.date} · {tx.paymentMethod} · By {tx.createdByName}
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
-                          <div
-                            className={`text-sm font-bold font-data ${
-                              tx.type === 'income'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : tx.type === 'expense'
-                                ? 'text-rose-700 dark:text-rose-400'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : '⇄ '}
-                            {formatINR(tx.amount, numerals)}
+                        <div className="flex items-center gap-3 shrink-0">
+                          <div className="text-right">
+                            <div
+                              className={`text-sm font-bold font-data ${
+                                tx.type === 'income'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : tx.type === 'expense'
+                                  ? 'text-rose-700 dark:text-rose-400'
+                                  : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {tx.type === 'income' ? '+' : tx.type === 'expense' ? '-' : '⇄ '}
+                              {formatINR(tx.amount, numerals)}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">{tx.status}</div>
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">{tx.status}</div>
+                          {isOwner && tx.status !== 'reversed' && tx.status !== 'rejected' && (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openOwnerEditEntry(tx)}
+                                title="Edit Fund Entry Amount / Details (Owner Only)"
+                                className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDeleteEntryTarget(tx);
+                                  setDeleteEntryReason('');
+                                }}
+                                title="Delete Fund Entry (Owner Only)"
+                                className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -922,12 +1060,12 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                             <FileImage className="w-4 h-4" />
                           </button>
                         )}
-                        {isOwner && tx.status === 'approved' && (
+                        {isOwner && tx.status !== 'reversed' && tx.status !== 'rejected' && (
                           <>
                             <button
                               type="button"
-                              onClick={() => openOwnerCorrection(tx)}
-                              title="Owner Authorized Correction Entry (reverses original & posts corrected record)"
+                              onClick={() => openOwnerEditEntry(tx)}
+                              title="Edit Fund Entry Amount / Date / Details (Owner Only)"
                               className="p-1.5 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30"
                             >
                               <Edit3 className="w-4 h-4" />
@@ -935,14 +1073,27 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                setReverseTarget(tx);
-                                setReverseReason('');
+                                setDeleteEntryTarget(tx);
+                                setDeleteEntryReason('');
                               }}
-                              title="Owner Audited Reversal (preserves original entry)"
-                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                              title="Delete Fund Entry Permanently (Owner Only)"
+                              className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30"
                             >
-                              <RotateCcw className="w-4 h-4" />
+                              <Trash2 className="w-4 h-4" />
                             </button>
+                            {tx.status === 'approved' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReverseTarget(tx);
+                                  setReverseReason('');
+                                }}
+                                title="Owner Audited Reversal (preserves original entry)"
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                <RotateCcw className="w-4 h-4" />
+                              </button>
+                            )}
                           </>
                         )}
                       </div>
@@ -1500,8 +1651,8 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
         </div>
       )}
 
-      {/* Edit Fund Modal (Owner/Admin only) */}
-      {editingFund && isAdmin && (
+      {/* Edit Fund Modal (Strictly Owner Only) */}
+      {editingFund && isOwner && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6 max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between mb-4">
@@ -1643,8 +1794,8 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
         </div>
       )}
 
-      {/* Delete Fund Confirmation Modal (Owner/Admin only) */}
-      {deleteFundTarget && isAdmin && (
+      {/* Delete Fund Confirmation Modal (Strictly Owner Only) */}
+      {deleteFundTarget && isOwner && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
             <div className="flex items-center justify-between mb-3">
@@ -1705,6 +1856,243 @@ export const AccountingView: React.FC<AccountingViewProps> = ({
                 {fundActionBusy ? 'Deleting...' : 'Confirm Delete'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Owner-Only Direct Edit Fund Entry Modal (Increase/Decrease Amount + Auto Recalculate + Audit Log) */}
+      {editEntryTarget && isOwner && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                Edit Fund Entry (Owner Only)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditEntryTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4 leading-relaxed">
+              Editing <strong className="font-data text-slate-800 dark:text-slate-200">{editEntryTarget.txnNumber}</strong>{' '}
+              (Original Amount: <strong className="font-data">{formatINR(editEntryTarget.amount, numerals)}</strong>).
+              Total Fund balance will automatically recalculate and an immutable audit record will be saved.
+            </p>
+            <form onSubmit={handleSaveOwnerEditEntry} className="space-y-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Amount (₹) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="any"
+                    required
+                    value={editEntryAmount}
+                    onChange={(e) => setEditEntryAmount(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                  />
+                  {Number(editEntryAmount) > 0 && Number(editEntryAmount) !== editEntryTarget.amount && (
+                    <div className="text-[11px] font-semibold mt-1 text-amber-700 dark:text-amber-300">
+                      Change:{' '}
+                      {Number(editEntryAmount) > editEntryTarget.amount ? '+' : '-'}
+                      {formatINR(Math.abs(Number(editEntryAmount) - editEntryTarget.amount), numerals)}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Date *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={editEntryDate}
+                    onChange={(e) => setEditEntryDate(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Fund Account *
+                  </label>
+                  <select
+                    value={editEntryFundId}
+                    onChange={(e) => setEditEntryFundId(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  >
+                    {funds.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {fundLabel(f)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Payment Method *
+                  </label>
+                  <select
+                    value={editEntryMethod}
+                    onChange={(e) => setEditEntryMethod(e.target.value as 'Cash' | 'UPI' | 'Bank')}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  >
+                    <option value="Cash">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Bank">Bank Transfer</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Category *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editEntryCategory}
+                    onChange={(e) => setEditEntryCategory(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Party / Donor / Payee *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={editEntryParty}
+                    onChange={(e) => setEditEntryParty(e.target.value)}
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Description / Details
+                </label>
+                <input
+                  type="text"
+                  value={editEntryDesc}
+                  onChange={(e) => setEditEntryDesc(e.target.value)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Audit Note / Reason (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={editEntryReason}
+                  onChange={(e) => setEditEntryReason(e.target.value)}
+                  placeholder="e.g. Updated amount after verifying cash receipt"
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditEntryTarget(null)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-sm font-semibold disabled:opacity-60"
+                >
+                  {submitting ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Owner-Only Delete Fund Entry Confirmation Modal */}
+      {deleteEntryTarget && isOwner && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-base font-bold text-rose-700 dark:text-rose-400">
+                Delete Fund Entry (Owner Only)
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteEntryTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-700 dark:text-slate-300">
+              Are you sure you want to permanently delete entry{' '}
+              <strong className="font-data text-slate-900 dark:text-slate-100">{deleteEntryTarget.txnNumber}</strong>?
+            </p>
+            <div className="mt-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-1">
+              <div>
+                Party / Details:{' '}
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  {deleteEntryTarget.category} — {deleteEntryTarget.partyName}
+                </span>
+              </div>
+              <div>
+                Date: <span className="font-data font-semibold">{deleteEntryTarget.date}</span>
+              </div>
+              <div>
+                Amount:{' '}
+                <span className="font-data font-bold text-rose-700 dark:text-rose-400">
+                  {formatINR(deleteEntryTarget.amount, numerals)}
+                </span>
+              </div>
+            </div>
+            <p className="mt-2.5 text-xs text-slate-500 dark:text-slate-400">
+              Total Fund balance will recalculate automatically and this deletion will be recorded in the Audit Trail with your Owner name.
+            </p>
+            <form onSubmit={handleConfirmOwnerDeleteEntry} className="mt-3.5 space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Audit Reason (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={deleteEntryReason}
+                  onChange={(e) => setDeleteEntryReason(e.target.value)}
+                  placeholder="e.g. Duplicate entry removed by Owner"
+                  className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setDeleteEntryTarget(null)}
+                  className="min-h-[40px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[40px] px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {submitting ? 'Deleting...' : 'Confirm Delete'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

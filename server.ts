@@ -3284,7 +3284,7 @@ app.post('/api/funds', requireAuth, requireAdmin, (req, res) => {
   });
 });
 
-app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
+app.put('/api/funds/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   let existing = db.prepare(`SELECT * FROM funds WHERE id = ?`).get(id) as any;
   const {
@@ -3432,7 +3432,7 @@ app.put('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
   });
 });
 
-app.delete('/api/funds/:id', requireAuth, requireAdmin, (req, res) => {
+app.delete('/api/funds/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
   const existing = db.prepare(`SELECT * FROM funds WHERE id = ?`).get(id) as any;
   if (!existing) {
@@ -3586,10 +3586,10 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req, res) => {
 app.get('/api/admin/roles', requireAuth, requireAdmin, (_req, res) => {
   const admins = db
     .prepare(
-      `SELECT id, username, full_name, role, member_id, phone, two_factor_enabled, is_active, created_at
+      `SELECT id, username, full_name, role, member_id, phone, firebase_email, two_factor_enabled, is_active, created_at
        FROM users
-       WHERE role IN ('admin_main', 'admin_secondary')
-       ORDER BY CASE WHEN role = 'admin_main' THEN 1 ELSE 2 END ASC`
+       WHERE role IN ('admin_main', 'admin_secondary', 'committee_admin')
+       ORDER BY CASE WHEN role = 'admin_main' THEN 1 WHEN role = 'admin_secondary' THEN 2 ELSE 3 END ASC`
     )
     .all() as Array<any>;
 
@@ -3611,6 +3611,7 @@ app.get('/api/admin/roles', requireAuth, requireAdmin, (_req, res) => {
       role: a.role,
       memberId: a.member_id,
       phone: a.phone,
+      firebaseEmail: a.firebase_email || '',
       twoFactorEnabled: Boolean(a.two_factor_enabled),
       isActive: Boolean(a.is_active),
       createdAt: a.created_at,
@@ -3626,19 +3627,70 @@ app.get('/api/admin/roles', requireAuth, requireAdmin, (_req, res) => {
       memberStatus: u.member_status || 'active',
       createdAt: u.created_at,
     })),
-    maxAdmins: 2,
-    canAddSecondaryAdmin: admins.length < 2,
+    maxAdmins: 20,
+    canAddSecondaryAdmin: admins.length < 20,
   });
 });
 
 app.post('/api/admin/roles/promote', requireAuth, requireAdmin, (req, res) => {
   const { userId, memberId, reason, targetRole } = req.body || {};
 
-  const targetUser = userId
+  let targetUser = userId
     ? (db.prepare(`SELECT * FROM users WHERE id = ?`).get(String(userId)) as any)
     : memberId
     ? (db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(String(memberId)) as any)
     : null;
+
+  // If member exists in members table (e.g. synced from Firestore) without a local users login row yet,
+  // auto-provision the linked user record cleanly so promotion never fails with 404.
+  if (!targetUser && memberId) {
+    const memberRow = db.prepare(`SELECT * FROM members WHERE id = ?`).get(String(memberId)) as any;
+    if (memberRow) {
+      const existingByCode = db
+        .prepare(`SELECT * FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1`)
+        .get(String(memberRow.member_code || '')) as any;
+      if (existingByCode && existingByCode.role !== 'owner') {
+        if (!existingByCode.member_id) {
+          db.prepare(`UPDATE users SET member_id = ? WHERE id = ?`).run(memberRow.id, existingByCode.id);
+        }
+        targetUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(existingByCode.id) as any;
+      } else {
+        const newUserId = `usr_${crypto.randomBytes(6).toString('hex')}`;
+        let baseUsername = String(memberRow.member_code || `M-${memberRow.id.slice(-4)}`)
+          .trim()
+          .replace(/[^a-zA-Z0-9._@-]/g, '')
+          .slice(0, 40);
+        if (baseUsername.length < 3) baseUsername = `mem_${crypto.randomBytes(3).toString('hex')}`;
+        if (db.prepare(`SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)`).get(baseUsername)) {
+          baseUsername = `${baseUsername.slice(0, 32)}_${crypto.randomBytes(2).toString('hex')}`;
+        }
+        const passHash = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+        const now = new Date().toISOString();
+        const isActive = memberRow.status === 'inactive' ? 0 : 1;
+        db.prepare(
+          `INSERT INTO users (
+             id, username, password_hash, full_name, role, member_id, phone,
+             two_factor_enabled, two_factor_secret, is_active, account_status,
+             firebase_email, permissions_json, owner_pin_hash, credentials_claimed, joining_date, village, created_at
+           ) VALUES (?, ?, ?, ?, 'member', ?, ?, 0, '123456', ?, ?, '', ?, '', 1, ?, ?, ?)`
+        ).run(
+          newUserId,
+          baseUsername,
+          passHash,
+          String(memberRow.full_name || 'Member').slice(0, 120),
+          memberRow.id,
+          String(memberRow.phone || '').slice(0, 24),
+          isActive,
+          isActive ? 'active' : 'inactive',
+          JSON.stringify(parseAdminPermissions(undefined, 'member')),
+          String(memberRow.joining_date || getTodayISO()),
+          String(memberRow.village || '').slice(0, 160),
+          now
+        );
+        targetUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(newUserId) as any;
+      }
+    }
+  }
 
   if (!targetUser) {
     res.status(404).json({ error: 'Selected member account was not found in your committee.' });
@@ -3723,13 +3775,16 @@ app.post('/api/admin/roles/promote', requireAuth, requireAdmin, (req, res) => {
     targetRole: 'admin',
   });
 
+  const updatedPromotedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(targetUser.id) as any;
   broadcastUpdate('all');
   res.json({
     ok: true,
     userId: targetUser.id,
+    memberId: updatedPromotedUser?.member_id || targetUser.member_id || null,
     username: targetUser.username,
     fullName: targetUser.full_name,
     role: nextRole,
+    account: updatedPromotedUser ? serializeUserRow(updatedPromotedUser) : null,
   });
 });
 
@@ -3780,8 +3835,15 @@ app.post('/api/admin/roles/revoke', requireAuth, requireOwner, (req, res) => {
     reason: String(reason || 'Administrator demoted to Member by Committee Owner').slice(0, 400),
   });
 
+  const updatedRevokedUser = db.prepare(`SELECT * FROM users WHERE id = ?`).get(targetUser.id) as any;
   broadcastUpdate('all');
-  res.json({ ok: true, userId: targetUser.id, role: 'member' });
+  res.json({
+    ok: true,
+    userId: targetUser.id,
+    role: 'member',
+    previousRole: prevRole,
+    account: updatedRevokedUser ? serializeUserRow(updatedRevokedUser) : null,
+  });
 });
 
 // ---------- MEMBERS, MONTHLY DUES & PARTIAL CONTRIBUTIONS ----------
@@ -5302,10 +5364,62 @@ app.post('/api/transactions/:id/correct', requireAuth, requireOwner, (req, res) 
   });
 });
 
-// Phase 2 Financial Record Protection: Strictly Owner-only — Admins can NEVER modify saved financial records
+// Phase 2 Financial Record Protection: Strictly Owner-only — Admins & Members can NEVER edit or delete saved Fund entries
 app.put('/api/transactions/:id', requireAuth, requireOwner, (req, res) => {
   const { id } = req.params;
-  const txn = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as any;
+  let txn = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as any;
+
+  // Auto-upsert from Firestore fallback if Render SQLite restarted before Owner edited this entry
+  if (!txn && req.body?.txnFallback && typeof req.body.txnFallback === 'object') {
+    const fb = req.body.txnFallback;
+    const fbAmt = Number(fb.amount || req.body?.amount || 0);
+    if (Number.isFinite(fbAmt) && fbAmt > 0) {
+      const fbDate =
+        typeof fb.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fb.date) ? fb.date : getTodayISO();
+      const fbMonth = fbDate.slice(0, 7);
+      const fbType = ['income', 'expense', 'transfer', 'reversal'].includes(String(fb.type))
+        ? String(fb.type)
+        : 'income';
+      const fbMethod = ['Cash', 'UPI', 'Bank'].includes(String(fb.paymentMethod)) ? String(fb.paymentMethod) : 'Cash';
+      const fbFundId = String(fb.fundId || 'masjid_general');
+      const fundExists = db.prepare(`SELECT id FROM funds WHERE id = ?`).get(fbFundId);
+      const safeFundId = fundExists ? fbFundId : 'masjid_general';
+      const fbTxnNo = String(fb.txnNumber || id).slice(0, 48);
+      db.prepare(
+        `INSERT OR IGNORE INTO transactions (
+          id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id,
+          bank_account_id, payment_method, amount, party_name, member_id, description, receipt_url,
+          status, created_by, created_by_name, approved_by, approved_by_name, is_demo
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+      ).run(
+        id,
+        fbTxnNo,
+        fbDate,
+        new Date().toISOString(),
+        fbMonth,
+        fbType,
+        String(fb.category || 'General').trim().slice(0, 80),
+        safeFundId,
+        fb.targetFundId ? String(fb.targetFundId) : null,
+        fbMethod === 'Cash' ? null : SINGLE_BANK_ID,
+        fbMethod,
+        fbAmt,
+        String(fb.partyName || 'Committee Member').trim().slice(0, 160),
+        fb.memberId ? String(fb.memberId) : null,
+        String(fb.description || '').trim().slice(0, 500),
+        null,
+        ['approved', 'pending_approval', 'rejected', 'reversed'].includes(String(fb.status))
+          ? String(fb.status)
+          : 'approved',
+        String(fb.createdBy || req.user!.id),
+        String(fb.createdByName || req.user!.fullName),
+        req.user!.id,
+        req.user!.fullName
+      );
+      txn = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as any;
+    }
+  }
+
   if (!txn) {
     res.status(404).json({ error: 'Transaction not found.' });
     return;
@@ -5315,29 +5429,63 @@ app.put('/api/transactions/:id', requireAuth, requireOwner, (req, res) => {
     return;
   }
   if (isMonthLocked(txn.month_key)) {
-    res.status(423).json({ error: `Month ${txn.month_key} is locked. Only Primary Admin can reopen it before editing notes.` });
+    res.status(423).json({ error: `Month ${txn.month_key} is locked. Reopen it before editing this entry.` });
     return;
   }
 
-  const { category, partyName, description, receiptUrl, reason, amount, fundId, type } = req.body || {};
-  if (
-    (amount !== undefined && Number(amount) !== Number(txn.amount)) ||
-    (fundId !== undefined && String(fundId) !== String(txn.fund_id)) ||
-    (type !== undefined && String(type) !== String(txn.type))
-  ) {
-    res.status(400).json({
-      error: 'Amount, fund, and type cannot be silently overwritten on posted entries. Use Official Reversal + new entry to preserve immutable accounting history.',
-    });
+  const { category, partyName, description, receiptUrl, reason, amount, date, fundId, paymentMethod } = req.body || {};
+
+  const oldAmount = Number(txn.amount);
+  const nextAmount = amount !== undefined && amount !== '' ? Number(amount) : oldAmount;
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0 || nextAmount > 100000000) {
+    res.status(400).json({ error: 'Amount must be a valid positive number (₹1 to ₹10,00,00,000).' });
     return;
   }
 
-  const cleanReason = String(reason || '').trim();
-  if (cleanReason.length < 5) {
-    res.status(400).json({ error: 'Please provide an audit reason (at least 5 characters) for updating this transaction.' });
+  const nextDate =
+    date !== undefined && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+      ? date.trim()
+      : String(txn.date);
+  const nextMonthKey = nextDate.slice(0, 7);
+  if (nextMonthKey !== txn.month_key && isMonthLocked(nextMonthKey)) {
+    res.status(423).json({ error: `Target month ${nextMonthKey} is locked. Reopen it before moving this entry.` });
+    return;
+  }
+
+  const nextFundId = fundId !== undefined && String(fundId).trim() ? String(fundId).trim() : String(txn.fund_id);
+  const fundRow = db.prepare(`SELECT id, name_en FROM funds WHERE id = ?`).get(nextFundId) as any;
+  if (!fundRow) {
+    res.status(400).json({ error: 'Selected fund account does not exist.' });
     return;
   }
 
   const nextCategory = category ? String(category).trim().slice(0, 80) : txn.category;
+  const restrictedDisallowedForZakat = [
+    'Electricity Bills',
+    'Water Bills',
+    'Construction Expenses',
+    'Cleaning Expenses',
+    'Imam Salary',
+  ];
+  if (
+    txn.type === 'expense' &&
+    (nextFundId === 'zakat' || nextFundId === 'fitra') &&
+    restrictedDisallowedForZakat.includes(nextCategory)
+  ) {
+    res.status(400).json({
+      error: `Restricted Fund Rule: ${nextFundId.toUpperCase()} Fund cannot be spent on "${nextCategory}".`,
+    });
+    return;
+  }
+
+  const nextMethod: 'Cash' | 'UPI' | 'Bank' =
+    paymentMethod === 'Cash' || paymentMethod === 'UPI' || paymentMethod === 'Bank'
+      ? paymentMethod
+      : txn.payment_method === 'UPI' || txn.payment_method === 'Bank'
+      ? txn.payment_method
+      : 'Cash';
+  const nextBankId = nextMethod === 'Cash' ? null : SINGLE_BANK_ID;
+
   const nextParty = partyName ? String(partyName).trim().slice(0, 160) : txn.party_name;
   const nextDesc = description !== undefined ? String(description).trim().slice(0, 500) : txn.description;
   let nextReceipt = txn.receipt_url;
@@ -5350,27 +5498,234 @@ app.put('/api/transactions/:id', requireAuth, requireOwner, (req, res) => {
     nextReceipt = candidate || null;
   }
 
-  db.prepare(`UPDATE transactions SET category = ?, party_name = ?, description = ?, receipt_url = ? WHERE id = ?`).run(
-    nextCategory,
-    nextParty,
-    nextDesc,
-    nextReceipt,
-    id
-  );
+  const cleanReason =
+    String(reason || '').trim().slice(0, 400) ||
+    `Owner edited fund entry ${txn.txn_number}: ₹${oldAmount} → ₹${nextAmount}`;
+  const nowISO = new Date().toISOString();
 
-  addAuditLog({
-    adminId: req.user!.id,
-    adminName: req.user!.fullName,
-    action: 'TRANSACTION_UPDATED',
-    entityType: 'transaction',
-    entityId: id,
-    beforeData: { txnNumber: txn.txn_number, category: txn.category, partyName: txn.party_name, description: txn.description },
-    afterData: { txnNumber: txn.txn_number, category: nextCategory, partyName: nextParty, description: nextDesc },
-    reason: cleanReason,
+  const applyEdit = db.transaction(() => {
+    db.prepare(
+      `UPDATE transactions
+       SET date = ?, month_key = ?, fund_id = ?, bank_account_id = ?, payment_method = ?,
+           amount = ?, category = ?, party_name = ?, description = ?, receipt_url = ?
+       WHERE id = ?`
+    ).run(
+      nextDate,
+      nextMonthKey,
+      nextFundId,
+      nextBankId,
+      nextMethod,
+      nextAmount,
+      nextCategory,
+      nextParty,
+      nextDesc,
+      nextReceipt,
+      id
+    );
+
+    // Rebuild double-entry journal lines atomically so Trial Balance & Fund/Bank/Cash balances stay 100% reconciled
+    db.prepare(`DELETE FROM double_entry_lines WHERE transaction_id = ?`).run(id);
+    if (txn.status === 'approved') {
+      postDoubleEntryForTransaction({
+        transactionId: id,
+        txnNumber: txn.txn_number,
+        date: nextDate,
+        type: txn.type as 'income' | 'expense' | 'transfer' | 'reversal',
+        fundId: nextFundId,
+        targetFundId: txn.target_fund_id || null,
+        paymentMethod: nextMethod,
+        amount: nextAmount,
+        memo: nextDesc || `${nextCategory} — ${nextParty}`,
+      });
+    }
+
+    // Keep linked member_payments synchronized if this entry was a member contribution
+    if (txn.txn_number && Math.abs(nextAmount - oldAmount) > 0.001) {
+      const linkedPays = db
+        .prepare(`SELECT id, amount FROM member_payments WHERE txn_number = ? ORDER BY id ASC`)
+        .all(txn.txn_number) as Array<{ id: string; amount: number }>;
+      if (linkedPays.length === 1) {
+        db.prepare(`UPDATE member_payments SET amount = ?, paid_date = ?, payment_method = ? WHERE id = ?`).run(
+          nextAmount,
+          nextDate,
+          nextMethod,
+          linkedPays[0].id
+        );
+        syncContributionsDuesForAllMembers();
+      } else if (linkedPays.length > 1 && oldAmount > 0) {
+        const ratio = nextAmount / oldAmount;
+        let allocated = 0;
+        linkedPays.forEach((lp, idx) => {
+          const updatedVal =
+            idx === linkedPays.length - 1
+              ? Math.max(0, Math.round((nextAmount - allocated) * 100) / 100)
+              : Math.max(0, Math.round(Number(lp.amount) * ratio * 100) / 100);
+          allocated += updatedVal;
+          db.prepare(`UPDATE member_payments SET amount = ?, paid_date = ?, payment_method = ? WHERE id = ?`).run(
+            updatedVal,
+            nextDate,
+            nextMethod,
+            lp.id
+          );
+        });
+        syncContributionsDuesForAllMembers();
+      }
+    }
+
+    addAuditLog({
+      adminId: req.user!.id,
+      adminName: req.user!.fullName,
+      action: 'FUND_ENTRY_EDITED',
+      entityType: 'transaction',
+      entityId: id,
+      beforeData: {
+        txnNumber: txn.txn_number,
+        date: txn.date,
+        fundId: txn.fund_id,
+        paymentMethod: txn.payment_method,
+        amount: oldAmount,
+        category: txn.category,
+        partyName: txn.party_name,
+        description: txn.description,
+      },
+      afterData: {
+        txnNumber: txn.txn_number,
+        date: nextDate,
+        fundId: nextFundId,
+        paymentMethod: nextMethod,
+        oldAmount,
+        newAmount: nextAmount,
+        amountDelta: Math.round((nextAmount - oldAmount) * 100) / 100,
+        category: nextCategory,
+        partyName: nextParty,
+        description: nextDesc,
+        editedByOwnerId: req.user!.id,
+        editedByOwnerName: req.user!.fullName,
+        editedAt: nowISO,
+      },
+      reason: cleanReason,
+    });
   });
 
+  applyEdit();
   broadcastUpdate('transactions');
-  res.json({ ok: true, transaction: fetchCanonicalTransactionById(id) });
+  broadcastUpdate('funds');
+  res.json({
+    ok: true,
+    transaction: fetchCanonicalTransactionById(id),
+    funds: computeFunds(),
+    audit: {
+      action: 'FUND_ENTRY_EDITED',
+      txnNumber: txn.txn_number,
+      oldAmount,
+      newAmount: nextAmount,
+      date: nextDate,
+      ownerId: req.user!.id,
+      ownerName: req.user!.fullName,
+      reason: cleanReason,
+      timestamp: nowISO,
+    },
+  });
+});
+
+// Phase 2 Financial Record Protection: Strictly Owner-only Fund Entry Deletion with Auto-Recalculation & Audit Trail
+app.delete('/api/transactions/:id', requireAuth, requireOwner, (req, res) => {
+  const { id } = req.params;
+  const txn = db.prepare(`SELECT * FROM transactions WHERE id = ?`).get(id) as any;
+  const cleanReason =
+    String(req.body?.reason || req.query?.reason || '').trim().slice(0, 400) ||
+    `Owner permanently deleted fund entry ${txn?.txn_number || id}`;
+  const nowISO = new Date().toISOString();
+
+  if (!txn) {
+    broadcastUpdate('transactions');
+    broadcastUpdate('funds');
+    res.json({
+      ok: true,
+      deletedId: id,
+      syncedFromCacheReset: true,
+      funds: computeFunds(),
+      audit: {
+        action: 'FUND_ENTRY_DELETED',
+        txnNumber: id,
+        oldAmount: Number(req.body?.oldAmount || 0),
+        newAmount: 0,
+        date: getTodayISO(),
+        ownerId: req.user!.id,
+        ownerName: req.user!.fullName,
+        reason: cleanReason,
+        timestamp: nowISO,
+      },
+    });
+    return;
+  }
+
+  if (isMonthLocked(txn.month_key)) {
+    res.status(423).json({ error: `Month ${txn.month_key} is locked. Reopen it before deleting this entry.` });
+    return;
+  }
+
+  const oldAmount = Number(txn.amount);
+  const runDelete = db.transaction(() => {
+    db.prepare(`DELETE FROM double_entry_lines WHERE transaction_id = ?`).run(id);
+    db.prepare(`DELETE FROM approvals WHERE transaction_id = ?`).run(id);
+    if (txn.txn_number) {
+      const removedPays = db.prepare(`DELETE FROM member_payments WHERE txn_number = ?`).run(txn.txn_number);
+      if (removedPays.changes > 0) {
+        syncContributionsDuesForAllMembers();
+      }
+    }
+    db.prepare(`DELETE FROM transactions WHERE id = ?`).run(id);
+
+    addAuditLog({
+      adminId: req.user!.id,
+      adminName: req.user!.fullName,
+      action: 'FUND_ENTRY_DELETED',
+      entityType: 'transaction',
+      entityId: id,
+      beforeData: {
+        txnNumber: txn.txn_number,
+        date: txn.date,
+        type: txn.type,
+        fundId: txn.fund_id,
+        paymentMethod: txn.payment_method,
+        amount: oldAmount,
+        category: txn.category,
+        partyName: txn.party_name,
+        description: txn.description,
+      },
+      afterData: {
+        deleted: true,
+        oldAmount,
+        newAmount: 0,
+        date: txn.date,
+        deletedByOwnerId: req.user!.id,
+        deletedByOwnerName: req.user!.fullName,
+        deletedAt: nowISO,
+      },
+      reason: cleanReason,
+    });
+  });
+
+  runDelete();
+  broadcastUpdate('transactions');
+  broadcastUpdate('funds');
+  res.json({
+    ok: true,
+    deletedId: id,
+    funds: computeFunds(),
+    audit: {
+      action: 'FUND_ENTRY_DELETED',
+      txnNumber: txn.txn_number,
+      oldAmount,
+      newAmount: 0,
+      date: txn.date,
+      ownerId: req.user!.id,
+      ownerName: req.user!.fullName,
+      reason: cleanReason,
+      timestamp: nowISO,
+    },
+  });
 });
 
 // ---------- IMAM & TEACHERS SALARIES ----------
@@ -7670,7 +8025,7 @@ app.put('/api/owner/accounts/:id', requireAuth, requireOwner, (req, res) => {
   });
 
   broadcastUpdate('all');
-  res.json({ ok: true, account: serializeUserRow(updated) });
+  res.json({ ok: true, previousRole: target.role, account: serializeUserRow(updated) });
 });
 
 app.patch('/api/owner/accounts/:id/status', requireAuth, requireOwner, (req, res) => {
@@ -8572,17 +8927,24 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       if (info.changes > 0) restored.closings += 1;
     }
 
-    // 8. Transactions (+ Double-Entry Ledger lines for restored approved txns)
-    const selectTxnById = db.prepare(`SELECT id FROM transactions WHERE id = ? OR txn_number = ? LIMIT 1`);
+    // 8. Transactions (+ Double-Entry Ledger lines for restored & cloud-edited approved txns)
+    const selectTxnById = db.prepare(
+      `SELECT id, txn_number, date, month_key, fund_id, payment_method, amount, category, party_name, description, status FROM transactions WHERE id = ? OR txn_number = ? LIMIT 1`
+    );
     const insertTxn = db.prepare(
       `INSERT OR IGNORE INTO transactions (id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id, bank_account_id, payment_method, amount, party_name, description, status, created_by, created_by_name, approved_by, approved_by_name, is_demo)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateTxnFromCloud = db.prepare(
+      `UPDATE transactions
+       SET date = ?, month_key = ?, fund_id = ?, target_fund_id = ?, bank_account_id = ?,
+           payment_method = ?, amount = ?, category = ?, party_name = ?, description = ?, status = ?
+       WHERE id = ?`
     );
     for (const tx of transactionsIn) {
       const id = String(tx?.id || '').trim().slice(0, 80);
       const txnNumber = String(tx?.txnNumber || id).trim().slice(0, 48);
       if (!id || !txnNumber) continue;
-      if (selectTxnById.get(id, txnNumber)) continue;
 
       const amount = Number(tx.amount || 0);
       if (!Number.isFinite(amount) || amount <= 0) continue;
@@ -8596,7 +8958,59 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
       const status = ['approved', 'pending_approval', 'rejected', 'reversed'].includes(tx.status) ? tx.status : 'approved';
       const fid = validFunds.has(String(tx.fundId || '')) ? String(tx.fundId) : fallbackFundId;
       const targetFid = tx.targetFundId && validFunds.has(String(tx.targetFundId)) ? String(tx.targetFundId) : null;
-      const bankAccountId = tx.bankAccountId ? String(tx.bankAccountId).slice(0, 80) : null;
+      const bankAccountId = method === 'Cash' ? null : tx.bankAccountId ? String(tx.bankAccountId).slice(0, 80) : SINGLE_BANK_ID;
+      const cleanCategory = String(tx.category || 'General').trim().slice(0, 80);
+      const cleanParty = String(tx.partyName || 'Committee Member').trim().slice(0, 160);
+      const cleanDesc = String(tx.description || '').trim().slice(0, 500);
+
+      const existingTxn = selectTxnById.get(id, txnNumber) as any;
+      if (existingTxn) {
+        const changed =
+          Math.abs(Number(existingTxn.amount) - amount) > 0.001 ||
+          String(existingTxn.date) !== tDate ||
+          String(existingTxn.fund_id) !== fid ||
+          String(existingTxn.payment_method) !== method ||
+          String(existingTxn.category) !== cleanCategory ||
+          String(existingTxn.party_name) !== cleanParty ||
+          String(existingTxn.description || '') !== cleanDesc ||
+          String(existingTxn.status) !== status;
+        if (changed) {
+          updateTxnFromCloud.run(
+            tDate,
+            mKey,
+            fid,
+            targetFid,
+            bankAccountId,
+            method,
+            amount,
+            cleanCategory,
+            cleanParty,
+            cleanDesc,
+            status,
+            existingTxn.id
+          );
+          db.prepare(`DELETE FROM double_entry_lines WHERE transaction_id = ?`).run(existingTxn.id);
+          if (status === 'approved') {
+            try {
+              postDoubleEntryForTransaction({
+                transactionId: existingTxn.id,
+                txnNumber: existingTxn.txn_number || txnNumber,
+                date: tDate,
+                type: type as 'income' | 'expense' | 'transfer' | 'reversal',
+                fundId: fid,
+                targetFundId: targetFid,
+                paymentMethod: method as 'Cash' | 'UPI' | 'Bank',
+                amount,
+                memo: cleanDesc || `${cleanCategory} - ${cleanParty}`,
+              });
+            } catch {
+              // Best-effort double-entry rebuild
+            }
+          }
+          restored.transactions += 1;
+        }
+        continue;
+      }
 
       const info = insertTxn.run(
         id,
@@ -8605,14 +9019,14 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
         nowISO,
         mKey,
         type,
-        String(tx.category || 'General').trim().slice(0, 80),
+        cleanCategory,
         fid,
         targetFid,
         bankAccountId,
         method,
         amount,
-        String(tx.partyName || 'Committee Member').trim().slice(0, 160),
-        String(tx.description || '').trim().slice(0, 500),
+        cleanParty,
+        cleanDesc,
         status,
         String(tx.createdBy || req.user!.id).trim().slice(0, 128),
         String(tx.createdByName || 'Firebase Sync').trim().slice(0, 120),
@@ -8633,7 +9047,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
               targetFundId: targetFid,
               paymentMethod: method as 'Cash' | 'UPI' | 'Bank',
               amount,
-              memo: `${String(tx.category || 'General').trim().slice(0, 80)} - ${String(tx.partyName || 'Committee Member').trim().slice(0, 160)}`,
+              memo: `${cleanCategory} - ${cleanParty}`,
             });
           } catch {
             // Double-entry line creation is best-effort for legacy/edge transactions
@@ -8813,42 +9227,112 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
     }
 
     if (adminsIn.length > 0) {
-      const checkAdmin = db.prepare(
-        `SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR (firebase_email != '' AND LOWER(firebase_email) = LOWER(?)) LIMIT 1`
+      const activeCid = req.user!.committeeId;
+      const findExistingAdmin = db.prepare(
+        `SELECT id, username, role, member_id, phone, firebase_email, is_active, account_status
+         FROM users
+         WHERE id = ?
+            OR (? != '' AND member_id = ?)
+            OR LOWER(username) = LOWER(?)
+            OR (? != '' AND firebase_email != '' AND LOWER(firebase_email) = LOWER(?))
+         LIMIT 1`
+      );
+      const upgradeExistingUserToAdmin = db.prepare(
+        `UPDATE users
+         SET role = ?, full_name = ?, phone = CASE WHEN ? != '' THEN ? ELSE phone END,
+             firebase_email = CASE WHEN ? != '' THEN ? ELSE firebase_email END,
+             member_id = COALESCE(member_id, ?),
+             is_active = ?, account_status = ?, permissions_json = ?
+         WHERE id = ? AND role != 'owner'`
       );
       const insertAdmin = db.prepare(
         `INSERT OR IGNORE INTO users (
-           id, username, full_name, password_hash, role, phone, firebase_email,
+           id, username, full_name, password_hash, role, member_id, phone, firebase_email,
            is_active, account_status, credentials_claimed, permissions_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
       );
       for (const adm of adminsIn) {
-        const cleanEmail = String(adm?.email || '').trim().toLowerCase().slice(0, 254);
-        const cleanUsername = String(adm?.username || cleanEmail || adm?.id || '').trim().slice(0, 64);
+        const admId = String(adm?.id || adm?.uid || '').trim().slice(0, 80);
+        const cleanMemberId = String(adm?.memberId || '').trim().slice(0, 80);
+        const cleanEmail = String(adm?.email || adm?.firebaseEmail || '').trim().toLowerCase().slice(0, 254);
+        const cleanUsername = String(adm?.username || cleanEmail || admId).trim().slice(0, 64);
         if (!cleanUsername || cleanUsername.length < 3) continue;
-        if (checkAdmin.get(cleanUsername, cleanEmail || cleanUsername)) continue;
         const roleStr = String(adm?.role || 'committee_admin');
+        // Never allow hydration to create or overwrite an Owner row
+        if (roleStr === 'owner') continue;
         const safeRole =
           roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin'
             ? roleStr
             : 'committee_admin';
-        const isSuspended = adm?.status === 'suspended';
-        const placeholderHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
-        const admId = String(adm?.id || `usr_adm_${crypto.randomUUID().slice(0, 12)}`).trim().slice(0, 80);
-        const info = insertAdmin.run(
-          admId,
+        const isSuspended = adm?.status === 'suspended' || adm?.accountStatus === 'suspended' || adm?.isActive === false;
+        const cleanName = String(adm?.fullName || 'Committee Admin').trim().slice(0, 120);
+        const cleanPhone = String(adm?.phone || adm?.phoneMasked || '').trim().slice(0, 24);
+        const nextIsActive = isSuspended ? 0 : 1;
+        const nextStatus = isSuspended ? 'suspended' : 'active';
+
+        const existingUser = findExistingAdmin.get(
+          admId || '__none__',
+          cleanMemberId,
+          cleanMemberId,
           cleanUsername,
-          String(adm?.fullName || 'Committee Admin').trim().slice(0, 120),
+          cleanEmail,
+          cleanEmail
+        ) as any;
+
+        if (existingUser) {
+          if (existingUser.role === 'owner') continue;
+          const needsRoleOrStatusSync =
+            existingUser.role !== safeRole ||
+            Number(existingUser.is_active) !== nextIsActive ||
+            String(existingUser.account_status || '') !== nextStatus ||
+            (cleanMemberId && !existingUser.member_id);
+          if (needsRoleOrStatusSync) {
+            upgradeExistingUserToAdmin.run(
+              safeRole,
+              cleanName,
+              cleanPhone,
+              cleanPhone,
+              cleanEmail,
+              cleanEmail,
+              cleanMemberId || null,
+              nextIsActive,
+              nextStatus,
+              JSON.stringify(DEFAULT_ADMIN_PERMISSIONS),
+              existingUser.id
+            );
+            restored.admins += 1;
+          }
+          syncUserLoginDirectory(
+            activeCid,
+            existingUser.id,
+            existingUser.username,
+            cleanEmail || existingUser.firebase_email || '',
+            safeRole,
+            cleanPhone || existingUser.phone || ''
+          );
+          continue;
+        }
+
+        const placeholderHash = bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
+        const finalAdmId = admId || `usr_adm_${crypto.randomUUID().slice(0, 12)}`;
+        const info = insertAdmin.run(
+          finalAdmId,
+          cleanUsername,
+          cleanName,
           placeholderHash,
           safeRole,
-          String(adm?.phone || adm?.phoneMasked || '').trim().slice(0, 24),
+          cleanMemberId || null,
+          cleanPhone,
           cleanEmail,
-          isSuspended ? 0 : 1,
-          isSuspended ? 'suspended' : 'active',
+          nextIsActive,
+          nextStatus,
           JSON.stringify(DEFAULT_ADMIN_PERMISSIONS),
           nowISO
         );
-        if (info.changes > 0) restored.admins += 1;
+        if (info.changes > 0) {
+          restored.admins += 1;
+          syncUserLoginDirectory(activeCid, finalAdmId, cleanUsername, cleanEmail, safeRole, cleanPhone);
+        }
       }
     }
 

@@ -362,6 +362,7 @@ export async function writeDirectCommitteeAdminToFirestore(
   committee: CommitteeProfile | null,
   account: {
     id: string;
+    memberId?: string | null;
     username: string;
     fullName: string;
     email?: string | null;
@@ -393,16 +394,21 @@ export async function writeDirectCommitteeAdminToFirestore(
   const cleanEmail = clip(account.firebaseEmail || account.email || (account.username?.includes('@') ? account.username : ''), 254).toLowerCase();
   const cleanUsername = clip(account.username || cleanEmail || account.id, 64).padEnd(3, '_');
   const cleanPhone = clip(account.phone || '', 32);
+  const cleanMemberId = account.memberId ? sanitizeId(account.memberId) : '';
   const adminDocId = sanitizeId(account.firebaseUid || account.id || buildDeterministicAdminDocId(cleanEmail || cleanUsername));
 
   const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const targetCid = isLegacy ? 'CMT-SGN-0001' : cid;
+  let savedToCommitteeSubcol = false;
 
-  if (!isLegacy && isValidCommitteeIdFormat(cid)) {
-    if (committee) {
-      await registerCommitteeInFirestore(committee, fbUser);
+  // Persist into /committees/{targetCid}/admins/{adminDocId} for BOTH tenant committees AND legacy CMT-SGN-0001
+  // (works even when a promoted Member has no email address or Owner logged in via Owner ID/Password)
+  if (isValidCommitteeIdFormat(targetCid)) {
+    if (!isLegacy) {
+      await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
     }
-    const adminPath = `committees/${cid}/admins/${adminDocId}`;
-    const ref = doc(db, 'committees', cid, 'admins', adminDocId);
+    const adminPath = `committees/${targetCid}/admins/${adminDocId}`;
+    const ref = doc(db, 'committees', targetCid, 'admins', adminDocId);
     try {
       const existing = await getDoc(ref).catch(() => null);
       if (existing && existing.exists()) {
@@ -414,13 +420,14 @@ export async function writeDirectCommitteeAdminToFirestore(
         };
         if (cleanPhone) upd.phoneMasked = maskPhone(cleanPhone);
         if (cleanEmail) upd.email = cleanEmail;
+        if (cleanMemberId) upd.memberId = cleanMemberId;
         if (account.firebaseUid) upd.firebaseUid = clip(account.firebaseUid, 128);
         await updateDoc(ref, upd);
       } else {
         const payload: Record<string, unknown> = {
           id: adminDocId,
-          committeeId: cid,
-          ownerUid: fbUser.uid,
+          committeeId: targetCid,
+          ownerUid: resolveTenantOwnerUid(committee, fbUser),
           fullName: cleanName.length >= 2 ? cleanName : 'Committee Admin',
           username: cleanUsername,
           role: cleanRole,
@@ -430,74 +437,70 @@ export async function writeDirectCommitteeAdminToFirestore(
         };
         if (cleanPhone) payload.phoneMasked = maskPhone(cleanPhone);
         if (cleanEmail) payload.email = cleanEmail;
+        if (cleanMemberId) payload.memberId = cleanMemberId;
         if (account.firebaseUid) payload.firebaseUid = clip(account.firebaseUid, 128);
         await setDoc(ref, payload);
       }
-      return true;
+      savedToCommitteeSubcol = true;
+      if (!isLegacy) return true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, adminPath);
-    }
-  }
-
-  // Legacy Primary Owner committee: sync into root /admins/{adminDocId} if Primary Owner
-  if (isLegacy) {
-    if (!fbUser.emailVerified || !isPrimaryFirebaseAdmin(fbUser)) {
-      handleFirestoreError(
-        new Error('permission-denied: Legacy committee CMT-SGN-0001 requires verified Primary Owner Google Sign-In to manage root /admins.'),
-        OperationType.WRITE,
-        `admins/${adminDocId}`
-      );
-    }
-    if (!cleanEmail) {
-      handleFirestoreError(
-        new Error('invalid-argument: Admin email address is required for legacy Firestore admin sync.'),
-        OperationType.WRITE,
-        `admins/${adminDocId}`
-      );
-    }
-    const ref = doc(db, 'admins', adminDocId);
-    try {
-      const existing = await getDoc(ref).catch(() => null);
-      if (existing && existing.exists()) {
-        await updateDoc(ref, {
-          fullName: cleanName,
-          role: cleanRole,
-          ...(cleanPhone ? { phone: clip(cleanPhone, 24) } : {}),
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        let nextSlot = 2;
-        try {
-          const adminsSnap = await getDocs(collection(db, 'admins'));
-          const usedSlots = new Set<number>();
-          adminsSnap.forEach((docSnap) => {
-            const s = Number(docSnap.data()?.slot || 0);
-            if (s >= 1 && s <= 20) usedSlots.add(s);
-          });
-          while (usedSlots.has(nextSlot) && nextSlot < 20) nextSlot += 1;
-        } catch {
-          nextSlot = 2;
-        }
-        const adminPayload: Record<string, unknown> = {
-          uid: adminDocId,
-          email: cleanEmail,
-          fullName: cleanName,
-          role: cleanRole,
-          slot: nextSlot,
-          assignedByUid: fbUser.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (cleanPhone) adminPayload.phone = clip(cleanPhone, 24);
-        await setDoc(ref, adminPayload);
+      if (!isLegacy) {
+        handleFirestoreError(error, OperationType.WRITE, adminPath);
       }
-      return true;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `admins/${adminDocId}`);
+      // On legacy, fall through to root /admins if committee subcollection write was rejected
     }
   }
 
-  return false;
+  // Legacy Primary Owner committee: ALSO mirror into root /admins/{adminDocId} when Primary Owner + email is present
+  if (isLegacy) {
+    if (fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser) && cleanEmail) {
+      const ref = doc(db, 'admins', adminDocId);
+      try {
+        const existing = await getDoc(ref).catch(() => null);
+        if (existing && existing.exists()) {
+          await updateDoc(ref, {
+            fullName: cleanName,
+            role: cleanRole,
+            ...(cleanPhone ? { phone: clip(cleanPhone, 24) } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          let nextSlot = 2;
+          try {
+            const adminsSnap = await getDocs(collection(db, 'admins'));
+            const usedSlots = new Set<number>();
+            adminsSnap.forEach((docSnap) => {
+              const s = Number(docSnap.data()?.slot || 0);
+              if (s >= 1 && s <= 20) usedSlots.add(s);
+            });
+            while (usedSlots.has(nextSlot) && nextSlot < 20) nextSlot += 1;
+          } catch {
+            nextSlot = 2;
+          }
+          const adminPayload: Record<string, unknown> = {
+            uid: adminDocId,
+            email: cleanEmail,
+            fullName: cleanName,
+            role: cleanRole,
+            slot: nextSlot,
+            assignedByUid: fbUser.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (cleanPhone) adminPayload.phone = clip(cleanPhone, 24);
+          await setDoc(ref, adminPayload);
+        }
+        return true;
+      } catch (error) {
+        if (!savedToCommitteeSubcol) {
+          handleFirestoreError(error, OperationType.WRITE, `admins/${adminDocId}`);
+        }
+      }
+    }
+    return savedToCommitteeSubcol;
+  }
+
+  return savedToCommitteeSubcol;
 }
 
 export async function deleteDirectCommitteeAdminInFirestore(
@@ -510,23 +513,31 @@ export async function deleteDirectCommitteeAdminInFirestore(
   }
   const cleanId = sanitizeId(adminId);
   const { cid, isLegacy } = resolveCommitteeScope(committee);
-  if (!isLegacy && isValidCommitteeIdFormat(cid)) {
+  const targetCid = isLegacy ? 'CMT-SGN-0001' : cid;
+  let deletedAny = false;
+
+  if (isValidCommitteeIdFormat(targetCid)) {
     try {
-      await deleteDoc(doc(db, 'committees', cid, 'admins', cleanId));
-      return true;
+      await deleteDoc(doc(db, 'committees', targetCid, 'admins', cleanId));
+      deletedAny = true;
+      if (!isLegacy) return true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `committees/${cid}/admins/${cleanId}`);
+      if (!isLegacy) {
+        handleFirestoreError(error, OperationType.DELETE, `committees/${targetCid}/admins/${cleanId}`);
+      }
     }
   }
   if (isLegacy && fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser)) {
     try {
       await deleteDoc(doc(db, 'admins', cleanId));
-      return true;
+      deletedAny = true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `admins/${cleanId}`);
+      if (!deletedAny) {
+        handleFirestoreError(error, OperationType.DELETE, `admins/${cleanId}`);
+      }
     }
   }
-  return false;
+  return deletedAny;
 }
 
 /**
@@ -2888,6 +2899,11 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         safeFetch('admins', () => getDocs(collection(db, 'admins')), failed, errorMessages),
       ]);
 
+      // Also read /committees/CMT-SGN-0001/admins so member-promoted admins on legacy persist cleanly
+      const legacySubAdminsSnap = await getDocs(
+        query(collection(db, 'committees', 'CMT-SGN-0001', 'admins'), where('committeeId', '==', 'CMT-SGN-0001'))
+      ).catch(() => null);
+
       const settings = settingsSnap && settingsSnap.exists() ? (settingsSnap.data() as Record<string, unknown>) : null;
       const funds = fundsSnap ? fundsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
       const members = membersSnap ? membersSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
@@ -2899,7 +2915,14 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       const closings = closingsSnap ? closingsSnap.docs.map((d) => ({ ...d.data(), monthKey: d.id })) : [];
       const meetings = meetingsSnap ? meetingsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
       const marriageFund = marriageSnap ? marriageSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
-      const admins = adminsSnap ? adminsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const rootAdmins = adminsSnap ? adminsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const subAdmins = legacySubAdminsSnap ? legacySubAdminsSnap.docs.map((d) => ({ ...d.data(), id: d.id })) : [];
+      const mergedAdminsMap = new Map<string, Record<string, unknown>>();
+      for (const a of [...rootAdmins, ...subAdmins]) {
+        const key = String((a as any).id || (a as any).uid || (a as any).username || (a as any).email || '');
+        if (key) mergedAdminsMap.set(key, { ...(mergedAdminsMap.get(key) || {}), ...a });
+      }
+      const admins = Array.from(mergedAdminsMap.values());
 
       const hasData =
         members.length > 0 ||
@@ -3628,6 +3651,19 @@ export async function writeDirectTransactionToFirestore(
             : snap.data()?.status || 'approved',
           updatedAt: serverTimestamp(),
         };
+        if (txn.amount !== undefined && Number.isFinite(Number(txn.amount)) && Number(txn.amount) > 0) {
+          upd.amount = Math.max(0.01, Math.min(100000000, Number(txn.amount)));
+        }
+        if (txn.date && clip(txn.date, 10).length === 10) {
+          upd.date = clip(txn.date, 10);
+          upd.monthKey = clip(txn.date, 10).slice(0, 7);
+        } else if (txn.monthKey && /^[0-9]{4}-[0-9]{2}$/.test(String(txn.monthKey))) {
+          upd.monthKey = String(txn.monthKey);
+        }
+        if (txn.fundId) upd.fundId = sanitizeId(txn.fundId);
+        if (txn.paymentMethod && ['Cash', 'UPI', 'Bank'].includes(String(txn.paymentMethod))) {
+          upd.paymentMethod = txn.paymentMethod;
+        }
         if (txn.category) upd.category = clip(txn.category, 80);
         if (txn.partyName) upd.partyName = clip(txn.partyName, 160);
         if (txn.description !== undefined) upd.description = clip(txn.description, 500);
@@ -3686,6 +3722,21 @@ export async function writeDirectTransactionToFirestore(
         description: clip(txn.description ?? snap.data()?.description ?? '', 500),
         updatedAt: serverTimestamp(),
       };
+      if (txn.amount !== undefined && Number.isFinite(Number(txn.amount)) && Number(txn.amount) > 0) {
+        upd.amount = Math.max(0.01, Math.min(100000000, Number(txn.amount)));
+      }
+      if (txn.date && clip(txn.date, 10).length === 10) {
+        upd.date = clip(txn.date, 10);
+        upd.monthKey = clip(txn.date, 10).slice(0, 7);
+      } else if (txn.monthKey && /^[0-9]{4}-[0-9]{2}$/.test(String(txn.monthKey))) {
+        upd.monthKey = String(txn.monthKey);
+      }
+      if (txn.fundId) upd.fundId = sanitizeId(txn.fundId);
+      if (txn.paymentMethod && ['Cash', 'UPI', 'Bank'].includes(String(txn.paymentMethod))) {
+        upd.paymentMethod = txn.paymentMethod;
+      }
+      if (txn.category) upd.category = clip(txn.category, 80);
+      if (txn.partyName) upd.partyName = clip(txn.partyName, 160);
       if (txn.approvedBy) upd.approvedBy = clip(txn.approvedBy, 128);
       if (txn.approvedByName) upd.approvedByName = clip(txn.approvedByName, 120);
       await updateDoc(ref, upd);
@@ -3693,6 +3744,119 @@ export async function writeDirectTransactionToFirestore(
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, txnPath);
+  }
+}
+
+/**
+ * Permanently deletes a Fund Entry / Transaction from Firebase Firestore (Strictly Owner-only via rules).
+ */
+export async function deleteDirectTransactionInFirestore(
+  committee: CommitteeProfile | null,
+  txnId: string,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+    handleFirestoreError(
+      new Error('unauthenticated: Firebase Authentication session is required to delete Transaction records.'),
+      OperationType.DELETE,
+      `transactions/${txnId}`
+    );
+  }
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(txnId);
+
+  if (isLegacy) {
+    const path = `transactions/${id}`;
+    try {
+      await deleteDoc(doc(db, 'transactions', id));
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+  }
+
+  if (!isValidCommitteeIdFormat(cid)) {
+    throw new Error(`Invalid Committee ID format: ${cid}`);
+  }
+  const txnPath = `committees/${cid}/transactions/${id}`;
+  try {
+    await deleteDoc(doc(db, 'committees', cid, 'transactions', id));
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, txnPath);
+  }
+}
+
+/**
+ * Records an immutable Owner Fund Entry Edit/Delete Audit Log directly in Firebase Firestore.
+ */
+export async function writeDirectFundAuditLogToFirestore(
+  committee: CommitteeProfile | null,
+  audit: {
+    action: string;
+    entityId: string;
+    txnNumber?: string;
+    oldAmount?: number;
+    newAmount?: number;
+    date?: string;
+    ownerId?: string;
+    ownerName?: string;
+    reason?: string;
+    timestamp?: string;
+  },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const auditId = sanitizeId(`aud_txn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  const ts = clip(audit.timestamp || new Date().toISOString(), 40);
+  const summaryReason = clip(
+    `${audit.reason || audit.action} | Old: ₹${Number(audit.oldAmount || 0)} → New: ₹${Number(audit.newAmount || 0)} | Date: ${audit.date || ts.slice(0, 10)} | Owner: ${audit.ownerName || 'Owner'}`,
+    500
+  );
+
+  try {
+    if (isLegacy) {
+      await setDoc(doc(db, 'audit_logs', auditId), {
+        id: auditId,
+        timestamp: ts,
+        adminId: clip(audit.ownerId || fbUser.uid, 128),
+        adminName: clip(audit.ownerName || fbUser.displayName || 'Committee Owner', 120),
+        action: clip(audit.action || 'FUND_ENTRY_EDITED', 80),
+        entityType: 'transaction',
+        entityId: clip(audit.entityId || auditId, 120),
+        beforeData: clip(JSON.stringify({ amount: Number(audit.oldAmount || 0), txnNumber: audit.txnNumber || '' }), 4000),
+        afterData: clip(
+          JSON.stringify({
+            oldAmount: Number(audit.oldAmount || 0),
+            newAmount: Number(audit.newAmount || 0),
+            date: audit.date || ts.slice(0, 10),
+            ownerName: audit.ownerName || 'Committee Owner',
+          }),
+          4000
+        ),
+        reason: summaryReason,
+        createdAt: serverTimestamp(),
+      });
+      return true;
+    }
+    if (!isValidCommitteeIdFormat(cid)) return false;
+    await setDoc(doc(db, 'committees', cid, 'audit_logs', auditId), {
+      id: auditId,
+      committeeId: cid,
+      ownerUid: resolveTenantOwnerUid(committee, fbUser),
+      timestamp: ts,
+      actorId: clip(audit.ownerId || fbUser.uid, 128),
+      actorName: clip(audit.ownerName || fbUser.displayName || 'Committee Owner', 120),
+      action: clip(audit.action || 'FUND_ENTRY_EDITED', 80),
+      entityType: 'transaction',
+      entityId: clip(audit.entityId || auditId, 120),
+      reason: summaryReason,
+      createdAt: serverTimestamp(),
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -4810,7 +4974,7 @@ export async function preCommitMutationToFirestore(
   committee: CommitteeProfile | null,
   evt: { method: string; path: string; body?: Record<string, any> },
   fbUser: FirebaseUser,
-  actor?: { id: string; fullName: string },
+  actor?: { id: string; fullName: string; role?: string },
   localContext?: { members?: MemberSummary[]; funds?: FundSummary[] }
 ): Promise<{
   savedDirectly: boolean;
@@ -5432,12 +5596,21 @@ export async function preCommitMutationToFirestore(
   }
 
   if (/^\/api\/transactions\/[^/]+$/.test(path) && method === 'PUT') {
+    if (actor?.role && actor.role !== 'owner') return null;
     const txnId = path.split('/').pop() || '';
     if (!txnId) return null;
     const ok = await writeDirectTransactionToFirestore(
       committee,
       {
         id: txnId,
+        ...(body.amount !== undefined && Number(body.amount) > 0 ? { amount: Number(body.amount) } : {}),
+        ...(typeof body.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.date)
+          ? { date: body.date, monthKey: body.date.slice(0, 7) }
+          : {}),
+        ...(body.fundId ? { fundId: String(body.fundId) } : {}),
+        ...(body.paymentMethod ? { paymentMethod: body.paymentMethod } : {}),
+        ...(body.category ? { category: String(body.category) } : {}),
+        ...(body.partyName ? { partyName: String(body.partyName) } : {}),
         ...(body.description !== undefined ? { description: String(body.description || '') } : {}),
         ...(body.status ? { status: body.status } : {}),
       },
@@ -5591,8 +5764,30 @@ async function executeCommitApiMutationToFirestore(
     return { committed: true, entity: 'members' };
   }
 
-  // 5. Transactions (create, edit, approve, reverse, correct)
+  // 5. Transactions (create, Owner edit, Owner delete, approve, reverse, correct)
   if (path.startsWith('/api/transactions')) {
+    if (method === 'DELETE') {
+      const txnId = path.split('/').pop() || String(resObj.deletedId || '');
+      if (txnId) {
+        const ok = await deleteDirectTransactionInFirestore(committee, txnId, fbUser);
+        if (!ok) throw new Error('Cloud Firestore failed to delete transaction record.');
+        if (Array.isArray(resObj.funds) && resObj.funds.length > 0) {
+          await Promise.all(
+            resObj.funds.map((rf: any) =>
+              rf?.id ? writeDirectFundToFirestore(committee, rf, fbUser).catch(() => false) : Promise.resolve(false)
+            )
+          );
+        }
+        if (resObj.audit) {
+          await writeDirectFundAuditLogToFirestore(
+            committee,
+            { ...resObj.audit, entityId: txnId },
+            fbUser
+          ).catch(() => false);
+        }
+        return { committed: true, entity: 'transactions' };
+      }
+    }
     const txnsToWrite = [resObj.transaction, resObj.reversalTransaction, resObj.correctedTransaction].filter(
       (t) => t && t.id
     );
@@ -5600,6 +5795,20 @@ async function executeCommitApiMutationToFirestore(
       for (const t of txnsToWrite) {
         const ok = await writeDirectTransactionToFirestore(committee, t, fbUser);
         if (!ok) throw new Error('Cloud Firestore failed to persist transaction record.');
+      }
+      if (Array.isArray(resObj.funds) && resObj.funds.length > 0) {
+        await Promise.all(
+          resObj.funds.map((rf: any) =>
+            rf?.id ? writeDirectFundToFirestore(committee, rf, fbUser).catch(() => false) : Promise.resolve(false)
+          )
+        );
+      }
+      if (resObj.audit) {
+        await writeDirectFundAuditLogToFirestore(
+          committee,
+          { ...resObj.audit, entityId: String(txnsToWrite[0].id) },
+          fbUser
+        ).catch(() => false);
       }
       return { committed: true, entity: 'transactions' };
     }
@@ -5778,8 +5987,17 @@ async function executeCommitApiMutationToFirestore(
     const acct = resObj.account || resObj.user;
     if (acct && acct.id) {
       const roleStr = String(acct.role || '');
+      const prevRoleStr = String(resObj.previousRole || '');
       if (roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin') {
         await writeDirectCommitteeAdminToFirestore(committee, acct, fbUser);
+        return { committed: true, entity: 'committee_admins' };
+      }
+      // If Owner explicitly demoted an Admin back to Member, remove their Firestore Admin doc
+      if (
+        roleStr === 'member' &&
+        (prevRoleStr === 'admin_main' || prevRoleStr === 'admin_secondary' || prevRoleStr === 'committee_admin')
+      ) {
+        await deleteDirectCommitteeAdminInFirestore(committee, String(acct.id), fbUser).catch(() => {});
         return { committed: true, entity: 'committee_admins' };
       }
       if (resObj.member?.id) {
@@ -5789,7 +6007,20 @@ async function executeCommitApiMutationToFirestore(
     }
   }
   if (path.startsWith('/api/admin/roles/')) {
-    const acct = resObj.account || resObj.user;
+    const acct =
+      resObj.account ||
+      resObj.user ||
+      (resObj.userId
+        ? {
+            id: String(resObj.userId),
+            memberId: resObj.memberId ? String(resObj.memberId) : null,
+            username: String(resObj.username || resObj.userId),
+            fullName: String(resObj.fullName || 'Committee Admin'),
+            role: String(resObj.role || 'committee_admin'),
+            accountStatus: 'active',
+            isActive: true,
+          }
+        : null);
     if (acct && acct.id) {
       const roleStr = String(acct.role || '');
       if (roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin') {
