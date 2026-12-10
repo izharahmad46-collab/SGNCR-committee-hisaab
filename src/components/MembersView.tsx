@@ -16,6 +16,8 @@ import {
   Lock,
   PhoneCall,
   Video,
+  Send,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { callingClient } from '../lib/callingClient';
@@ -106,6 +108,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
 
   // Add/Edit form state
   const [formName, setFormName] = useState('');
+  const [formLoginId, setFormLoginId] = useState('');
   const [formPhone, setFormPhone] = useState('');
   const [formVillage, setFormVillage] = useState('');
   const [formMonthly, setFormMonthly] = useState('500');
@@ -114,6 +117,31 @@ export const MembersView: React.FC<MembersViewProps> = ({
   const [formTempPassword, setFormTempPassword] = useState('');
   const [formStatus, setFormStatus] = useState<'active' | 'inactive'>('active');
   const [submitting, setSubmitting] = useState(false);
+  const [createdCredentials, setCreatedCredentials] = useState<{
+    committeeId: string;
+    fullName: string;
+    loginId: string;
+    password: string;
+  } | null>(null);
+
+  // Admin -> Owner Approval Request Modal state
+  const [approvalReqModal, setApprovalReqModal] = useState<{
+    member: MemberSummary;
+    type: 'member_amount_change' | 'member_edit' | 'member_delete';
+  } | null>(null);
+  const [reqReason, setReqReason] = useState('');
+  const [reqAmountMode, setReqAmountMode] = useState<'paid_deposit' | 'monthly_plan'>('paid_deposit');
+  const [reqDirection, setReqDirection] = useState<'increase' | 'decrease'>('increase');
+  const [reqDeltaAmount, setReqDeltaAmount] = useState('');
+  const [reqNewMonthly, setReqNewMonthly] = useState('');
+  const [reqMonthKey, setReqMonthKey] = useState(new Date().toISOString().slice(0, 7));
+  const [reqFundId, setReqFundId] = useState('masjid_general');
+  const [reqPayMethod, setReqPayMethod] = useState<'Cash' | 'UPI' | 'Bank'>('Cash');
+  const [reqEditName, setReqEditName] = useState('');
+  const [reqEditPhone, setReqEditPhone] = useState('');
+  const [reqEditVillage, setReqEditVillage] = useState('');
+  const [reqEditLoginId, setReqEditLoginId] = useState('');
+  const [reqEditStatus, setReqEditStatus] = useState<'active' | 'inactive'>('active');
 
   // Contribution form state (supports 1/3/6/12-month periods & both full/partial per-month payments)
   const [collectPeriodMonths, setCollectPeriodMonths] = useState<ContributionPeriodMonths>(1);
@@ -166,6 +194,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
 
   function openAddModal() {
     setFormName('');
+    setFormLoginId('');
     setFormPhone('');
     setFormVillage('');
     setFormMonthly('500');
@@ -179,12 +208,112 @@ export const MembersView: React.FC<MembersViewProps> = ({
     if (!isOwner) return;
     setEditMember(m);
     setFormName(m.fullName);
+    setFormLoginId(m.memberCode || '');
     setFormPhone(m.phone);
     setFormVillage(m.village);
     setFormMonthly(String(m.monthlyAmount));
     setFormFrequency(m.contributionFrequency || 'monthly');
     setFormJoinDate(m.joiningDate);
     setFormStatus(m.status);
+  }
+
+  function openApprovalRequestModal(
+    m: MemberSummary,
+    type: 'member_amount_change' | 'member_edit' | 'member_delete'
+  ) {
+    setApprovalReqModal({ member: m, type });
+    setReqReason('');
+    setReqAmountMode('paid_deposit');
+    setReqDirection('increase');
+    setReqDeltaAmount('');
+    setReqNewMonthly(String(m.monthlyAmount || 500));
+    setReqMonthKey(m.pendingMonths[0] || new Date().toISOString().slice(0, 7));
+    setReqFundId(funds.find((f) => f.id === 'masjid_general')?.id || funds[0]?.id || 'masjid_general');
+    setReqPayMethod('Cash');
+    setReqEditName(m.fullName);
+    setReqEditPhone(m.phone || '');
+    setReqEditVillage(m.village || '');
+    setReqEditLoginId(m.memberCode || '');
+    setReqEditStatus(m.status);
+  }
+
+  async function handleSubmitApprovalRequest(e: React.FormEvent) {
+    e.preventDefault();
+    if (!approvalReqModal) return;
+    const cleanReason = reqReason.trim();
+    if (cleanReason.length < 5) {
+      onNotify('Please enter a clear reason (at least 5 characters) for the Owner.', 'error');
+      return;
+    }
+
+    const { member, type } = approvalReqModal;
+    let proposedChanges: Record<string, unknown> = {};
+
+    if (type === 'member_amount_change') {
+      if (reqAmountMode === 'paid_deposit') {
+        const amt = Number(reqDeltaAmount);
+        if (!Number.isFinite(amt) || amt <= 0) {
+          onNotify('Please enter a valid positive adjustment amount (₹).', 'error');
+          return;
+        }
+        proposedChanges = {
+          targetScope: 'paid_deposit',
+          adjustmentDirection: reqDirection,
+          adjustmentAmount: amt,
+          monthKey: reqMonthKey,
+          fundId: reqFundId,
+          paymentMethod: reqPayMethod,
+        };
+      } else {
+        const nextMonthly = Number(reqNewMonthly);
+        if (!Number.isFinite(nextMonthly) || nextMonthly < 50) {
+          onNotify('New monthly amount must be at least ₹50.', 'error');
+          return;
+        }
+        proposedChanges = {
+          targetScope: 'monthly_plan',
+          newMonthlyAmount: nextMonthly,
+        };
+      }
+    } else if (type === 'member_edit') {
+      proposedChanges = {
+        fullName: reqEditName.trim(),
+        phone: reqEditPhone.trim(),
+        village: reqEditVillage.trim(),
+        memberCode: reqEditLoginId.trim() || member.memberCode,
+        status: reqEditStatus,
+      };
+    } else {
+      proposedChanges = {
+        action: 'delete_or_deactivate',
+        memberCode: member.memberCode,
+        fullName: member.fullName,
+      };
+    }
+
+    setSubmitting(true);
+    try {
+      await apiRequest('/api/approval-requests', {
+        method: 'POST',
+        body: {
+          requestType: type,
+          targetMemberId: member.id,
+          proposedChanges,
+          reason: cleanReason,
+        },
+      });
+      setApprovalReqModal(null);
+      setReqReason('');
+      onRefresh();
+      onNotify(
+        'Request sent to Committee Owner for approval. Changes will apply only after Owner approves.',
+        'success'
+      );
+    } catch (err: any) {
+      onNotify(err?.message || 'Failed to submit Owner approval request.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   function applyCollectionPeriod(
@@ -271,6 +400,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
         method: 'POST',
         body: {
           fullName: formName,
+          memberCode: formLoginId.trim() || undefined,
           phone: formPhone,
           village: formVillage,
           monthlyAmount: Number(formMonthly),
@@ -280,10 +410,17 @@ export const MembersView: React.FC<MembersViewProps> = ({
           password: formTempPassword.trim() || undefined,
         },
       });
+      const assignedPass = res.temporaryPassword || res.defaultPassword;
+      setCreatedCredentials({
+        committeeId: committee?.committeeId || user.committeeId || 'CMT-SGN-0001',
+        fullName: formName.trim(),
+        loginId: res.memberCode,
+        password: assignedPass,
+      });
       setShowAddModal(false);
       onRefresh();
       onNotify(
-        `Member ${res.memberCode} created! Login ID: ${res.memberCode} · Temp Password: ${res.temporaryPassword || res.defaultPassword}`,
+        `Member ${res.memberCode} created! Easy Login ID: ${res.memberCode} · Password: ${assignedPass}`,
         'success'
       );
     } catch (err: any) {
@@ -355,6 +492,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
         method: 'PUT',
         body: {
           fullName: formName,
+          memberCode: formLoginId.trim() || undefined,
           phone: formPhone,
           village: formVillage,
           monthlyAmount: Number(formMonthly),
@@ -367,7 +505,7 @@ export const MembersView: React.FC<MembersViewProps> = ({
       });
       setEditMember(null);
       onRefresh();
-      onNotify(`Updated member ${editMember.memberCode}`, 'success');
+      onNotify(`Updated member ${formLoginId.trim() || editMember.memberCode}`, 'success');
     } catch (err: any) {
       onNotify(err.message || 'Failed to update member', 'error');
     } finally {
@@ -454,6 +592,31 @@ export const MembersView: React.FC<MembersViewProps> = ({
           onApproved={onRefresh}
           onNotify={onNotify}
         />
+      )}
+
+      {createdCredentials && (
+        <div className="rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-xs font-bold text-emerald-900 dark:text-emerald-200">
+              Member Created — Easy Login Credentials ({createdCredentials.fullName})
+            </div>
+            <div className="text-xs text-emerald-800 dark:text-emerald-300 flex flex-wrap gap-x-4 gap-y-1">
+              <span>Committee ID: <strong className="font-mono">{createdCredentials.committeeId}</strong></span>
+              <span>Login ID: <strong className="font-mono">{createdCredentials.loginId}</strong></span>
+              <span>Password: <strong className="font-mono">{createdCredentials.password}</strong></span>
+            </div>
+            <div className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
+              Member can later change their own Login ID and Password anytime inside My Profile → Settings.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCreatedCredentials(null)}
+            className="px-3 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 text-xs font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
       )}
 
       {/* Summary Strip */}
@@ -666,15 +829,15 @@ export const MembersView: React.FC<MembersViewProps> = ({
                     </button>
                   )}
 
-                  {/* Admin & Owner: Promote Member -> Admin ONLY (never demote/delete/suspend) */}
-                  {isAdmin && m.status === 'active' && (!m.userRole || m.userRole === 'member') && (
+                  {/* Strictly Owner-Only: Promote Member -> Admin (Admin cannot add/remove Admins) */}
+                  {isOwner && m.status === 'active' && (!m.userRole || m.userRole === 'member') && (
                     <button
                       type="button"
                       onClick={() => {
                         setPromoteTarget(m);
                         setPromoteReason('');
                       }}
-                      title="Promote Member to Committee Admin (Owner will be notified)"
+                      title="Owner Only: Promote Member to Committee Admin"
                       className="min-h-[40px] px-3 py-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
                     >
                       <Shield className="w-3.5 h-3.5" />
@@ -691,6 +854,41 @@ export const MembersView: React.FC<MembersViewProps> = ({
                       <IndianRupee className="w-3.5 h-3.5" />
                       <span>{t(lang, 'recordContribution')}</span>
                     </button>
+                  )}
+
+                  {/* Admin (non-Owner): Must request Owner Approval for Amount ± / Member Edit / Member Delete */}
+                  {isAdmin && !isOwner && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openApprovalRequestModal(m, 'member_amount_change')}
+                        title="Send Owner Approval Request to Increase / Decrease Member Amount"
+                        className="min-h-[40px] px-2.5 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>Req. Amount ±</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openApprovalRequestModal(m, 'member_edit')}
+                        title="Send Owner Approval Request to Edit Member Details"
+                        className="min-h-[40px] px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Req. Edit</span>
+                      </button>
+                      {m.status === 'active' && (
+                        <button
+                          type="button"
+                          onClick={() => openApprovalRequestModal(m, 'member_delete')}
+                          title="Send Owner Approval Request to Delete / Deactivate Member"
+                          className="min-h-[40px] px-2.5 py-2 rounded-lg border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                        >
+                          <UserX className="w-3.5 h-3.5" />
+                          <span>Req. Delete</span>
+                        </button>
+                      )}
+                    </>
                   )}
 
                   {/* Strictly Owner-Only: Edit Member details/amount & Remove/Deactivate Member */}
@@ -830,15 +1028,30 @@ export const MembersView: React.FC<MembersViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleSaveNewMember} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Full Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={formName}
+                    onChange={(e) => setFormName(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                    Easy Login ID (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={formLoginId}
+                    onChange={(e) => setFormLoginId(e.target.value)}
+                    placeholder="e.g. rahim01 (auto if blank)"
+                    maxLength={24}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                  />
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -951,8 +1164,8 @@ export const MembersView: React.FC<MembersViewProps> = ({
         </div>
       )}
 
-      {/* Promote Member to Admin Confirmation Modal (Owner & Admin) */}
-      {promoteTarget && isAdmin && (
+      {/* Promote Member to Admin Confirmation Modal (Strictly Owner Only) */}
+      {promoteTarget && isOwner && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6">
             <div className="flex items-center justify-between mb-3">
@@ -1044,15 +1257,29 @@ export const MembersView: React.FC<MembersViewProps> = ({
               </button>
             </div>
             <form onSubmit={handleUpdateMember} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={formName}
+                    onChange={(e) => setFormName(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Easy Login ID</label>
+                  <input
+                    type="text"
+                    required
+                    minLength={2}
+                    maxLength={24}
+                    value={formLoginId}
+                    onChange={(e) => setFormLoginId(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                  />
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -1392,6 +1619,276 @@ export const MembersView: React.FC<MembersViewProps> = ({
                   className="min-h-[44px] px-5 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] disabled:opacity-50 text-white text-sm font-semibold"
                 >
                   {submitting ? 'Recording...' : 'Confirm & Issue Receipt'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Admin -> Owner Approval Request Modal (Amount ± / Edit / Delete) */}
+      {approvalReqModal && isAdmin && !isOwner && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-6 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  {approvalReqModal.type === 'member_amount_change'
+                    ? 'Request Member Amount Update'
+                    : approvalReqModal.type === 'member_edit'
+                    ? 'Request Member Profile Edit'
+                    : 'Request Member Deletion'}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {approvalReqModal.member.fullName} ({approvalReqModal.member.memberCode}) · Sent to Owner for Approval
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setApprovalReqModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="mb-3 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
+              Admin cannot directly modify or delete member records. This request will be saved and applied only after the Committee Owner approves it.
+            </div>
+
+            <form onSubmit={handleSubmitApprovalRequest} className="space-y-3.5">
+              {approvalReqModal.type === 'member_amount_change' && (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReqAmountMode('paid_deposit')}
+                      className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-semibold ${
+                        reqAmountMode === 'paid_deposit'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-[#0B4F32] text-[#0B4F32] dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Paid Deposit (± ₹)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReqAmountMode('monthly_plan')}
+                      className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-semibold ${
+                        reqAmountMode === 'monthly_plan'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-[#0B4F32] text-[#0B4F32] dark:text-emerald-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Monthly Plan Amount
+                    </button>
+                  </div>
+
+                  {reqAmountMode === 'paid_deposit' ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setReqDirection('increase')}
+                          className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-bold ${
+                            reqDirection === 'increase'
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          + Increase Amount
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReqDirection('decrease')}
+                          className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-bold ${
+                            reqDirection === 'decrease'
+                              ? 'bg-rose-600 text-white border-rose-600'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          − Decrease Amount
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                            Adjustment Amount (₹) *
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            required
+                            value={reqDeltaAmount}
+                            onChange={(e) => setReqDeltaAmount(e.target.value)}
+                            placeholder="e.g. 500"
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                            Target Month
+                          </label>
+                          <input
+                            type="month"
+                            value={reqMonthKey}
+                            onChange={(e) => setReqMonthKey(e.target.value)}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                          />
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                            Fund
+                          </label>
+                          <select
+                            value={reqFundId}
+                            onChange={(e) => setReqFundId(e.target.value)}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                          >
+                            {funds.map((f) => (
+                              <option key={f.id} value={f.id}>
+                                {f.nameEn}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                            Method
+                          </label>
+                          <select
+                            value={reqPayMethod}
+                            onChange={(e) => setReqPayMethod(e.target.value as 'Cash' | 'UPI' | 'Bank')}
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                          >
+                            <option value="Cash">Cash</option>
+                            <option value="UPI">UPI</option>
+                            <option value="Bank">Bank</option>
+                          </select>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        New Monthly Amount (Current: {formatINR(approvalReqModal.member.monthlyAmount, numerals)}) *
+                      </label>
+                      <input
+                        type="number"
+                        min={50}
+                        required
+                        value={reqNewMonthly}
+                        onChange={(e) => setReqNewMonthly(e.target.value)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+
+              {approvalReqModal.type === 'member_edit' && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Proposed Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={reqEditName}
+                        onChange={(e) => setReqEditName(e.target.value)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Proposed Login ID
+                      </label>
+                      <input
+                        type="text"
+                        value={reqEditLoginId}
+                        onChange={(e) => setReqEditLoginId(e.target.value)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-mono"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Mobile Number
+                      </label>
+                      <input
+                        type="text"
+                        value={reqEditPhone}
+                        onChange={(e) => setReqEditPhone(e.target.value)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                        Village / Mohalla
+                      </label>
+                      <input
+                        type="text"
+                        value={reqEditVillage}
+                        onChange={(e) => setReqEditVillage(e.target.value)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">Status</label>
+                    <select
+                      value={reqEditStatus}
+                      onChange={(e) => setReqEditStatus(e.target.value as 'active' | 'inactive')}
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                    >
+                      <option value="active">Active</option>
+                      <option value="inactive">Inactive</option>
+                    </select>
+                  </div>
+                </>
+              )}
+
+              {approvalReqModal.type === 'member_delete' && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-200">
+                  Requesting Owner approval to remove/deactivate <strong>{approvalReqModal.member.fullName}</strong> ({approvalReqModal.member.memberCode}). Existing payment receipts and ledger history remain safely preserved.
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  Reason for Owner Approval * (min 5 characters)
+                </label>
+                <textarea
+                  required
+                  minLength={5}
+                  maxLength={500}
+                  rows={3}
+                  value={reqReason}
+                  onChange={(e) => setReqReason(e.target.value)}
+                  placeholder="Explain clearly why this change is needed..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setApprovalReqModal(null)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold"
+                >
+                  {t(lang, 'cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0B4F32] hover:bg-[#093F28] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{submitting ? 'Sending...' : 'Send Request to Owner'}</span>
                 </button>
               </div>
             </form>

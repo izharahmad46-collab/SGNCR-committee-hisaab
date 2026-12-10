@@ -854,6 +854,36 @@ export interface MeetingsFeedResponse {
   latestMeetingId: string | null;
 }
 
+// =========================================================================
+// OWNER APPROVAL REQUEST SYSTEM (Admin -> Owner Workflow)
+// =========================================================================
+
+export type OwnerApprovalRequestType = 'member_amount_change' | 'member_edit' | 'member_delete';
+export type OwnerApprovalRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface OwnerApprovalRequestRecord {
+  id: string;
+  committeeId: string;
+  requestType: OwnerApprovalRequestType;
+  targetMemberId: string;
+  targetMemberCode: string;
+  targetMemberName: string;
+  requestedByUserId: string;
+  requestedByName: string;
+  requestedByRole: string;
+  reason: string;
+  beforeSnapshot: Record<string, any>;
+  proposedChanges: Record<string, any>;
+  status: OwnerApprovalRequestStatus;
+  reviewedByUserId: string | null;
+  reviewedByName: string | null;
+  reviewedAt: string | null;
+  reviewNote: string;
+  appliedResult: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 
 
 

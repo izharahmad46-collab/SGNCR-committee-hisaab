@@ -1012,6 +1012,100 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "committeeId", "receiptNo", "entryType", "date", "amount", "paymentMethod", "partyName", "status", "createdByName", "createdAt", "updatedAt"]
+    },
+    "OwnerApprovalRequest": {
+      "title": "OwnerApprovalRequest",
+      "description": "Admin-to-Owner approval request for Member Edit, Member Delete, or Member Amount Increase/Decrease (primary committee CMT-SGN-0001). Strictly Owner-approved with terminal-state locking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "requestType": { "type": "string", "enum": ["member_amount_change", "member_edit", "member_delete"] },
+        "targetMemberId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetMemberCode": { "type": "string", "maxLength": 32 },
+        "targetMemberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "requestedByUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "requestedByRole": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "beforeSnapshotJson": { "type": "string", "maxLength": 4000 },
+        "proposedChangesJson": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedByUserId": { "type": "string", "maxLength": 128 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 120 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "reviewNote": { "type": "string", "maxLength": 500 },
+        "appliedResult": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "committeeId",
+        "requestType",
+        "targetMemberId",
+        "targetMemberName",
+        "requestedByUserId",
+        "requestedByUid",
+        "requestedByName",
+        "requestedByRole",
+        "reason",
+        "beforeSnapshotJson",
+        "proposedChangesJson",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CommitteeOwnerApprovalRequest": {
+      "title": "CommitteeOwnerApprovalRequest",
+      "description": "Tenant-isolated Admin-to-Owner approval request under /committees/{committeeId}/approval_requests/{requestId}. Strictly Owner-approved with terminal-state locking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "committeeId": { "type": "string", "minLength": 3, "maxLength": 48 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestType": { "type": "string", "enum": ["member_amount_change", "member_edit", "member_delete"] },
+        "targetMemberId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetMemberCode": { "type": "string", "maxLength": 32 },
+        "targetMemberName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "requestedByUserId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "requestedByRole": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "beforeSnapshotJson": { "type": "string", "maxLength": 4000 },
+        "proposedChangesJson": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedByUserId": { "type": "string", "maxLength": 128 },
+        "reviewedByUid": { "type": "string", "maxLength": 128 },
+        "reviewedByName": { "type": "string", "maxLength": 120 },
+        "reviewedAt": { "type": "string", "maxLength": 40 },
+        "reviewNote": { "type": "string", "maxLength": 500 },
+        "appliedResult": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "committeeId",
+        "ownerUid",
+        "requestType",
+        "targetMemberId",
+        "targetMemberName",
+        "requestedByUserId",
+        "requestedByUid",
+        "requestedByName",
+        "requestedByRole",
+        "reason",
+        "beforeSnapshotJson",
+        "proposedChangesJson",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -1174,6 +1268,14 @@
     "/marriage_fund/{entryId}": {
       "schema": { "$ref": "#/entities/LegacyMarriageFundEntry" },
       "description": "Marriage Fund (Shadi Fund) collection and payout ledger for primary committee CMT-SGN-0001."
+    },
+    "/approval_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/OwnerApprovalRequest" },
+      "description": "Admin-to-Owner approval requests for Member edits, deletions, and amount adjustments (CMT-SGN-0001)."
+    },
+    "/committees/{committeeId}/approval_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/CommitteeOwnerApprovalRequest" },
+      "description": "Tenant-isolated Admin-to-Owner approval requests with Owner-only approval/rejection and terminal state lock."
     }
   }
 }

@@ -2987,6 +2987,131 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// Easy Login ID Self-Change (Owner, Admin, or Member — strictly own account ONLY)
+// Verifies current Login ID + current password, enforces committee-wide uniqueness,
+// updates username/memberCode/login directory while keeping Account UID & all financial history 100% intact.
+app.post('/api/auth/change-login-id', requireAuth, (req, res) => {
+  const { currentLoginId, currentPassword, newLoginId } = req.body || {};
+  const currIdRaw = String(currentLoginId || '').trim();
+  const currPass = String(currentPassword || '');
+  const nextIdRaw = String(newLoginId || '').trim();
+
+  if (!currIdRaw || !currPass || !nextIdRaw) {
+    res.status(400).json({
+      error: 'Current Login ID, Current Password, and New Login ID are all required.',
+    });
+    return;
+  }
+
+  if (!/^[a-zA-Z0-9._-]{3,24}$/.test(nextIdRaw)) {
+    res.status(400).json({
+      error: 'New Login ID must be 3–24 characters using letters, numbers, dot (.), underscore (_), or hyphen (-).',
+    });
+    return;
+  }
+
+  const userRow = db.prepare(`SELECT * FROM users WHERE id = ?`).get(req.user!.id) as any;
+  if (!userRow || !userRow.password_hash) {
+    res.status(404).json({ error: 'Account record not found.' });
+    return;
+  }
+
+  // Verify old Login ID matches the authenticated user's own current Login ID (case-insensitive)
+  if (String(userRow.username || '').trim().toLowerCase() !== currIdRaw.toLowerCase()) {
+    res.status(400).json({ error: 'Current Login ID does not match your account.' });
+    return;
+  }
+
+  // Verify current Password with bcrypt
+  if (!bcrypt.compareSync(currPass, userRow.password_hash)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  const oldUsername = String(userRow.username || '').trim();
+  if (oldUsername.toLowerCase() === nextIdRaw.toLowerCase()) {
+    res.status(400).json({ error: 'New Login ID must be different from your current Login ID.' });
+    return;
+  }
+
+  // Enforce strict uniqueness across ALL users & members in this committee (case-insensitive)
+  const dupUser = db
+    .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?`)
+    .get(nextIdRaw, userRow.id) as any;
+  const dupMember = db
+    .prepare(`SELECT id FROM members WHERE LOWER(member_code) = LOWER(?) AND id != ?`)
+    .get(nextIdRaw, userRow.member_id || '') as any;
+
+  if (dupUser || dupMember) {
+    res.status(409).json({
+      error: `Login ID "${nextIdRaw}" is already taken by another Member or Admin. Please choose a different easy Login ID.`,
+    });
+    return;
+  }
+
+  // Also ensure Owner Unique ID doesn't collide with another committee's ownerUniqueId
+  if (isOwnerRole(userRow.role)) {
+    const existingOwnerCommittee = getCommitteeByOwnerUniqueId(nextIdRaw);
+    if (existingOwnerCommittee && existingOwnerCommittee.committeeId !== req.user!.committeeId) {
+      res.status(409).json({
+        error: `Login ID "${nextIdRaw}" is already registered to another Committee Owner. Please choose a different Login ID.`,
+      });
+      return;
+    }
+  }
+
+  // Atomically update Login ID while keeping user.id, member.id, contributions & transactions 100% unchanged!
+  db.prepare(`UPDATE users SET username = ? WHERE id = ?`).run(nextIdRaw, userRow.id);
+
+  if (userRow.member_id) {
+    db.prepare(`UPDATE members SET member_code = ? WHERE id = ?`).run(nextIdRaw, userRow.member_id);
+  }
+
+  let updatedCommittee = req.committee || null;
+  if (isOwnerRole(userRow.role) && req.committee) {
+    if (String(req.committee.ownerUniqueId || '').trim().toLowerCase() === oldUsername.toLowerCase()) {
+      updatedCommittee = updateCommitteeProfileInRegistry(req.committee.committeeId, {
+        ownerUniqueId: nextIdRaw,
+      });
+    }
+  }
+
+  syncUserLoginDirectory(
+    req.user!.committeeId,
+    userRow.id,
+    nextIdRaw,
+    userRow.firebase_email || '',
+    userRow.role,
+    userRow.phone || ''
+  );
+
+  addAuditLog({
+    adminId: req.user!.id,
+    adminName: req.user!.fullName,
+    action: 'USER_LOGIN_ID_CHANGED',
+    entityType: 'users',
+    entityId: userRow.id,
+    beforeData: { username: oldUsername, memberId: userRow.member_id || null, role: userRow.role },
+    afterData: { username: nextIdRaw, memberId: userRow.member_id || null, role: userRow.role },
+    reason: `${req.user!.fullName} (${req.user!.role}) updated their own Easy Login ID while preserving account UID and financial history`,
+  });
+
+  broadcastUpdate('members');
+  const updatedUser = {
+    ...req.user!,
+    username: nextIdRaw,
+  };
+  res.json({
+    ok: true,
+    oldUsername,
+    username: nextIdRaw,
+    memberId: userRow.member_id || null,
+    user: updatedUser,
+    committee: updatedCommittee ? serializeCommitteePublic(updatedCommittee) : undefined,
+    message: `Login ID changed to "${nextIdRaw}" successfully. All previous financial history is preserved.`,
+  });
+});
+
 app.post('/api/auth/logout', requireAuth, (req, res) => {
   db.prepare(`DELETE FROM sessions WHERE token = ?`).run(req.user!.token);
   revokeGlobalSession(req.user!.token);
@@ -3632,7 +3757,7 @@ app.get('/api/admin/roles', requireAuth, requireAdmin, (_req, res) => {
   });
 });
 
-app.post('/api/admin/roles/promote', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/admin/roles/promote', requireAuth, requireOwner, (req, res) => {
   const { userId, memberId, reason, targetRole } = req.body || {};
 
   let targetUser = userId
@@ -3942,15 +4067,15 @@ app.post('/api/members', requireAuth, requirePermission('canManageMembers'), (re
 
   let memberCode = '';
   if (requestedCode && String(requestedCode).trim()) {
-    const cleanReqCode = String(requestedCode).trim().toUpperCase();
-    if (!/^[A-Z0-9_-]{2,20}$/.test(cleanReqCode)) {
-      res.status(400).json({ error: 'Member ID must be 2–20 alphanumeric characters (A-Z, 0-9, -, _).' });
+    const cleanReqCode = String(requestedCode).trim();
+    if (!/^[a-zA-Z0-9._-]{2,24}$/.test(cleanReqCode)) {
+      res.status(400).json({ error: 'Easy Login ID must be 2–24 characters (letters, numbers, ., -, _).' });
       return;
     }
-    const dupMember = db.prepare(`SELECT 1 FROM members WHERE UPPER(member_code) = ?`).get(cleanReqCode);
-    const dupUser = db.prepare(`SELECT 1 FROM users WHERE UPPER(username) = ?`).get(cleanReqCode);
+    const dupMember = db.prepare(`SELECT 1 FROM members WHERE LOWER(member_code) = LOWER(?)`).get(cleanReqCode);
+    const dupUser = db.prepare(`SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)`).get(cleanReqCode);
     if (dupMember || dupUser) {
-      res.status(409).json({ error: `Member ID "${cleanReqCode}" is already in use. Please enter a unique Member ID.` });
+      res.status(409).json({ error: `Login ID "${cleanReqCode}" is already in use. Please enter a unique Easy Login ID.` });
       return;
     }
     memberCode = cleanReqCode;
@@ -4225,6 +4350,7 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
     status,
     reason,
     resetPassword,
+    memberCode: requestedMemberCode,
   } = req.body || {};
   const nextName = fullName ? String(fullName).trim().slice(0, 120) : existing.full_name;
   const nextPhone = phone ? String(phone).trim().slice(0, 24) : existing.phone;
@@ -4240,15 +4366,38 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
   const linkedUserForMember = db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(id) as any;
   const isLinkedProtectedRole = Boolean(linkedUserForMember && linkedUserForMember.role === 'owner');
 
+  let nextMemberCode = existing.member_code;
+  if (requestedMemberCode !== undefined && String(requestedMemberCode).trim()) {
+    const cleanCode = String(requestedMemberCode).trim();
+    if (!/^[a-zA-Z0-9._-]{2,24}$/.test(cleanCode)) {
+      res.status(400).json({ error: 'Easy Login ID must be 2–24 characters (letters, numbers, ., -, _).' });
+      return;
+    }
+    if (cleanCode.toLowerCase() !== String(existing.member_code || '').toLowerCase()) {
+      const dupMem = db
+        .prepare(`SELECT id FROM members WHERE LOWER(member_code) = LOWER(?) AND id != ?`)
+        .get(cleanCode, id);
+      const dupUsr = db
+        .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?`)
+        .get(cleanCode, linkedUserForMember?.id || '');
+      if (dupMem || dupUsr) {
+        res.status(409).json({ error: `Login ID "${cleanCode}" is already used by another account.` });
+        return;
+      }
+      nextMemberCode = cleanCode;
+    }
+  }
+
   db.prepare(
     `UPDATE members
-     SET full_name = ?, phone = ?, village = ?, monthly_amount = ?,
+     SET member_code = ?, full_name = ?, phone = ?, village = ?, monthly_amount = ?,
          contribution_frequency = ?, contribution_period_months = ?, joining_date = ?, status = ?
      WHERE id = ?`
-  ).run(nextName, nextPhone, nextVillage, nextAmt, nextFreq.frequency, nextFreq.periodMonths, nextJoin, nextStatus, id);
+  ).run(nextMemberCode, nextName, nextPhone, nextVillage, nextAmt, nextFreq.frequency, nextFreq.periodMonths, nextJoin, nextStatus, id);
 
   if (linkedUserForMember && !isLinkedProtectedRole) {
-    db.prepare(`UPDATE users SET full_name = ?, phone = ?, village = ?, joining_date = ?, is_active = ?, account_status = ? WHERE id = ?`).run(
+    db.prepare(`UPDATE users SET username = ?, full_name = ?, phone = ?, village = ?, joining_date = ?, is_active = ?, account_status = ? WHERE id = ?`).run(
+      nextMemberCode,
       nextName,
       nextPhone,
       nextVillage,
@@ -4273,7 +4422,7 @@ app.put('/api/members/:id', requireAuth, requireOwner, (req, res) => {
     syncUserLoginDirectory(
       req.user!.committeeId,
       linkedUserForMember.id,
-      linkedUserForMember.username,
+      nextMemberCode,
       linkedUserForMember.firebase_email || '',
       linkedUserForMember.role,
       nextPhone
@@ -4433,6 +4582,667 @@ app.delete('/api/members/:id', requireAuth, requireOwner, (req, res) => {
 
   broadcastUpdate('members');
   res.json({ ok: true, mode: 'deleted' });
+});
+
+// =========================================================================
+// OWNER APPROVAL REQUEST SYSTEM (Admin -> Owner Workflow)
+// Admin submits requests for Member Amount Change, Member Edit, or Member Delete
+// with mandatory reason. ONLY Owner can Approve (atomically applying change) or Reject.
+// =========================================================================
+
+function serializeApprovalRequestRow(row: any) {
+  let beforeSnapshot: Record<string, any> = {};
+  let proposedChanges: Record<string, any> = {};
+  try {
+    beforeSnapshot = row.before_snapshot ? JSON.parse(row.before_snapshot) : {};
+  } catch {
+    beforeSnapshot = {};
+  }
+  try {
+    proposedChanges = row.proposed_changes ? JSON.parse(row.proposed_changes) : {};
+  } catch {
+    proposedChanges = {};
+  }
+  return {
+    id: row.id,
+    committeeId: row.committee_id,
+    requestType: row.request_type,
+    targetMemberId: row.target_member_id,
+    targetMemberCode: row.target_member_code,
+    targetMemberName: row.target_member_name,
+    requestedByUserId: row.requested_by_user_id,
+    requestedByName: row.requested_by_name,
+    requestedByRole: row.requested_by_role,
+    reason: row.reason,
+    beforeSnapshot,
+    proposedChanges,
+    status: row.status,
+    reviewedByUserId: row.reviewed_by_user_id || null,
+    reviewedByName: row.reviewed_by_name || null,
+    reviewedAt: row.reviewed_at || null,
+    reviewNote: row.review_note || '',
+    appliedResult: row.applied_result || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+app.get('/api/approval-requests', requireAuth, requireAdmin, (req, res) => {
+  const activeCid = getActiveCommitteeId();
+  const rows = db
+    .prepare(
+      `SELECT * FROM owner_approval_requests
+       WHERE committee_id = ?
+       ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
+       LIMIT 300`
+    )
+    .all(activeCid) as any[];
+  const requests = rows.map(serializeApprovalRequestRow);
+  const pendingCount = requests.filter((r) => r.status === 'pending').length;
+  res.json({ requests, pendingCount });
+});
+
+app.post('/api/approval-requests', requireAuth, requireAdmin, (req, res) => {
+  const {
+    requestType,
+    targetMemberId,
+    reason,
+    proposedChanges,
+    memberFallback,
+    clientRecordId,
+  } = req.body || {};
+
+  const allowedTypes = ['member_amount_change', 'member_edit', 'member_delete'];
+  if (!allowedTypes.includes(String(requestType || ''))) {
+    res.status(400).json({ error: 'Invalid approval request type.' });
+    return;
+  }
+
+  const cleanReason = String(reason || '').trim().slice(0, 500);
+  if (cleanReason.length < 5) {
+    res.status(400).json({ error: 'A clear reason (at least 5 characters) is mandatory for Owner approval requests.' });
+    return;
+  }
+
+  const memberRow = ensureMemberInLocalSqlite(String(targetMemberId || ''), req.user!.committeeId, memberFallback);
+  if (!memberRow) {
+    res.status(404).json({ error: 'Target member not found.' });
+    return;
+  }
+
+  const computedMember = computeMembers(false).find((m) => m.id === memberRow.id);
+  const beforeSnapshot = {
+    memberCode: memberRow.member_code,
+    fullName: memberRow.full_name,
+    phone: memberRow.phone,
+    village: memberRow.village,
+    monthlyAmount: Number(memberRow.monthly_amount || 0),
+    contributionFrequency: memberRow.contribution_frequency || 'monthly',
+    contributionPeriodMonths: Number(memberRow.contribution_period_months || 1),
+    joiningDate: memberRow.joining_date,
+    status: memberRow.status,
+    totalPaid: Number(computedMember?.totalPaid || 0),
+    outstandingAmount: Number(computedMember?.outstandingAmount || 0),
+  };
+
+  const rawProposed = proposedChanges && typeof proposedChanges === 'object' ? proposedChanges : {};
+  let sanitizedProposed: Record<string, any> = {};
+
+  if (requestType === 'member_amount_change') {
+    const rawScope = rawProposed.targetScope ?? rawProposed.mode;
+    const targetScope = rawScope === 'monthly_plan' ? 'monthly_plan' : 'paid_deposit';
+    if (targetScope === 'monthly_plan') {
+      const nextMonthly = Number(rawProposed.newMonthlyAmount);
+      if (!Number.isFinite(nextMonthly) || nextMonthly < 1) {
+        res.status(400).json({ error: 'New monthly contribution amount must be a positive number.' });
+        return;
+      }
+      sanitizedProposed = {
+        targetScope: 'monthly_plan',
+        currentMonthlyAmount: beforeSnapshot.monthlyAmount,
+        newMonthlyAmount: nextMonthly,
+      };
+    } else {
+      const rawDir = rawProposed.adjustmentDirection ?? rawProposed.direction;
+      const direction = rawDir === 'decrease' ? 'decrease' : 'increase';
+      const amt = Number(rawProposed.adjustmentAmount ?? rawProposed.amount);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        res.status(400).json({ error: 'Adjustment amount must be greater than ₹0.' });
+        return;
+      }
+      if (direction === 'decrease' && amt > beforeSnapshot.totalPaid) {
+        res.status(400).json({
+          error: `Cannot request a decrease of ₹${amt} because member's total deposited amount is ₹${beforeSnapshot.totalPaid}.`,
+        });
+        return;
+      }
+      const requestedFundId = String(rawProposed.fundId || 'masjid_general').trim();
+      const fundExists = db.prepare(`SELECT id, name_en FROM funds WHERE id = ?`).get(requestedFundId) as any;
+      const resolvedFundId = fundExists ? fundExists.id : 'masjid_general';
+      const resolvedMethod = ['Cash', 'UPI', 'Bank'].includes(String(rawProposed.paymentMethod))
+        ? String(rawProposed.paymentMethod)
+        : 'Cash';
+      const monthKey =
+        typeof rawProposed.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rawProposed.monthKey)
+          ? rawProposed.monthKey
+          : getCurrentMonthKey();
+
+      sanitizedProposed = {
+        targetScope: 'paid_deposit',
+        adjustmentDirection: direction,
+        adjustmentAmount: Math.round(amt * 100) / 100,
+        fundId: resolvedFundId,
+        fundName: fundExists?.name_en || resolvedFundId,
+        paymentMethod: resolvedMethod,
+        monthKey,
+        currentTotalPaid: beforeSnapshot.totalPaid,
+        projectedTotalPaid:
+          direction === 'increase'
+            ? Math.round((beforeSnapshot.totalPaid + amt) * 100) / 100
+            : Math.max(0, Math.round((beforeSnapshot.totalPaid - amt) * 100) / 100),
+      };
+    }
+  } else if (requestType === 'member_edit') {
+    const patch: Record<string, any> = {};
+    if (typeof rawProposed.fullName === 'string' && rawProposed.fullName.trim()) {
+      patch.fullName = rawProposed.fullName.trim().slice(0, 120);
+    }
+    if (typeof rawProposed.phone === 'string' && rawProposed.phone.trim()) {
+      patch.phone = rawProposed.phone.trim().slice(0, 24);
+    }
+    if (typeof rawProposed.village === 'string' && rawProposed.village.trim()) {
+      patch.village = rawProposed.village.trim().slice(0, 160);
+    }
+    if (typeof rawProposed.memberCode === 'string' && rawProposed.memberCode.trim()) {
+      const cleanCode = rawProposed.memberCode.trim();
+      if (!/^[a-zA-Z0-9._-]{2,24}$/.test(cleanCode)) {
+        res.status(400).json({ error: 'Proposed Login ID must be 2–24 characters (letters, numbers, ., -, _).' });
+        return;
+      }
+      patch.memberCode = cleanCode;
+    }
+    if (rawProposed.monthlyAmount !== undefined && Number(rawProposed.monthlyAmount) > 0) {
+      patch.monthlyAmount = Number(rawProposed.monthlyAmount);
+    }
+    if (rawProposed.contributionFrequency !== undefined || rawProposed.contributionPeriodMonths !== undefined) {
+      const normFreq = normalizeContributionFrequency(
+        rawProposed.contributionFrequency,
+        rawProposed.contributionPeriodMonths
+      );
+      patch.contributionFrequency = normFreq.frequency;
+      patch.contributionPeriodMonths = normFreq.periodMonths;
+    }
+    if (typeof rawProposed.joiningDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rawProposed.joiningDate)) {
+      patch.joiningDate = rawProposed.joiningDate;
+    }
+    if (rawProposed.status === 'active' || rawProposed.status === 'inactive') {
+      patch.status = rawProposed.status;
+    }
+    if (Object.keys(patch).length === 0) {
+      res.status(400).json({ error: 'Please specify at least one member field to update.' });
+      return;
+    }
+    sanitizedProposed = patch;
+  } else if (requestType === 'member_delete') {
+    sanitizedProposed = {
+      action: 'delete_or_deactivate',
+      preserveFinancialHistory: true,
+    };
+  }
+
+  const rawClientId = typeof clientRecordId === 'string' ? clientRecordId.trim() : '';
+  const validClientId =
+    /^[a-zA-Z0-9_-]{6,64}$/.test(rawClientId) &&
+    !db.prepare(`SELECT 1 FROM owner_approval_requests WHERE id = ?`).get(rawClientId)
+      ? rawClientId
+      : '';
+  const id = validClientId || `apr_${crypto.randomUUID().slice(0, 10)}`;
+  const now = new Date().toISOString();
+  const activeCid = getActiveCommitteeId();
+
+  db.prepare(
+    `INSERT INTO owner_approval_requests (
+       id, committee_id, request_type, target_member_id, target_member_code, target_member_name,
+       requested_by_user_id, requested_by_name, requested_by_role, reason,
+       before_snapshot, proposed_changes, status, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+  ).run(
+    id,
+    activeCid,
+    requestType,
+    memberRow.id,
+    memberRow.member_code,
+    memberRow.full_name,
+    req.user!.id,
+    req.user!.fullName,
+    req.user!.role,
+    cleanReason,
+    JSON.stringify(beforeSnapshot),
+    JSON.stringify(sanitizedProposed),
+    now,
+    now
+  );
+
+  // Notify Owner in committee notifications feed
+  const typeLabel =
+    requestType === 'member_amount_change'
+      ? 'Member Amount Change'
+      : requestType === 'member_edit'
+      ? 'Member Edit'
+      : 'Member Delete';
+  db.prepare(
+    `INSERT INTO notifications (id, type, title, message, target_role, is_read, created_at)
+     VALUES (?, 'owner_approval', ?, ?, 'admin', 0, ?)`
+  ).run(
+    crypto.randomUUID(),
+    `Owner Approval Needed: ${typeLabel}`,
+    `${req.user!.fullName} requested ${typeLabel} for ${memberRow.full_name} (${memberRow.member_code}). Reason: ${cleanReason}`,
+    now
+  );
+
+  addAuditLog({
+    adminId: req.user!.id,
+    adminName: req.user!.fullName,
+    action: 'OWNER_APPROVAL_REQUEST_CREATED',
+    entityType: 'owner_approval_request',
+    entityId: id,
+    beforeData: beforeSnapshot,
+    afterData: { requestType, proposedChanges: sanitizedProposed, status: 'pending' },
+    reason: cleanReason,
+  });
+
+  broadcastUpdate('approvals');
+  const saved = db.prepare(`SELECT * FROM owner_approval_requests WHERE id = ?`).get(id);
+  res.status(201).json({ ok: true, request: serializeApprovalRequestRow(saved) });
+});
+
+// STRICTLY OWNER-ONLY: Approve (atomically apply) or Reject Admin Approval Requests
+app.post('/api/approval-requests/:id/decision', requireAuth, requireOwner, (req, res) => {
+  const { id } = req.params;
+  const { decision, reviewNote } = req.body || {};
+  if (decision !== 'approve' && decision !== 'reject') {
+    res.status(400).json({ error: 'Decision must be "approve" or "reject".' });
+    return;
+  }
+
+  const activeCid = getActiveCommitteeId();
+  const row = db
+    .prepare(`SELECT * FROM owner_approval_requests WHERE id = ? AND committee_id = ?`)
+    .get(id, activeCid) as any;
+
+  if (!row) {
+    res.status(404).json({ error: 'Approval request not found in your committee.' });
+    return;
+  }
+  if (row.status !== 'pending') {
+    res.status(409).json({ error: `This request was already ${row.status} and cannot be modified again.` });
+    return;
+  }
+
+  const cleanNote = String(reviewNote || '').trim().slice(0, 500);
+  const now = new Date().toISOString();
+
+  if (decision === 'reject') {
+    db.prepare(
+      `UPDATE owner_approval_requests
+       SET status = 'rejected', reviewed_by_user_id = ?, reviewed_by_name = ?,
+           reviewed_at = ?, review_note = ?, applied_result = 'Rejected by Owner — no data modified', updated_at = ?
+       WHERE id = ?`
+    ).run(req.user!.id, req.user!.fullName, now, cleanNote, now, id);
+
+    addAuditLog({
+      adminId: req.user!.id,
+      adminName: req.user!.fullName,
+      action: 'OWNER_APPROVAL_REQUEST_REJECTED',
+      entityType: 'owner_approval_request',
+      entityId: id,
+      afterData: { status: 'rejected', targetMemberId: row.target_member_id, reviewNote: cleanNote },
+      reason: cleanNote || `Owner rejected ${row.request_type} request for ${row.target_member_name}`,
+    });
+
+    broadcastUpdate('approvals');
+    const updatedRow = db.prepare(`SELECT * FROM owner_approval_requests WHERE id = ?`).get(id);
+    res.json({ ok: true, request: serializeApprovalRequestRow(updatedRow) });
+    return;
+  }
+
+  // APPROVED BY OWNER: Atomically apply the requested change!
+  const proposed = (() => {
+    try {
+      return JSON.parse(row.proposed_changes || '{}');
+    } catch {
+      return {};
+    }
+  })();
+
+  const existingMember = db.prepare(`SELECT * FROM members WHERE id = ?`).get(row.target_member_id) as any;
+  if (!existingMember) {
+    res.status(404).json({ error: 'Target member no longer exists in database.' });
+    return;
+  }
+
+  let appliedResult = '';
+  let createdTransaction: any = null;
+  let updatedMember: any = null;
+
+  try {
+    const applyTxn = db.transaction(() => {
+      if (row.request_type === 'member_edit') {
+        const linkedUser = db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(existingMember.id) as any;
+        const isProtected = Boolean(linkedUser && linkedUser.role === 'owner');
+
+        const nextName = proposed.fullName ? String(proposed.fullName).trim().slice(0, 120) : existingMember.full_name;
+        const nextPhone = proposed.phone ? String(proposed.phone).trim().slice(0, 24) : existingMember.phone;
+        const nextVillage = proposed.village ? String(proposed.village).trim().slice(0, 160) : existingMember.village;
+        const nextAmt =
+          proposed.monthlyAmount !== undefined && Number(proposed.monthlyAmount) > 0
+            ? Number(proposed.monthlyAmount)
+            : Number(existingMember.monthly_amount);
+        const nextFreq =
+          proposed.contributionFrequency !== undefined || proposed.contributionPeriodMonths !== undefined
+            ? normalizeContributionFrequency(proposed.contributionFrequency, proposed.contributionPeriodMonths)
+            : normalizeContributionFrequency(
+                existingMember.contribution_frequency,
+                existingMember.contribution_period_months
+              );
+        const nextJoin = proposed.joiningDate || existingMember.joining_date;
+        const nextStatus = proposed.status === 'inactive' ? 'inactive' : proposed.status === 'active' ? 'active' : existingMember.status;
+        let nextCode = existingMember.member_code;
+
+        if (proposed.memberCode && String(proposed.memberCode).trim().toLowerCase() !== String(existingMember.member_code).toLowerCase()) {
+          const cleanCode = String(proposed.memberCode).trim();
+          const dupMem = db
+            .prepare(`SELECT id FROM members WHERE LOWER(member_code) = LOWER(?) AND id != ?`)
+            .get(cleanCode, existingMember.id);
+          const dupUsr = db
+            .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?`)
+            .get(cleanCode, linkedUser?.id || '');
+          if (dupMem || dupUsr) {
+            throw Object.assign(new Error(`Login ID "${cleanCode}" is already in use by another account.`), { status: 409 });
+          }
+          nextCode = cleanCode;
+        }
+
+        db.prepare(
+          `UPDATE members
+           SET member_code = ?, full_name = ?, phone = ?, village = ?, monthly_amount = ?,
+               contribution_frequency = ?, contribution_period_months = ?, joining_date = ?, status = ?
+           WHERE id = ?`
+        ).run(nextCode, nextName, nextPhone, nextVillage, nextAmt, nextFreq.frequency, nextFreq.periodMonths, nextJoin, nextStatus, existingMember.id);
+
+        if (linkedUser && !isProtected) {
+          db.prepare(
+            `UPDATE users SET username = ?, full_name = ?, phone = ?, village = ?, joining_date = ?, is_active = ?, account_status = ? WHERE id = ?`
+          ).run(
+            nextCode,
+            nextName,
+            nextPhone,
+            nextVillage,
+            nextJoin,
+            nextStatus === 'active' ? 1 : 0,
+            nextStatus === 'active' ? 'active' : 'inactive',
+            linkedUser.id
+          );
+          if (nextStatus === 'inactive') {
+            db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+            revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
+          }
+          syncUserLoginDirectory(
+            req.user!.committeeId,
+            linkedUser.id,
+            nextCode,
+            linkedUser.firebase_email || '',
+            linkedUser.role,
+            nextPhone
+          );
+        }
+
+        if (nextAmt !== Number(existingMember.monthly_amount)) {
+          const curMonth = getCurrentMonthKey();
+          db.prepare(
+            `UPDATE contributions SET expected_amount = ?, updated_at = ? WHERE member_id = ? AND month_key >= ? AND paid_amount = 0`
+          ).run(nextAmt, now, existingMember.id, curMonth);
+        }
+        syncContributionsDuesForAllMembers();
+        appliedResult = `Member ${nextName} (${nextCode}) updated after Owner approval.`;
+      } else if (row.request_type === 'member_delete') {
+        const linkedUser = db.prepare(`SELECT * FROM users WHERE member_id = ?`).get(existingMember.id) as any;
+        if (linkedUser && linkedUser.role === 'owner') {
+          throw Object.assign(new Error('Protected Owner account cannot be deleted.'), { status: 403 });
+        }
+        const paidCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM contributions WHERE member_id = ? AND paid_amount > 0`).get(existingMember.id) as { c: number }
+        ).c;
+        const txnCount = (
+          db.prepare(`SELECT COUNT(*) as c FROM transactions WHERE member_id = ?`).get(existingMember.id) as { c: number }
+        ).c;
+
+        if (paidCount > 0 || txnCount > 0) {
+          db.prepare(`UPDATE members SET status = 'inactive' WHERE id = ?`).run(existingMember.id);
+          if (linkedUser) {
+            db.prepare(`UPDATE users SET is_active = 0, account_status = 'inactive' WHERE id = ?`).run(linkedUser.id);
+            db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+            revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
+          }
+          appliedResult = `Member ${existingMember.full_name} deactivated & login revoked (financial history preserved).`;
+        } else {
+          db.prepare(`DELETE FROM contributions WHERE member_id = ?`).run(existingMember.id);
+          if (linkedUser) {
+            db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(linkedUser.id);
+            revokeCommitteeUserSessions(req.user!.committeeId, linkedUser.id);
+            removeUserFromLoginDirectory(req.user!.committeeId, linkedUser.id);
+            db.prepare(`DELETE FROM users WHERE id = ?`).run(linkedUser.id);
+          }
+          db.prepare(`DELETE FROM members WHERE id = ?`).run(existingMember.id);
+          appliedResult = `Member ${existingMember.full_name} (${existingMember.member_code}) deleted permanently after Owner approval.`;
+        }
+      } else if (row.request_type === 'member_amount_change') {
+        if (proposed.targetScope === 'monthly_plan') {
+          const nextMonthly = Number(proposed.newMonthlyAmount);
+          db.prepare(`UPDATE members SET monthly_amount = ? WHERE id = ?`).run(nextMonthly, existingMember.id);
+          const curMonth = getCurrentMonthKey();
+          db.prepare(
+            `UPDATE contributions SET expected_amount = ?, updated_at = ? WHERE member_id = ? AND month_key >= ? AND paid_amount = 0`
+          ).run(nextMonthly, now, existingMember.id, curMonth);
+          syncContributionsDuesForAllMembers();
+          appliedResult = `Monthly amount updated from ₹${existingMember.monthly_amount} to ₹${nextMonthly} after Owner approval.`;
+        } else {
+          const direction = proposed.adjustmentDirection === 'decrease' ? 'decrease' : 'increase';
+          const adjAmount = Math.round(Number(proposed.adjustmentAmount || 0) * 100) / 100;
+          if (!Number.isFinite(adjAmount) || adjAmount <= 0) {
+            throw Object.assign(new Error('Invalid adjustment amount.'), { status: 400 });
+          }
+
+          const targetFundId =
+            db.prepare(`SELECT id FROM funds WHERE id = ?`).get(String(proposed.fundId || 'masjid_general'))
+              ? String(proposed.fundId || 'masjid_general')
+              : 'masjid_general';
+          const method: 'Cash' | 'UPI' | 'Bank' =
+            proposed.paymentMethod === 'UPI' || proposed.paymentMethod === 'Bank' ? proposed.paymentMethod : 'Cash';
+          const bankId = method === 'Cash' ? null : SINGLE_BANK_ID;
+          const today = getTodayISO();
+          const monthKey =
+            typeof proposed.monthKey === 'string' && /^\d{4}-\d{2}$/.test(proposed.monthKey)
+              ? proposed.monthKey
+              : getCurrentMonthKey();
+
+          const txnId = crypto.randomUUID();
+          const txnNumber = generateTxnNumber(today);
+          const txnType = direction === 'increase' ? 'income' : 'expense';
+          const txnCategory =
+            direction === 'increase'
+              ? 'Member Amount Adjustment (Owner Approved +)'
+              : 'Member Amount Adjustment (Owner Approved -)';
+          const txnDesc = `Owner-approved ${direction} of ₹${adjAmount} for ${existingMember.full_name} (${existingMember.member_code}). Admin Reason: ${row.reason}${cleanNote ? ` | Owner Note: ${cleanNote}` : ''}`.slice(0, 500);
+
+          if (direction === 'increase') {
+            // Add to target month contribution row
+            const existingContrib = db
+              .prepare(`SELECT * FROM contributions WHERE member_id = ? AND month_key = ?`)
+              .get(existingMember.id, monthKey) as any;
+            if (existingContrib) {
+              const newPaid = Math.round((Number(existingContrib.paid_amount || 0) + adjAmount) * 100) / 100;
+              const newStatus = newPaid >= Number(existingContrib.expected_amount || existingMember.monthly_amount) ? 'paid' : 'partial';
+              db.prepare(
+                `UPDATE contributions SET paid_amount = ?, status = ?, updated_at = ? WHERE id = ?`
+              ).run(newPaid, newStatus, now, existingContrib.id);
+            } else {
+              const expected = Number(existingMember.monthly_amount || 500);
+              const newStatus = adjAmount >= expected ? 'paid' : 'partial';
+              const dueDate = `${monthKey}-${String(DEFAULT_REMINDER_DAY).padStart(2, '0')}`;
+              db.prepare(
+                `INSERT INTO contributions (id, member_id, month_key, expected_amount, paid_amount, due_date, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              ).run(crypto.randomUUID(), existingMember.id, monthKey, expected, adjAmount, dueDate, newStatus, now, now);
+            }
+            db.prepare(
+              `INSERT INTO member_payments (
+                 id, member_id, month_key, amount, paid_date, payment_method,
+                 txn_id, txn_number, period_months, period_label, status, is_demo
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'Owner Approved Adjustment (+)', 'verified', 0)`
+            ).run(crypto.randomUUID(), existingMember.id, monthKey, adjAmount, today, method, txnId, txnNumber);
+          } else {
+            // Decrease paid_amount across member's most recent paid contribution rows safely (never below 0)
+            const paidRows = db
+              .prepare(`SELECT * FROM contributions WHERE member_id = ? AND paid_amount > 0 ORDER BY month_key DESC`)
+              .all(existingMember.id) as any[];
+            const totalAvailable = paidRows.reduce((s, r) => s + Number(r.paid_amount || 0), 0);
+            if (adjAmount > totalAvailable + 0.001) {
+              throw Object.assign(
+                new Error(`Member currently has ₹${totalAvailable} paid; cannot decrease by ₹${adjAmount}.`),
+                { status: 400 }
+              );
+            }
+            let remainingToDeduct = adjAmount;
+            const insNegPay = db.prepare(
+              `INSERT INTO member_payments (
+                 id, member_id, month_key, amount, paid_date, payment_method,
+                 txn_id, txn_number, period_months, period_label, status, is_demo
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'Owner Approved Adjustment (-)', 'verified', 0)`
+            );
+            for (const cRow of paidRows) {
+              if (remainingToDeduct <= 0) break;
+              const curPaid = Number(cRow.paid_amount || 0);
+              const deduct = Math.min(curPaid, remainingToDeduct);
+              const nextPaid = Math.max(0, Math.round((curPaid - deduct) * 100) / 100);
+              const nextStatus = nextPaid <= 0 ? 'unpaid' : nextPaid >= Number(cRow.expected_amount || 0) ? 'paid' : 'partial';
+              db.prepare(`UPDATE contributions SET paid_amount = ?, status = ?, updated_at = ? WHERE id = ?`).run(
+                nextPaid,
+                nextStatus,
+                now,
+                cRow.id
+              );
+              insNegPay.run(
+                crypto.randomUUID(),
+                existingMember.id,
+                cRow.month_key,
+                -Math.round(deduct * 100) / 100,
+                today,
+                method,
+                txnId,
+                txnNumber
+              );
+              remainingToDeduct = Math.round((remainingToDeduct - deduct) * 100) / 100;
+            }
+          }
+
+          db.prepare(
+            `INSERT INTO transactions (
+               id, txn_number, date, created_at, month_key, type, category, fund_id, target_fund_id,
+               bank_account_id, payment_method, amount, party_name, member_id, description, receipt_url,
+               status, created_by, created_by_name, approved_by, approved_by_name, approved_at, is_demo
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 'approved', ?, ?, ?, ?, ?, 0)`
+          ).run(
+            txnId,
+            txnNumber,
+            today,
+            now,
+            monthKey,
+            txnType,
+            txnCategory,
+            targetFundId,
+            bankId,
+            method,
+            adjAmount,
+            `${existingMember.full_name} (${existingMember.member_code})`,
+            existingMember.id,
+            txnDesc,
+            row.requested_by_user_id,
+            row.requested_by_name,
+            req.user!.id,
+            req.user!.fullName,
+            now
+          );
+
+          postDoubleEntryForTransaction({
+            transactionId: txnId,
+            txnNumber,
+            date: today,
+            type: txnType,
+            fundId: targetFundId,
+            paymentMethod: method,
+            amount: adjAmount,
+            memo: txnDesc,
+          });
+
+          createdTransaction = {
+            id: txnId,
+            txnNumber,
+            date: today,
+            createdAt: now,
+            type: txnType,
+            category: txnCategory,
+            fundId: targetFundId,
+            amount: adjAmount,
+            paymentMethod: method,
+            partyName: `${existingMember.full_name} (${existingMember.member_code})`,
+            memberId: existingMember.id,
+            description: txnDesc,
+            status: 'approved',
+          };
+
+          appliedResult = `Member deposited amount ${direction === 'increase' ? 'increased' : 'decreased'} by ₹${adjAmount} (Receipt ${txnNumber}) after Owner approval.`;
+        }
+      }
+
+      db.prepare(
+        `UPDATE owner_approval_requests
+         SET status = 'approved', reviewed_by_user_id = ?, reviewed_by_name = ?,
+             reviewed_at = ?, review_note = ?, applied_result = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(req.user!.id, req.user!.fullName, now, cleanNote, appliedResult, now, id);
+    });
+
+    applyTxn();
+  } catch (err: any) {
+    res.status(err?.status || 400).json({ error: err?.message || 'Could not apply approved request.' });
+    return;
+  }
+
+  updatedMember = computeMembers(false).find((m) => m.id === existingMember.id) || null;
+
+  addAuditLog({
+    adminId: req.user!.id,
+    adminName: req.user!.fullName,
+    action: 'OWNER_APPROVAL_REQUEST_APPROVED',
+    entityType: 'owner_approval_request',
+    entityId: id,
+    beforeData: JSON.parse(row.before_snapshot || '{}'),
+    afterData: { status: 'approved', appliedResult, reviewNote: cleanNote, targetMemberId: existingMember.id },
+    reason: cleanNote || appliedResult,
+  });
+
+  broadcastUpdate('members');
+  broadcastUpdate('transactions');
+  broadcastUpdate('approvals');
+
+  const updatedRow = db.prepare(`SELECT * FROM owner_approval_requests WHERE id = ?`).get(id);
+  res.json({
+    ok: true,
+    request: serializeApprovalRequestRow(updatedRow),
+    updatedMember,
+    createdTransaction,
+  });
 });
 
 // Record Member Contribution (Monthly 1M, Quarterly 3M, Half-Yearly 6M, Yearly 12M — Full OR Partial Payment!)
@@ -8527,6 +9337,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
   const meetingsIn = Array.isArray(body.meetings) ? body.meetings.slice(0, 1000) : [];
   const marriageFundIn = Array.isArray(body.marriageFund) ? body.marriageFund.slice(0, 5000) : [];
   const adminsIn = isAdminActor && Array.isArray(body.admins) ? body.admins.slice(0, 100) : [];
+  const approvalRequestsIn = isAdminActor && Array.isArray(body.approvalRequests) ? body.approvalRequests.slice(0, 1000) : [];
 
   const restored = {
     settings: 0,
@@ -8541,6 +9352,7 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
     meetings: 0,
     marriageFund: 0,
     admins: 0,
+    approvalRequests: 0,
   };
 
   const todayISO = getTodayISO();
@@ -9223,6 +10035,69 @@ app.post('/api/sync/hydrate-from-firestore', requireAuth, (req, res) => {
           restored.marriageFund += 1;
           hasNonDemoData = true;
         }
+      }
+    }
+
+    if (approvalRequestsIn.length > 0) {
+      const activeCid = getActiveCommitteeId();
+      const storageCid = String(req.committee?.storageCommitteeId || activeCid).trim().toUpperCase();
+      const upsertApr = db.prepare(
+        `INSERT INTO owner_approval_requests (
+           id, committee_id, request_type, target_member_id, target_member_code, target_member_name,
+           requested_by_user_id, requested_by_name, requested_by_role, reason,
+           before_snapshot, proposed_changes, status,
+           reviewed_by_user_id, reviewed_by_name, reviewed_at, review_note, applied_result,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           reviewed_by_user_id = excluded.reviewed_by_user_id,
+           reviewed_by_name = excluded.reviewed_by_name,
+           reviewed_at = excluded.reviewed_at,
+           review_note = excluded.review_note,
+           applied_result = excluded.applied_result,
+           updated_at = excluded.updated_at`
+      );
+      for (const ar of approvalRequestsIn) {
+        const id = String(ar?.id || '').trim().slice(0, 80);
+        if (!id) continue;
+        const arCid = String(ar.committeeId || activeCid).trim().toUpperCase();
+        if (arCid !== activeCid && arCid !== storageCid) continue;
+        const reqType = ['member_amount_change', 'member_edit', 'member_delete'].includes(String(ar.requestType))
+          ? String(ar.requestType)
+          : 'member_edit';
+        const status = ['pending', 'approved', 'rejected'].includes(String(ar.status)) ? String(ar.status) : 'pending';
+        const info = upsertApr.run(
+          id,
+          activeCid,
+          reqType,
+          String(ar.targetMemberId || '').slice(0, 80),
+          String(ar.targetMemberCode || '').slice(0, 32),
+          String(ar.targetMemberName || '').slice(0, 120),
+          String(ar.requestedByUserId || '').slice(0, 128),
+          String(ar.requestedByName || 'Committee Admin').slice(0, 120),
+          String(ar.requestedByRole || 'committee_admin').slice(0, 40),
+          String(ar.reason || '').slice(0, 500),
+          typeof ar.beforeSnapshotJson === 'string'
+            ? ar.beforeSnapshotJson
+            : typeof ar.beforeSnapshot === 'string'
+            ? ar.beforeSnapshot
+            : JSON.stringify(ar.beforeSnapshot || {}),
+          typeof ar.proposedChangesJson === 'string'
+            ? ar.proposedChangesJson
+            : typeof ar.proposedChanges === 'string'
+            ? ar.proposedChanges
+            : JSON.stringify(ar.proposedChanges || {}),
+          status,
+          ar.reviewedByUserId ? String(ar.reviewedByUserId).slice(0, 128) : null,
+          ar.reviewedByName ? String(ar.reviewedByName).slice(0, 120) : null,
+          typeof ar.reviewedAt === 'string' && ar.reviewedAt ? ar.reviewedAt : null,
+          String(ar.reviewNote || '').slice(0, 500),
+          String(ar.appliedResult || '').slice(0, 500),
+          typeof ar.createdAt === 'string' && ar.createdAt ? ar.createdAt : nowISO,
+          typeof ar.updatedAt === 'string' && ar.updatedAt ? ar.updatedAt : nowISO
+        );
+        if (info.changes > 0) restored.approvalRequests += 1;
       }
     }
 

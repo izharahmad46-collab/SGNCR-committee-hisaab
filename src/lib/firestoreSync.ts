@@ -1303,42 +1303,82 @@ export async function fetchCloudStatus(fbUser: FirebaseUser | null): Promise<Clo
 export function subscribeToFirestoreUpdates(
   onChange: () => void,
   committee?: CommitteeProfile | null,
-  fbUser: FirebaseUser | null = auth.currentUser
+  fbUser: FirebaseUser | null = auth.currentUser,
+  committeeIdFallback?: string | null
 ): Unsubscribe {
   if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
     return () => {};
   }
 
-  const cid = getCommitteeStorageId(committee);
-  const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
+  const rawCid = String(
+    committee?.storageCommitteeId ||
+      committee?.committeeId ||
+      committeeIdFallback ||
+      getCommitteeStorageId(committee)
+  )
+    .trim()
+    .toUpperCase();
+  const cid = rawCid || 'CMT-SGN-0001';
+  const isLegacy = Boolean(committee?.isLegacy) || cid === 'CMT-SGN-0001';
 
   if (!isLegacy && !isValidCommitteeIdFormat(cid)) {
     return () => {};
   }
 
+  let disposed = false;
   let debounceTimer: number | null = null;
   const triggerDebounced = () => {
+    if (disposed) return;
     if (debounceTimer !== null) {
       window.clearTimeout(debounceTimer);
     }
     debounceTimer = window.setTimeout(() => {
       debounceTimer = null;
-      onChange();
-    }, 450);
+      if (!disposed) {
+        onChange();
+      }
+    }, 800);
   };
 
   const unsubs: Unsubscribe[] = [];
 
+  const getDocStamp = (data: Record<string, unknown> | undefined): string => {
+    if (!data) return '';
+    const updated = data.updatedAt as { seconds?: number; nanoseconds?: number } | string | number | undefined;
+    const updatedStr =
+      updated && typeof updated === 'object'
+        ? `${updated.seconds ?? ''}.${updated.nanoseconds ?? ''}`
+        : String(updated ?? '');
+    return [
+      updatedStr,
+      String(data.fullName ?? data.name ?? data.committeeName ?? ''),
+      String(data.status ?? ''),
+      String(data.role ?? ''),
+      String(data.amount ?? data.currentBalance ?? data.openingBalance ?? ''),
+      String(data.logoUrl ?? data.profilePhotoUrl ?? data.photoUrl ?? ''),
+    ].join('|');
+  };
+
   const attachDocListener = (ref: ReturnType<typeof doc>) => {
-    let initialSkipped = false;
+    let initialized = false;
+    let lastSignature = '';
     unsubs.push(
       onSnapshot(
         ref,
         (snap) => {
-          if (!initialSkipped) {
-            initialSkipped = true;
+          if (disposed) return;
+          const nextSignature = snap.exists()
+            ? `${snap.id}:${getDocStamp(snap.data() as Record<string, unknown>)}`
+            : '__missing__';
+          if (!initialized) {
+            initialized = true;
+            lastSignature = nextSignature;
             return;
           }
+          // Ignore local optimistic write echoes and identical snapshot re-emissions
+          if (snap.metadata?.hasPendingWrites) return;
+          if (nextSignature === lastSignature) return;
+          lastSignature = nextSignature;
           if (snap.exists()) {
             triggerDebounced();
           }
@@ -1350,52 +1390,95 @@ export function subscribeToFirestoreUpdates(
     );
   };
 
-  const attachQueryListener = (q: ReturnType<typeof query>) => {
-    let initialSkipped = false;
-    unsubs.push(
-      onSnapshot(
+  const attachQueryListener = (
+    primaryQuery: ReturnType<typeof query>,
+    fallbackQuery?: ReturnType<typeof query>
+  ) => {
+    let initialized = false;
+    let lastSignature = '';
+    let activeUnsub: Unsubscribe | null = null;
+    let fellBack = false;
+
+    const subscribeToQuery = (q: ReturnType<typeof query>) => {
+      if (disposed) return;
+      activeUnsub = onSnapshot(
         q,
-        () => {
-          if (!initialSkipped) {
-            initialSkipped = true;
+        (snap) => {
+          if (disposed) return;
+          const nextSignature = snap.docs
+            .map((d) => `${d.id}:${getDocStamp(d.data() as Record<string, unknown>)}`)
+            .sort()
+            .join(';;');
+          if (!initialized) {
+            initialized = true;
+            lastSignature = nextSignature;
             return;
           }
+          // Ignore local pending-write echoes and identical snapshots (prevents self-triggering loops)
+          if (snap.metadata?.hasPendingWrites) return;
+          if (nextSignature === lastSignature) return;
+          lastSignature = nextSignature;
           triggerDebounced();
         },
         (error) => {
+          if (!fellBack && fallbackQuery && !disposed) {
+            fellBack = true;
+            if (activeUnsub) {
+              try {
+                activeUnsub();
+              } catch {
+                // Ignore cleanup warning
+              }
+            }
+            subscribeToQuery(fallbackQuery);
+            return;
+          }
           console.warn('[FirestoreListener] Non-fatal collection listener warning:', error?.message || error);
         }
-      )
-    );
+      );
+    };
+
+    subscribeToQuery(primaryQuery);
+    unsubs.push(() => {
+      if (activeUnsub) {
+        activeUnsub();
+        activeUnsub = null;
+      }
+    });
   };
 
+  // Single authoritative subscription scope: strictly legacy root OR strictly /committees/{cid}/...
   if (isLegacy) {
     attachDocListener(doc(db, 'app_settings', 'default'));
     attachQueryListener(query(collection(db, 'transactions'), limit(50)));
     attachQueryListener(query(collection(db, 'members'), limit(200)));
     attachQueryListener(query(collection(db, 'funds'), limit(50)));
   } else {
+    const ownerUid = resolveTenantOwnerUid(committee || null, fbUser);
     attachDocListener(doc(db, 'committees', cid, 'settings', 'default'));
     attachQueryListener(
+      query(collection(db, 'committees', cid, 'transactions'), where('committeeId', '==', cid), limit(50)),
       query(
         collection(db, 'committees', cid, 'transactions'),
-        where('ownerUid', '==', fbUser.uid),
+        where('ownerUid', '==', ownerUid),
         where('committeeId', '==', cid),
         limit(50)
       )
     );
     attachQueryListener(
+      query(collection(db, 'committees', cid, 'members'), where('committeeId', '==', cid), limit(200)),
       query(
         collection(db, 'committees', cid, 'members'),
-        where('ownerUid', '==', fbUser.uid),
+        where('ownerUid', '==', ownerUid),
         where('committeeId', '==', cid),
         limit(200)
       )
     );
     attachQueryListener(
+      query(collection(db, 'committees', cid, 'funds'), where('committeeId', '==', cid), limit(50)),
       query(
         collection(db, 'committees', cid, 'funds'),
-        where('ownerUid', '==', fbUser.uid),
+        where('ownerUid', '==', ownerUid),
         where('committeeId', '==', cid),
         limit(50)
       )
@@ -1403,6 +1486,7 @@ export function subscribeToFirestoreUpdates(
   }
 
   return () => {
+    disposed = true;
     if (debounceTimer !== null) {
       window.clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -2462,6 +2546,7 @@ export interface FirestoreHydrationSnapshot {
   meetings?: Array<Record<string, unknown>>;
   marriageFund?: Array<Record<string, unknown>>;
   admins?: Array<Record<string, unknown>>;
+  approvalRequests?: Array<Record<string, unknown>>;
   loadError?: string | null;
   failedCollections?: string[];
   partialError?: boolean;
@@ -2805,9 +2890,18 @@ export async function syncTenantCommitteeLedgerToFirestore(
  */
 export async function loadLatestCommitteeSnapshotFromFirestore(
   fbUser: FirebaseUser | null,
-  committee: CommitteeProfile | null
+  committee: CommitteeProfile | null,
+  committeeIdFallback?: string | null
 ): Promise<FirestoreHydrationSnapshot> {
-  const cid = getCommitteeStorageId(committee);
+  const rawCid = String(
+    committee?.storageCommitteeId ||
+      committee?.committeeId ||
+      committeeIdFallback ||
+      getCommitteeStorageId(committee)
+  )
+    .trim()
+    .toUpperCase();
+  const cid = rawCid || 'CMT-SGN-0001';
   const empty: FirestoreHydrationSnapshot = {
     hasData: false,
     source: 'none',
@@ -2833,7 +2927,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
     return empty;
   }
 
-  const isLegacy = !committee || committee.isLegacy || cid === 'CMT-SGN-0001';
+  const isLegacy = Boolean(committee?.isLegacy) || cid === 'CMT-SGN-0001';
   if (!isLegacy && !isValidCommitteeIdFormat(cid)) {
     return { ...empty, loadError: `Invalid Committee ID "${cid}".` };
   }
@@ -2941,6 +3035,14 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         ? errorMessages[0] || 'Unable to load all core committee records from Firebase Cloud.'
         : null;
 
+      // Non-blocking read of Owner Approval Requests (accessible to Owner & active Admins; ignored for Members)
+      const approvalRequestsSnap = await getDocs(
+        query(collection(db, 'approval_requests'), where('committeeId', '==', 'CMT-SGN-0001'), limit(300))
+      ).catch(() => null);
+      const approvalRequests = approvalRequestsSnap
+        ? approvalRequestsSnap.docs.map((d) => ({ ...d.data(), id: d.id }))
+        : [];
+
       return {
         snapshot: {
           hasData,
@@ -2958,6 +3060,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
           meetings,
           marriageFund,
           admins,
+          approvalRequests,
           loadError,
           failedCollections: failed,
           partialError: failed.length > 0,
@@ -3109,6 +3212,14 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
       ? errorMessages[0] || 'Unable to load all core committee records from Firebase Cloud.'
       : null;
 
+    // Non-blocking read of committee-scoped Owner Approval Requests (accessible to Owner & active Admins)
+    const tenantApprovalRequestsSnap = await getDocs(
+      query(collection(db, 'committees', cid, 'approval_requests'), where('committeeId', '==', cid), limit(300))
+    ).catch(() => null);
+    const approvalRequests = tenantApprovalRequestsSnap
+      ? tenantApprovalRequestsSnap.docs.map((d) => ({ ...d.data(), id: d.id }))
+      : [];
+
     return {
       snapshot: {
         hasData,
@@ -3126,6 +3237,7 @@ export async function loadLatestCommitteeSnapshotFromFirestore(
         meetings,
         marriageFund,
         admins,
+        approvalRequests,
         loadError,
         failedCollections: failed,
         partialError: failed.length > 0,
@@ -4483,10 +4595,15 @@ export async function writeDirectContributionBatchToFirestore(
   const { cid, isLegacy } = resolveCommitteeScope(committee);
   const memberId = sanitizeId(member.id);
 
-  // 1. Write updated member summary
-  const okMember = await writeDirectMemberToFirestore(committee, member, fbUser);
-  if (!okMember) {
-    throw new Error('Failed to save updated member contribution summary to Cloud Firestore.');
+  // 1. Write member summary (for non-Owner Admins under hardened Owner-only member-update rules,
+  //    updating an already-existing member doc is intentionally denied — continue saving the new transaction & contributions)
+  try {
+    await writeDirectMemberToFirestore(committee, member, fbUser);
+  } catch (memberErr: any) {
+    const code = String(memberErr?.code || memberErr?.message || '');
+    if (!/permission-denied|insufficient permissions/i.test(code)) {
+      throw memberErr;
+    }
   }
 
   // 2. Write linked transaction if present
@@ -4879,6 +4996,9 @@ export async function writeDirectMarriageFundEntryToFirestore(
 export function isCloudDataMutationPath(method: string, path: string): boolean {
   const m = String(method || '').toUpperCase();
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(m)) return false;
+  if (path === '/api/auth/change-login-id') {
+    return true;
+  }
   if (
     path.startsWith('/api/auth/') ||
     path.startsWith('/api/sync/') ||
@@ -4899,6 +5019,7 @@ export function isCloudDataMutationPath(method: string, path: string): boolean {
   return (
     path.startsWith('/api/funds') ||
     path.startsWith('/api/members') ||
+    path.startsWith('/api/approval-requests') ||
     path.startsWith('/api/admin/members/') ||
     path.startsWith('/api/admin/roles/') ||
     path.startsWith('/api/owner/accounts') ||
@@ -5662,6 +5783,41 @@ async function executeCommitApiMutationToFirestore(
   const reqBody = (body && typeof body === 'object' ? body : {}) as Record<string, any>;
   const resObj = (response && typeof response === 'object' ? response : {}) as Record<string, any>;
 
+  // 0A. Easy Login ID Self-Change (preserves account UID & financial history)
+  if (method === 'POST' && path === '/api/auth/change-login-id') {
+    const newLoginId = String(resObj.username || reqBody.newLoginId || '').trim();
+    if (newLoginId) {
+      await writeDirectLoginIdChangeToFirestore(
+        committee,
+        {
+          memberId: resObj.memberId ? String(resObj.memberId) : null,
+          newLoginId,
+          isOwner: resObj.user?.role === 'owner',
+        },
+        fbUser
+      ).catch(() => {});
+    }
+    return { committed: true, entity: 'login_id' };
+  }
+
+  // 0B. Owner Approval Request Workflow (Admin create pending; Owner approve/reject + apply)
+  if (path.startsWith('/api/approval-requests')) {
+    if (resObj.request?.id) {
+      await writeDirectApprovalRequestToFirestore(committee, resObj.request, fbUser);
+    }
+    if (path.endsWith('/decision') && resObj.request?.status === 'approved') {
+      if (resObj.updatedMember?.id) {
+        await writeDirectMemberToFirestore(committee, resObj.updatedMember, fbUser).catch(() => {});
+      } else if (resObj.request?.requestType === 'member_delete' && resObj.request?.targetMemberId) {
+        await deleteDirectMemberInFirestore(committee, String(resObj.request.targetMemberId), fbUser).catch(() => {});
+      }
+      if (resObj.createdTransaction?.id) {
+        await writeDirectTransactionToFirestore(committee, resObj.createdTransaction, fbUser).catch(() => {});
+      }
+    }
+    return { committed: true, entity: 'approval_requests' };
+  }
+
   // 1. Funds
   if (path.startsWith('/api/funds')) {
     if (method === 'DELETE') {
@@ -6409,6 +6565,141 @@ export async function fetchMemberProfileFromFirestore(
     monthHistory,
     transactions,
   };
+}
+
+/**
+ * Persists an Admin-to-Owner Approval Request (create pending OR Owner approve/reject decision)
+ * directly to Firebase Cloud Firestore under /committees/{cid}/approval_requests/{id}
+ * (or /approval_requests/{id} for legacy CMT-SGN-0001).
+ */
+export async function writeDirectApprovalRequestToFirestore(
+  committee: CommitteeProfile | null,
+  request: Record<string, any>,
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const id = sanitizeId(String(request?.id || ''));
+  if (!id) return false;
+  if (!isLegacy && !isValidCommitteeIdFormat(cid)) return false;
+
+  const ref = isLegacy
+    ? doc(db, 'approval_requests', id)
+    : doc(db, 'committees', cid, 'approval_requests', id);
+
+  const reqType = ['member_amount_change', 'member_edit', 'member_delete'].includes(String(request.requestType))
+    ? String(request.requestType)
+    : 'member_edit';
+  const status = ['pending', 'approved', 'rejected'].includes(String(request.status))
+    ? String(request.status)
+    : 'pending';
+  const tenantOwnerUid = resolveTenantOwnerUid(committee, fbUser);
+
+  const snap = await getDoc(ref).catch(() => null);
+  if (!snap || !snap.exists()) {
+    const payload: Record<string, unknown> = {
+      id,
+      committeeId: isLegacy ? 'CMT-SGN-0001' : cid,
+      requestType: reqType,
+      targetMemberId: clip(String(request.targetMemberId || ''), 80),
+      targetMemberCode: clip(String(request.targetMemberCode || ''), 32),
+      targetMemberName: clip(String(request.targetMemberName || 'Member'), 120),
+      requestedByUserId: clip(String(request.requestedByUserId || fbUser.uid), 128),
+      requestedByUid: fbUser.uid,
+      requestedByName: clip(String(request.requestedByName || fbUser.displayName || 'Admin'), 120),
+      requestedByRole: clip(String(request.requestedByRole || 'committee_admin'), 40),
+      reason: clip(String(request.reason || 'Approval requested'), 500),
+      beforeSnapshotJson: clip(
+        typeof request.beforeSnapshot === 'string'
+          ? request.beforeSnapshot
+          : JSON.stringify(request.beforeSnapshot || {}),
+        4000
+      ),
+      proposedChangesJson: clip(
+        typeof request.proposedChanges === 'string'
+          ? request.proposedChanges
+          : JSON.stringify(request.proposedChanges || {}),
+        4000
+      ),
+      status: 'pending',
+      reviewNote: '',
+      appliedResult: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (!isLegacy) {
+      payload.ownerUid = tenantOwnerUid;
+    }
+    await setDoc(ref, payload);
+    if (status !== 'approved' && status !== 'rejected') {
+      return true;
+    }
+  }
+
+  // Decision update (strictly Owner-only in firestore.rules)
+  if (status === 'approved' || status === 'rejected') {
+    await updateDoc(ref, {
+      status,
+      reviewedByUserId: clip(String(request.reviewedByUserId || fbUser.uid), 128),
+      reviewedByUid: fbUser.uid,
+      reviewedByName: clip(String(request.reviewedByName || fbUser.displayName || 'Owner'), 120),
+      reviewedAt: clip(String(request.reviewedAt || new Date().toISOString()), 40),
+      reviewNote: clip(String(request.reviewNote || ''), 500),
+      appliedResult: clip(String(request.appliedResult || ''), 500),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  return true;
+}
+
+/**
+ * Persists a user's self-service Easy Login ID change to Firestore while keeping
+ * document IDs, UID, and all financial history 100% immutable.
+ */
+export async function writeDirectLoginIdChangeToFirestore(
+  committee: CommitteeProfile | null,
+  params: { memberId?: string | null; newLoginId: string; isOwner?: boolean },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) return false;
+  const { cid, isLegacy } = resolveCommitteeScope(committee);
+  const cleanId = clip(params.newLoginId, 24);
+  if (!cleanId) return false;
+
+  if (params.memberId) {
+    const mid = sanitizeId(params.memberId);
+    if (mid) {
+      const mRef = isLegacy ? doc(db, 'members', mid) : doc(db, 'committees', cid, 'members', mid);
+      await updateDoc(mRef, {
+        memberCode: cleanId,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }
+
+  if (params.isOwner && !isLegacy && isValidCommitteeIdFormat(cid)) {
+    const cRef = doc(db, 'committees', cid);
+    await updateDoc(cRef, {
+      ownerUniqueId: cleanId,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  // Update user_profiles/{uid} username (tenant) or users/{uid} memberCode (legacy) if doc exists
+  const profileRef = isLegacy
+    ? doc(db, 'users', fbUser.uid)
+    : doc(db, 'committees', cid, 'user_profiles', fbUser.uid);
+  const pSnap = await getDoc(profileRef).catch(() => null);
+  if (pSnap && pSnap.exists()) {
+    await updateDoc(
+      profileRef,
+      isLegacy
+        ? { memberCode: cleanId, updatedAt: serverTimestamp() }
+        : { username: cleanId, updatedAt: serverTimestamp() }
+    ).catch(() => {});
+  }
+
+  return true;
 }
 
 

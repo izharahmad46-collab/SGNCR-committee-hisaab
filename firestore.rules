@@ -238,7 +238,7 @@ service cloud.firestore {
         && isOptionalString(data, 'logoUrl', 1000)
         && isOptionalString(data, 'logoStoragePath', 300)
         && isNonEmptyString(data.ownerUid, 128)
-        && data.ownerUniqueId is string && data.ownerUniqueId.size() >= 4 && data.ownerUniqueId.size() <= 48
+        && data.ownerUniqueId is string && data.ownerUniqueId.size() >= 3 && data.ownerUniqueId.size() <= 48
         && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 120
         && isOptionalString(data, 'ownerMobileMasked', 32)
         && data.status == 'active'
@@ -1188,6 +1188,84 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidLegacyOwnerApprovalRequest(data, requestId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'requestType', 'targetMemberId', 'targetMemberName',
+          'requestedByUserId', 'requestedByUid', 'requestedByName', 'requestedByRole',
+          'reason', 'beforeSnapshotJson', 'proposedChangesJson', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'requestType', 'targetMemberId', 'targetMemberCode', 'targetMemberName',
+          'requestedByUserId', 'requestedByUid', 'requestedByName', 'requestedByRole',
+          'reason', 'beforeSnapshotJson', 'proposedChangesJson', 'status',
+          'reviewedByUserId', 'reviewedByUid', 'reviewedByName', 'reviewedAt',
+          'reviewNote', 'appliedResult', 'createdAt', 'updatedAt'
+        ])
+        && data.id == requestId
+        && data.committeeId == 'CMT-SGN-0001'
+        && data.requestType in ['member_amount_change', 'member_edit', 'member_delete']
+        && isNonEmptyString(data.targetMemberId, 80)
+        && isOptionalString(data, 'targetMemberCode', 32)
+        && isNonEmptyString(data.targetMemberName, 120)
+        && isNonEmptyString(data.requestedByUserId, 128)
+        && isNonEmptyString(data.requestedByUid, 128)
+        && isNonEmptyString(data.requestedByName, 120)
+        && isNonEmptyString(data.requestedByRole, 40)
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500
+        && data.beforeSnapshotJson is string && data.beforeSnapshotJson.size() <= 4000
+        && data.proposedChangesJson is string && data.proposedChangesJson.size() <= 4000
+        && data.status in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'reviewedByUserId', 128)
+        && isOptionalString(data, 'reviewedByUid', 128)
+        && isOptionalString(data, 'reviewedByName', 120)
+        && isOptionalString(data, 'reviewedAt', 40)
+        && isOptionalString(data, 'reviewNote', 500)
+        && isOptionalString(data, 'appliedResult', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTenantOwnerApprovalRequest(data, committeeId, requestId) {
+      return data.keys().hasAll([
+          'id', 'committeeId', 'ownerUid', 'requestType', 'targetMemberId', 'targetMemberName',
+          'requestedByUserId', 'requestedByUid', 'requestedByName', 'requestedByRole',
+          'reason', 'beforeSnapshotJson', 'proposedChangesJson', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'committeeId', 'ownerUid', 'requestType', 'targetMemberId', 'targetMemberCode', 'targetMemberName',
+          'requestedByUserId', 'requestedByUid', 'requestedByName', 'requestedByRole',
+          'reason', 'beforeSnapshotJson', 'proposedChangesJson', 'status',
+          'reviewedByUserId', 'reviewedByUid', 'reviewedByName', 'reviewedAt',
+          'reviewNote', 'appliedResult', 'createdAt', 'updatedAt'
+        ])
+        && data.id == requestId
+        && data.committeeId == committeeId
+        && isValidCommitteeId(data.committeeId)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.requestType in ['member_amount_change', 'member_edit', 'member_delete']
+        && isNonEmptyString(data.targetMemberId, 80)
+        && isOptionalString(data, 'targetMemberCode', 32)
+        && isNonEmptyString(data.targetMemberName, 120)
+        && isNonEmptyString(data.requestedByUserId, 128)
+        && isNonEmptyString(data.requestedByUid, 128)
+        && isNonEmptyString(data.requestedByName, 120)
+        && isNonEmptyString(data.requestedByRole, 40)
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500
+        && data.beforeSnapshotJson is string && data.beforeSnapshotJson.size() <= 4000
+        && data.proposedChangesJson is string && data.proposedChangesJson.size() <= 4000
+        && data.status in ['pending', 'approved', 'rejected']
+        && isOptionalString(data, 'reviewedByUserId', 128)
+        && isOptionalString(data, 'reviewedByUid', 128)
+        && isOptionalString(data, 'reviewedByName', 120)
+        && isOptionalString(data, 'reviewedAt', 40)
+        && isOptionalString(data, 'reviewNote', 500)
+        && isOptionalString(data, 'appliedResult', 500)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // =========================================================================
     // COLLECTION RULES
     // =========================================================================
@@ -1216,7 +1294,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'memberCode', 'updatedAt']))
           || (
             isOwnerAccount()
             && (incoming().role != 'owner' || userId == request.auth.uid)
@@ -1259,7 +1337,7 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isOwnerAccount() && uid != request.auth.uid;
     }
 
-    // 3. Committee Members (Admins may create new members; Owner or legacy committee admin manages records)
+    // 3. Committee Members (Admins may create new members; Owner-only direct edit/delete; self-member updates own photo/Easy Login ID only)
     match /members/{memberId} {
       allow get: if isValidId(memberId) && isLegacyReader();
       allow list: if isLegacyReader();
@@ -1268,28 +1346,56 @@ service cloud.firestore {
         && isValidMember(incoming(), memberId)
         && incoming().updatedAt == request.time;
       allow update: if isValidId(memberId)
+        && isValidMember(incoming(), memberId)
+        && incoming().updatedAt == request.time
         && (
           isOwnerAccount()
-          || isAdmin()
+          || (
+            isAdmin()
+            && incoming().fullName == existing().fullName
+            && incoming().memberCode == existing().memberCode
+            && incoming().monthlyAmount == existing().monthlyAmount
+            && incoming().status == existing().status
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalExpected', 'totalPaid', 'outstandingAmount', 'pendingMonthsCount', 'pendingSince', 'updatedAt'
+            ])
+          )
           || (
             isLegacyReader()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['profilePhotoUrl', 'profilePhotoStoragePath', 'updatedAt'])
+            && !isAdmin()
+            && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+            && 'memberCode' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.memberCode == existing().memberCode
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'profilePhotoUrl', 'profilePhotoStoragePath', 'memberCode', 'updatedAt'
+            ])
           )
-        )
-        && isValidMember(incoming(), memberId)
-        && incoming().updatedAt == request.time;
+        );
       allow delete: if isValidId(memberId) && isOwnerAccount();
     }
 
-    // 4. Monthly Member Contributions
+    // 4. Monthly Member Contributions (Owner has full edit; Admin may create or record payments that do not reduce paidAmount)
     match /contributions/{contributionId} {
       allow get: if isValidId(contributionId) && isLegacyReader();
       allow list: if isLegacyReader();
-      allow create, update: if isValidId(contributionId)
+      allow create: if isValidId(contributionId)
         && isAdmin()
         && isValidContribution(incoming(), contributionId)
         && incoming().updatedAt == request.time;
-      allow delete: if false;
+      allow update: if isValidId(contributionId)
+        && isValidContribution(incoming(), contributionId)
+        && incoming().updatedAt == request.time
+        && (
+          isOwnerAccount()
+          || (
+            isAdmin()
+            && incoming().memberId == existing().memberId
+            && incoming().monthKey == existing().monthKey
+            && incoming().expectedAmount == existing().expectedAmount
+            && incoming().paidAmount >= existing().paidAmount
+          )
+        );
+      allow delete: if isValidId(contributionId) && isOwnerAccount();
     }
 
     // 5. Virtual Fund Ledgers (Owner-only Edit/Delete; Admins may only update recalculated running totals)
@@ -1596,6 +1702,40 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // 16d. Admin-to-Owner Approval Requests for Primary Committee (CMT-SGN-0001)
+    // Admins create pending requests; strictly Owner approves/rejects; terminal state locked; never deleted.
+    match /approval_requests/{requestId} {
+      allow get: if isValidId(requestId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(requestId)
+        && isAdmin()
+        && isValidLegacyOwnerApprovalRequest(incoming(), requestId)
+        && incoming().status == 'pending'
+        && incoming().requestedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId)
+        && isOwnerAccount()
+        && isValidLegacyOwnerApprovalRequest(incoming(), requestId)
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().committeeId == existing().committeeId
+        && incoming().requestType == existing().requestType
+        && incoming().targetMemberId == existing().targetMemberId
+        && incoming().requestedByUserId == existing().requestedByUserId
+        && incoming().requestedByUid == existing().requestedByUid
+        && incoming().reason == existing().reason
+        && incoming().beforeSnapshotJson == existing().beforeSnapshotJson
+        && incoming().proposedChangesJson == existing().proposedChangesJson
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewedByUserId', 'reviewedByUid', 'reviewedByName',
+          'reviewedAt', 'reviewNote', 'appliedResult', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
     // =========================================================================
     // PHASE 1: MULTI-COMMITTEE ISOLATED TENANTS & IMMUTABLE SINGLE OWNER LOCK
     // =========================================================================
@@ -1646,18 +1786,17 @@ service cloud.firestore {
         && existsAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
         && getAfter(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid;
 
-      // Strictly the committee's own verified Owner may update profile metadata or activeCommitteeId; ownership is immutable
+      // Strictly the committee's own verified Owner may update profile metadata, ownerUniqueId, or activeCommitteeId; ownerUid is immutable
       allow update: if isValidCommitteeId(committeeId)
         && isCommitteeOwner(committeeId)
         && isValidCommitteeRecord(incoming(), committeeId)
         && existing().ownerUid == request.auth.uid
         && incoming().ownerUid == existing().ownerUid
-        && incoming().ownerUniqueId == existing().ownerUniqueId
         && incoming().committeeId == existing().committeeId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl', 'logoStoragePath', 'ownerName', 'ownerMobileMasked', 'updatedAt'
+          'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl', 'logoStoragePath', 'ownerName', 'ownerUniqueId', 'ownerMobileMasked', 'updatedAt'
         ]);
 
       allow delete: if false;
@@ -1737,15 +1876,24 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(adminId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
           && isValidCommitteeAdminRecord(incoming(), committeeId, adminId)
           && incoming().ownerUid == existing().ownerUid
           && incoming().committeeId == existing().committeeId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'fullName', 'role', 'status', 'memberId', 'phoneMasked', 'email', 'firebaseUid', 'updatedAt'
-          ]);
+          && (
+            (
+              isCommitteeOwner(committeeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'fullName', 'username', 'role', 'status', 'memberId', 'phoneMasked', 'email', 'firebaseUid', 'updatedAt'
+              ])
+            )
+            || (
+              isCommitteeAdmin(committeeId)
+              && (request.auth.uid == adminId || ('firebaseUid' in existing() && existing().firebaseUid == request.auth.uid))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'updatedAt'])
+            )
+          );
         allow delete: if isValidId(adminId)
           && isValidCommitteeId(committeeId)
           && isCommitteeOwner(committeeId);
@@ -1780,7 +1928,7 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // 17f. Phase 2: Tenant-Isolated Approved Committee Members (Owner & Active Admins manage; Owner deletes)
+      // 17f. Phase 2: Tenant-Isolated Approved Committee Members (Admin may create; strictly Owner edits/deletes; self updates photo/Easy Login ID only)
       match /members/{memberId} {
         allow get: if isValidId(memberId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
@@ -1803,17 +1951,20 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (
             (
-              isCommitteeManager(committeeId)
+              isCommitteeOwner(committeeId)
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'fullName', 'village', 'phoneMasked', 'joiningDate', 'monthlyAmount',
+                'memberCode', 'fullName', 'village', 'phoneMasked', 'joiningDate', 'monthlyAmount',
                 'contributionFrequency', 'contributionPeriodMonths',
                 'profilePhotoUrl', 'profilePhotoStoragePath', 'status', 'updatedAt'
               ])
             )
             || (
-              isCommitteeMemberOrManager(committeeId)
+              isTenantAuthenticated()
+              && exists(/databases/$(database)/documents/committees/$(committeeId)/user_profiles/$(request.auth.uid))
+              && get(/databases/$(database)/documents/committees/$(committeeId)/user_profiles/$(request.auth.uid)).data.accountStatus == 'active'
+              && get(/databases/$(database)/documents/committees/$(committeeId)/user_profiles/$(request.auth.uid)).data.username == existing().memberCode
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'profilePhotoUrl', 'profilePhotoStoragePath', 'updatedAt'
+                'profilePhotoUrl', 'profilePhotoStoragePath', 'memberCode', 'updatedAt'
               ])
             )
           );
@@ -1960,27 +2111,19 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Self-update: strictly mobile number and profile photo ONLY (never role, status, or balances)
+            // Self-update: strictly mobile number, Easy Login ID (username), and profile photo ONLY (never role, status, or balances)
             (
               isTenantAuthenticated()
               && request.auth.uid == userId
-              && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'profilePhotoUrl', 'profilePhotoStoragePath', 'updatedAt'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'username', 'profilePhotoUrl', 'profilePhotoStoragePath', 'updatedAt'])
             )
-            // Admin: strictly Member -> Admin promotion ONLY (never demote, suspend, or modify financials)
-            || (
-              isCommitteeAdmin(committeeId)
-              && existing().role == 'member'
-              && existing().accountStatus == 'active'
-              && incoming().role == 'committee_admin'
-              && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
-            )
-            // Owner: full management over any non-Owner user inside own committee (never demote/replace Owner)
+            // Owner: full management over any non-Owner user inside own committee (Admin cannot promote/demote/edit users)
             || (
               isCommitteeOwner(committeeId)
               && (existing().role != 'owner' || (userId == request.auth.uid && incoming().role == 'owner' && incoming().accountStatus == 'active'))
               && (incoming().role != 'owner' || userId == request.auth.uid)
               && incoming().diff(existing()).affectedKeys().hasOnly([
-                'fullName', 'phone', 'profilePhotoUrl', 'profilePhotoStoragePath', 'village', 'role', 'accountStatus',
+                'username', 'fullName', 'phone', 'profilePhotoUrl', 'profilePhotoStoragePath', 'village', 'role', 'accountStatus',
                 'totalDeposit', 'totalPayment', 'currentBalance', 'updatedAt'
               ])
             )
@@ -2081,7 +2224,7 @@ service cloud.firestore {
           && isCommitteeOwner(committeeId);
       }
 
-      // 17l. Committee-Isolated Monthly Member Contributions (Owner & Active Committee Admins)
+      // 17l. Committee-Isolated Monthly Member Contributions (Owner full edit; Admin may create or record payments that do not reduce paidAmount)
       match /contributions/{contributionId} {
         allow get: if isValidId(contributionId) && isCommitteeMemberOrManager(committeeId);
         allow list: if isTenantAuthenticated()
@@ -2096,18 +2239,32 @@ service cloud.firestore {
           && incoming().updatedAt == request.time;
         allow update: if isValidId(contributionId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeManager(committeeId)
           && isValidCommitteeTenantContribution(incoming(), committeeId, contributionId)
           && incoming().committeeId == existing().committeeId
           && incoming().ownerUid == existing().ownerUid
           && incoming().memberId == existing().memberId
           && incoming().monthKey == existing().monthKey
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'memberCode', 'memberName', 'expectedAmount', 'paidAmount',
-            'remainingAmount', 'status', 'paidDate', 'txnNumber', 'updatedAt'
-          ]);
-        allow delete: if false;
+          && (
+            (
+              isCommitteeOwner(committeeId)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'memberCode', 'memberName', 'expectedAmount', 'paidAmount',
+                'remainingAmount', 'status', 'paidDate', 'txnNumber', 'updatedAt'
+              ])
+            )
+            || (
+              isCommitteeAdmin(committeeId)
+              && incoming().expectedAmount == existing().expectedAmount
+              && incoming().paidAmount >= existing().paidAmount
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'paidAmount', 'remainingAmount', 'status', 'paidDate', 'txnNumber', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(contributionId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId);
       }
 
       // 17m. Committee-Isolated Bank & UPI Accounts (Owner & Active Committee Admins; Owner deletes)
@@ -2279,6 +2436,48 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidCommitteeId(committeeId)
           && isOwner(userId);
+      }
+
+      // 17s. Tenant-Isolated Admin-to-Owner Approval Requests (Owner-Only Approve/Reject, Terminal Lock, Never Deleted)
+      match /approval_requests/{requestId} {
+        allow get: if isValidId(requestId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId);
+        allow list: if isTenantAuthenticated()
+          && isValidCommitteeId(committeeId)
+          && resource.data.committeeId == committeeId
+          && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
+        allow create: if isValidId(requestId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeManager(committeeId)
+          && isValidTenantOwnerApprovalRequest(incoming(), committeeId, requestId)
+          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
+          && incoming().status == 'pending'
+          && incoming().requestedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(requestId)
+          && isValidCommitteeId(committeeId)
+          && isCommitteeOwner(committeeId)
+          && isValidTenantOwnerApprovalRequest(incoming(), committeeId, requestId)
+          && existing().status == 'pending'
+          && incoming().status in ['approved', 'rejected']
+          && incoming().committeeId == existing().committeeId
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().requestType == existing().requestType
+          && incoming().targetMemberId == existing().targetMemberId
+          && incoming().requestedByUserId == existing().requestedByUserId
+          && incoming().requestedByUid == existing().requestedByUid
+          && incoming().reason == existing().reason
+          && incoming().beforeSnapshotJson == existing().beforeSnapshotJson
+          && incoming().proposedChangesJson == existing().proposedChangesJson
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'reviewedByUserId', 'reviewedByUid', 'reviewedByName',
+            'reviewedAt', 'reviewNote', 'appliedResult', 'updatedAt'
+          ]);
+        allow delete: if false;
       }
     }
   }

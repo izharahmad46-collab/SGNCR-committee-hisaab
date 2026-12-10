@@ -20,6 +20,7 @@ import {
   type TransactionRecord,
 } from '../types';
 import { formatINR, formatMonthKey, t } from '../i18n/translations';
+import { OwnerApprovalRequestsPanel } from './OwnerApprovalRequestsPanel';
 
 interface ApprovalsClosingViewProps {
   user: AuthUser;
@@ -126,6 +127,17 @@ export const ApprovalsClosingView: React.FC<ApprovalsClosingViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* SECTION 0: OWNER APPROVAL REQUESTS (ADMIN -> OWNER) */}
+      {isAdmin && (
+        <OwnerApprovalRequestsPanel
+          user={user}
+          lang={lang}
+          numerals={numerals}
+          onRefresh={onRefresh}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* SECTION 1: TWO-ADMIN APPROVAL WORKFLOW */}
       <section className="rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">

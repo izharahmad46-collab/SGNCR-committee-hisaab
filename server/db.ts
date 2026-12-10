@@ -2242,6 +2242,32 @@ export function ensurePhase2to4Tables(targetDb: Database.Database = getActiveDb(
 
     CREATE INDEX IF NOT EXISTS idx_meeting_dismissals_user
       ON meeting_notice_dismissals(user_id);
+
+    CREATE TABLE IF NOT EXISTS owner_approval_requests (
+      id TEXT PRIMARY KEY,
+      committee_id TEXT NOT NULL,
+      request_type TEXT NOT NULL,
+      target_member_id TEXT NOT NULL,
+      target_member_code TEXT NOT NULL DEFAULT '',
+      target_member_name TEXT NOT NULL DEFAULT '',
+      requested_by_user_id TEXT NOT NULL,
+      requested_by_name TEXT NOT NULL,
+      requested_by_role TEXT NOT NULL DEFAULT 'committee_admin',
+      reason TEXT NOT NULL,
+      before_snapshot TEXT NOT NULL DEFAULT '{}',
+      proposed_changes TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_by_user_id TEXT DEFAULT NULL,
+      reviewed_by_name TEXT DEFAULT NULL,
+      reviewed_at TEXT DEFAULT NULL,
+      review_note TEXT NOT NULL DEFAULT '',
+      applied_result TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_owner_approval_requests_status
+      ON owner_approval_requests(committee_id, status, created_at DESC);
   `);
 
   // Phase 2 RBAC & Individual Profile columns on users (strictly additive & idempotent)

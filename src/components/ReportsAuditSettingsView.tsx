@@ -32,6 +32,7 @@ import {
   type NumeralSystem,
 } from '../types';
 import { CommitteeIdManagerCard } from './CommitteeIdManagerCard';
+import { EasyLoginIdChangeCard } from './EasyLoginIdChangeCard';
 import {
   COMMITTEE_TITLE,
   COMMITTEE_ADDRESS,
@@ -947,6 +948,14 @@ export const ReportsAuditSettingsView: React.FC<ReportsAuditSettingsViewProps> =
               )}
             </div>
           </div>
+
+          <EasyLoginIdChangeCard
+            user={user}
+            lang={lang}
+            onUserUpdated={onUserUpdated}
+            onCommitteeUpdated={onCommitteeUpdated}
+            onNotify={onNotify}
+          />
 
           {/* Login Activity History */}
           <section className="rounded-2xl bg-white dark:bg-[#121D18] border border-slate-200 dark:border-slate-800 p-5">

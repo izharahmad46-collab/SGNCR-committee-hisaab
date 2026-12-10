@@ -64,6 +64,8 @@ import {
   type UserProfileTransaction,
 } from '../types';
 
+import { EasyLoginIdChangeCard } from './EasyLoginIdChangeCard';
+
 interface Props {
   user: AuthUser;
   targetUserId?: string;
@@ -74,6 +76,9 @@ interface Props {
   lang: Language;
   numeralSystem: NumeralSystem;
   onProfileUpdated?: () => void;
+  onUserUpdated?: (updated: AuthUser) => void;
+  onCommitteeUpdated?: (updated: CommitteeProfile) => void;
+  onNotify?: (msg: string, type?: 'success' | 'error') => void;
   onClose?: () => void;
   embedded?: boolean;
 }
@@ -301,6 +306,9 @@ export const UserProfileView: React.FC<Props> = ({
   lang,
   numeralSystem,
   onProfileUpdated,
+  onUserUpdated,
+  onCommitteeUpdated,
+  onNotify,
   onClose,
   embedded = false,
 }) => {
@@ -1351,6 +1359,20 @@ export const UserProfileView: React.FC<Props> = ({
                 Update Password
               </button>
             </form>
+          </div>
+
+          {/* Easy Login ID Self-Service Change */}
+          <div className="lg:col-span-2">
+            <EasyLoginIdChangeCard
+              user={user}
+              lang={lang}
+              onUserUpdated={(updated) => {
+                onUserUpdated?.(updated);
+                onProfileUpdated?.();
+              }}
+              onCommitteeUpdated={onCommitteeUpdated}
+              onNotify={onNotify}
+            />
           </div>
         </div>
       )}

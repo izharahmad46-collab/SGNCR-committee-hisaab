@@ -42,6 +42,7 @@ import {
 import { apiRequest, downloadAppSourceZip } from '../lib/api';
 import { UserProfileView } from './UserProfileView';
 import { CommitteeIdManagerCard } from './CommitteeIdManagerCard';
+import { OwnerApprovalRequestsPanel } from './OwnerApprovalRequestsPanel';
 import {
   auth,
   buildCommitteeLogoStoragePath,
@@ -1525,6 +1526,17 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
             onUserUpdated={onUserUpdated}
             onRefresh={onRefresh}
             onNotify={onNotify}
+          />
+
+          <OwnerApprovalRequestsPanel
+            user={user}
+            lang={lang}
+            numerals={numerals}
+            onRefresh={async () => {
+              await Promise.all([fetchOverview(), Promise.resolve(onRefresh())]);
+            }}
+            onNotify={onNotify}
+            compact
           />
 
           {/* Financial Overview Visual Summary Widget (Across Authorized Committees) */}

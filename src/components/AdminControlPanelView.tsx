@@ -1597,40 +1597,48 @@ export function AdminControlPanelView({
                       </button>
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingFund(f);
-                      setEditFundForm({
-                        nameEn: f.nameEn,
-                        nameHi: f.nameHi || '',
-                        nameUr: f.nameUr || '',
-                        scope: f.scope,
-                        openingBalance: String(Number(f.openingBalance || 0)),
-                        description: f.description || f.restrictedRule || '',
-                        isRestricted: f.isRestricted,
-                        restrictedRule: f.restrictedRule || '',
-                        isActive: f.isActive !== false,
-                      });
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800"
-                  >
-                    <Edit3 className="w-3.5 h-3.5" /> Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleToggleFundActive(f)}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-amber-50 dark:hover:bg-amber-950/30"
-                  >
-                    <Power className="w-3.5 h-3.5" /> {f.isActive === false ? 'Activate' : 'Deactivate'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteConfirmFund(f)}
-                    className="px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 text-xs font-semibold inline-flex items-center gap-1 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" /> Delete
-                  </button>
+                  {isOwner ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingFund(f);
+                          setEditFundForm({
+                            nameEn: f.nameEn,
+                            nameHi: f.nameHi || '',
+                            nameUr: f.nameUr || '',
+                            scope: f.scope,
+                            openingBalance: String(Number(f.openingBalance || 0)),
+                            description: f.description || f.restrictedRule || '',
+                            isRestricted: f.isRestricted,
+                            restrictedRule: f.restrictedRule || '',
+                            isActive: f.isActive !== false,
+                          });
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleFundActive(f)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold inline-flex items-center gap-1 hover:bg-amber-50 dark:hover:bg-amber-950/30"
+                      >
+                        <Power className="w-3.5 h-3.5" /> {f.isActive === false ? 'Activate' : 'Deactivate'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteConfirmFund(f)}
+                        className="px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 text-xs font-semibold inline-flex items-center gap-1 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete
+                      </button>
+                    </>
+                  ) : (
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 ml-1">
+                      Edit / Delete: Owner Only
+                    </span>
+                  )}
                 </div>
               </div>
             ))}
@@ -2549,7 +2557,7 @@ export function AdminControlPanelView({
               <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
                 <Lock className="w-4 h-4 shrink-0" />
                 <span>
-                  Admins cannot create, promote, remove, or reset passwords of other Admins or the Owner. Use the Member Management tab to manage Members and reset Member passwords.
+                  Admins cannot create, promote, remove, or reset passwords of other Admins or the Owner. To request a Member edit, deletion, or amount change, submit an Owner Approval Request from the Members section.
                 </span>
               </div>
             )}
