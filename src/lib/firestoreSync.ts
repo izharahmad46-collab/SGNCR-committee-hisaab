@@ -20,6 +20,8 @@ import {
 import {
   auth,
   db,
+  ensureFirebaseAuthSession,
+  extractFirebaseErrorCode,
   handleFirestoreError,
   OperationType,
   PRIMARY_ADMIN_EMAIL,
@@ -375,8 +377,16 @@ export async function writeDirectCommitteeAdminToFirestore(
   },
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
-    throw new Error('Firebase Cloud session is not connected.');
+  let activeFbUser = fbUser || auth.currentUser;
+  if (!activeFbUser) {
+    const ensured = await ensureFirebaseAuthSession({
+      mode: 'anonymous',
+      emitErrorOnFailure: false,
+    });
+    activeFbUser = ensured.user || auth.currentUser;
+  }
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
+    throw new Error('[unauthenticated] Firebase Authentication session is not connected (auth.currentUser is null).');
   }
   const cleanRole: 'admin_main' | 'admin_secondary' | 'committee_admin' =
     account.role === 'admin_main'
@@ -405,7 +415,7 @@ export async function writeDirectCommitteeAdminToFirestore(
   // (works even when a promoted Member has no email address or Owner logged in via Owner ID/Password)
   if (isValidCommitteeIdFormat(targetCid)) {
     if (!isLegacy) {
-      await ensureCommitteeDocInitializedIfOwner(committee, fbUser);
+      await ensureCommitteeDocInitializedIfOwner(committee, activeFbUser);
     }
     const adminPath = `committees/${targetCid}/admins/${adminDocId}`;
     const ref = doc(db, 'committees', targetCid, 'admins', adminDocId);
@@ -427,7 +437,7 @@ export async function writeDirectCommitteeAdminToFirestore(
         const payload: Record<string, unknown> = {
           id: adminDocId,
           committeeId: targetCid,
-          ownerUid: resolveTenantOwnerUid(committee, fbUser),
+          ownerUid: isLegacy ? activeFbUser.uid : resolveTenantOwnerUid(committee, activeFbUser),
           fullName: cleanName.length >= 2 ? cleanName : 'Committee Admin',
           username: cleanUsername,
           role: cleanRole,
@@ -447,13 +457,17 @@ export async function writeDirectCommitteeAdminToFirestore(
       if (!isLegacy) {
         handleFirestoreError(error, OperationType.WRITE, adminPath);
       }
-      // On legacy, fall through to root /admins if committee subcollection write was rejected
+      // On legacy, if caller is NOT the Google-verified Primary Owner, surface the exact error immediately
+      // instead of silently returning false and discarding the admin on reload.
+      if (!(activeFbUser.emailVerified && isPrimaryFirebaseAdmin(activeFbUser) && cleanEmail)) {
+        handleFirestoreError(error, OperationType.WRITE, adminPath);
+      }
     }
   }
 
   // Legacy Primary Owner committee: ALSO mirror into root /admins/{adminDocId} when Primary Owner + email is present
   if (isLegacy) {
-    if (fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser) && cleanEmail) {
+    if (activeFbUser.emailVerified && isPrimaryFirebaseAdmin(activeFbUser) && cleanEmail) {
       const ref = doc(db, 'admins', adminDocId);
       try {
         const existing = await getDoc(ref).catch(() => null);
@@ -483,7 +497,7 @@ export async function writeDirectCommitteeAdminToFirestore(
             fullName: cleanName,
             role: cleanRole,
             slot: nextSlot,
-            assignedByUid: fbUser.uid,
+            assignedByUid: activeFbUser.uid,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           };
@@ -557,9 +571,16 @@ export async function assignFirestoreAdminRole(params: {
   committee?: CommitteeProfile | null;
   existingAuthUser?: boolean;
 }): Promise<{ slot: number; auditLogId: string; adminDocId: string }> {
-  const fbUser = auth.currentUser;
+  let fbUser = auth.currentUser;
+  if (!fbUser) {
+    const ensured = await ensureFirebaseAuthSession({
+      mode: 'anonymous',
+      emitErrorOnFailure: false,
+    });
+    fbUser = ensured.user || auth.currentUser;
+  }
   if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
-    throw new Error('Please sign in with your Committee Owner Firebase account before assigning Admin roles in Firestore.');
+    throw new Error('[unauthenticated] Please sign in with your Committee Owner Firebase account before assigning Admin roles in Firestore.');
   }
 
   const cleanEmail = clip(params.email, 254).toLowerCase();
@@ -570,11 +591,12 @@ export async function assignFirestoreAdminRole(params: {
 
   const targetUid = params.uid ? sanitizeId(params.uid) : buildDeterministicAdminDocId(cleanEmail);
   const { cid, isLegacy } = resolveCommitteeScope(params.committee || null);
+  const targetCid = isLegacy ? 'CMT-SGN-0001' : cid;
   const auditLogId = sanitizeId(`aud_admin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
 
-  // 1) Always save inside `/committees/{storageCommitteeId}/admins/{targetUid}` for tenant committees
-  if (!isLegacy && isValidCommitteeIdFormat(cid)) {
-    await writeDirectCommitteeAdminToFirestore(
+  // 1) Always await setDoc inside `/committees/{targetCid}/admins/{targetUid}` for BOTH tenant committees AND CMT-SGN-0001
+  if (isValidCommitteeIdFormat(targetCid)) {
+    const saved = await writeDirectCommitteeAdminToFirestore(
       params.committee || null,
       {
         id: targetUid,
@@ -590,6 +612,9 @@ export async function assignFirestoreAdminRole(params: {
       },
       fbUser
     );
+    if (!saved) {
+      throw new Error(`[permission-denied] Could not save Admin record to committees/${targetCid}/admins/${targetUid}.`);
+    }
   }
 
   // 2) For Primary Owner (Google-verified), ALSO persist in root `/users/{uid}`, `/admins/{uid}`, and `/audit_logs/{id}`
@@ -690,8 +715,6 @@ export async function assignFirestoreAdminRole(params: {
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `users/${targetUid},admins/${targetUid}`);
     }
-  } else if (isLegacy) {
-    throw new Error('Only the verified Primary App Owner can assign Admin roles on the default committee.');
   }
 
   return { slot: nextSlot, auditLogId, adminDocId: targetUid };
@@ -1926,7 +1949,8 @@ async function ensureCommitteeDocInitializedIfOwner(
   const storageCid = getCommitteeStorageId(committee);
   if (!isValidCommitteeIdFormat(storageCid) || storageCid === 'CMT-SGN-0001') return;
 
-  // If committee already belongs to a different ownerUid, caller is an Admin — never run owner-only registration
+  // If committee already belongs to a different ownerUid, caller is either an Admin or the Primary Owner
+  // signing in from another provider — never overwrite or re-create /committees/{storageCid} with a new owner_lock!
   if (committee.ownerUid && committee.ownerUid !== fbUser.uid) {
     return;
   }
@@ -1936,11 +1960,24 @@ async function ensureCommitteeDocInitializedIfOwner(
     if (snap.exists()) {
       return;
     }
-  } catch {
-    // Document may not exist yet; proceed only if caller is creating/owning it
+  } catch (readErr) {
+    // If permission-denied on getDoc, the committee document may already exist under a different ownerUid.
+    // Only proceed to registerCommitteeInFirestore if the error is NOT permission-denied or caller is Primary Owner.
+    if (extractFirebaseErrorCode(readErr) === 'permission-denied' && !isPrimaryFirebaseAdmin(fbUser)) {
+      return;
+    }
   }
 
-  await registerCommitteeInFirestore(committee, fbUser);
+  try {
+    await registerCommitteeInFirestore(committee, fbUser);
+  } catch (regErr) {
+    // If committee already exists and Primary Owner is simply writing to subcollections (e.g. /admins),
+    // do not block the subcollection write when the parent committee doc is already initialized.
+    if (extractFirebaseErrorCode(regErr) === 'permission-denied' && isPrimaryFirebaseAdmin(fbUser)) {
+      return;
+    }
+    throw regErr;
+  }
 }
 
 export async function registerCommitteeInFirestore(
@@ -2092,12 +2129,17 @@ export async function updateCommitteeProfileInFirestore(
       : '';
   const safeLogoStoragePath = committee.logoStoragePath ? clip(committee.logoStoragePath, 300) : '';
 
+  const safeCommitteeName = clip(committee.committeeName || 'Committee', 200).padEnd(2, '_');
+  const safeVillage = clip(committee.village || 'Village', 160).padEnd(2, '_');
+  const safeAddress = clip(committee.address || 'Committee Address', 300).padEnd(3, '_');
+  const safeOwnerName = clip(committee.ownerName || fbUser.displayName || 'Committee Owner', 120).padEnd(2, '_');
+
   const updatePayload: Record<string, unknown> = {
     activeCommitteeId: activeCid,
-    committeeName: clip(committee.committeeName, 200),
-    village: clip(committee.village, 160),
-    address: clip(committee.address, 300),
-    ownerName: clip(committee.ownerName, 120),
+    committeeName: safeCommitteeName,
+    village: safeVillage,
+    address: safeAddress,
+    ownerName: safeOwnerName,
     ownerMobileMasked: maskPhone(committee.ownerMobile || ''),
     updatedAt: serverTimestamp(),
   };
@@ -2106,9 +2148,9 @@ export async function updateCommitteeProfileInFirestore(
 
   const settingsPayload: Record<string, unknown> = {
     committeeId: storageCid,
-    committeeName: clip(committee.committeeName, 200),
-    village: clip(committee.village, 160),
-    address: clip(committee.address, 300),
+    committeeName: safeCommitteeName,
+    village: safeVillage,
+    address: safeAddress,
     defaultLanguage: 'en',
     updatedAt: serverTimestamp(),
   };
@@ -5403,6 +5445,7 @@ export async function preCommitMutationToFirestore(
 
   // 2. Add / Edit / Status Admin -> Direct Firestore setDoc / updateDoc
   if (path === '/api/owner/accounts' && method === 'POST') {
+    if (body.skipDirectAdminFirestoreWrite) return null;
     const roleStr = String(body.role || '');
     if (!['admin_main', 'admin_secondary', 'committee_admin'].includes(roleStr)) return null;
     const username = String(body.username || '').trim();
@@ -6145,6 +6188,9 @@ async function executeCommitApiMutationToFirestore(
       const roleStr = String(acct.role || '');
       const prevRoleStr = String(resObj.previousRole || '');
       if (roleStr === 'admin_main' || roleStr === 'admin_secondary' || roleStr === 'committee_admin') {
+        if (reqBody.skipDirectAdminFirestoreWrite) {
+          return { committed: true, entity: 'committee_admins' };
+        }
         await writeDirectCommitteeAdminToFirestore(committee, acct, fbUser);
         return { committed: true, entity: 'committee_admins' };
       }

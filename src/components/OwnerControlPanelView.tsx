@@ -47,6 +47,8 @@ import {
   auth,
   buildCommitteeLogoStoragePath,
   ensureFirebaseAuthSession,
+  extractFirebaseErrorCode,
+  formatReadableFirestoreError,
   signInWithGoogle,
   invokePasswordResetCloudFunction,
   provisionFirebaseAuthAdminUser,
@@ -58,6 +60,7 @@ import {
   appendAuditLogToFirestore,
   assignFirestoreAdminRole,
   registerCommitteeInFirestore,
+  writeDirectCommitteeAdminToFirestore,
 } from '../lib/firestoreSync';
 import {
   CONTRIBUTION_PERIOD_OPTIONS,
@@ -387,6 +390,59 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     fetchOverview();
   }, [fetchOverview]);
 
+  // Guarantee an active Firebase Auth session (request.auth != null) whenever the Owner is inside the Owner Control Panel
+  // (e.g. after a local Owner ID/Password or PIN login), before any write to /committees or /committees/{id}/admins.
+  useEffect(() => {
+    if (user.role !== 'owner') return;
+    if (auth.currentUser || firebaseUser) return;
+    void ensureFirebaseAuthSession({
+      mode: 'anonymous',
+      emitErrorOnFailure: false,
+    });
+  }, [user.role, firebaseUser]);
+
+  const ensureOwnerFirebaseSession = useCallback(
+    async (forceGoogleSignIn = false): Promise<FirebaseUser> => {
+      if (forceGoogleSignIn) {
+        const googleUser = await onConnectFirebase();
+        if (!googleUser) {
+          throw new Error(
+            '[unauthenticated] Google Sign-In was cancelled or failed. Sign in as the Committee Owner to write to Firestore.'
+          );
+        }
+        await googleUser.getIdToken(true).catch(() => {});
+        return googleUser;
+      }
+
+      let activeFbUser: FirebaseUser | null = auth.currentUser || firebaseUser;
+      if (activeFbUser) {
+        await activeFbUser.getIdToken(false).catch(() => {});
+        return activeFbUser;
+      }
+
+      // Auto sign-in anonymously first so request.auth != null is satisfied without blocking popups
+      const ensured = await ensureFirebaseAuthSession({
+        mode: 'anonymous',
+        emitErrorOnFailure: false,
+      });
+      activeFbUser = ensured.user || auth.currentUser;
+      if (activeFbUser) {
+        return activeFbUser;
+      }
+
+      // If Anonymous Auth is disabled in Firebase Console, prompt Google Sign-In directly
+      const googleUser = await onConnectFirebase();
+      if (!googleUser) {
+        throw new Error(
+          ensured.errorMessage ||
+            '[unauthenticated] Firebase Authentication session is missing. Please sign in with Google or enable Anonymous Auth.'
+        );
+      }
+      return googleUser;
+    },
+    [firebaseUser, onConnectFirebase]
+  );
+
   useEffect(() => {
     if (!settings) return;
     setCommitteeForm({
@@ -423,11 +479,53 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     e.preventDefault();
     setBusy(true);
     try {
+      const isCreatingAdmin = ['admin_main', 'admin_secondary', 'committee_admin'].includes(newAcct.role);
+      const clientAdminId = isCreatingAdmin
+        ? `usr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+        : undefined;
+
+      // 1) For Admin roles, guarantee an active Firebase Auth session and AWAIT Firestore setDoc BEFORE updating UI state
+      if (isCreatingAdmin && clientAdminId) {
+        let activeFbUser = await ensureOwnerFirebaseSession(false);
+        const writePayload = {
+          id: clientAdminId,
+          username: newAcct.username.trim(),
+          fullName: newAcct.fullName.trim(),
+          email: newAcct.firebaseEmail.trim() || (newAcct.username.includes('@') ? newAcct.username.trim() : undefined),
+          firebaseEmail: newAcct.firebaseEmail.trim() || undefined,
+          phone: newAcct.phone.trim() || undefined,
+          role: newAcct.role,
+          accountStatus: newAcct.accountStatus,
+          isActive: newAcct.accountStatus === 'active',
+        };
+        try {
+          const saved = await writeDirectCommitteeAdminToFirestore(committee, writePayload, activeFbUser);
+          if (!saved) {
+            throw new Error('[permission-denied] Failed to write new Admin record to Firestore.');
+          }
+        } catch (fsErr: any) {
+          if (extractFirebaseErrorCode(fsErr) === 'permission-denied' && activeFbUser.isAnonymous) {
+            // Committee is owned by a verified Google account — prompt Google Sign-In once and retry setDoc
+            activeFbUser = await ensureOwnerFirebaseSession(true);
+            const retried = await writeDirectCommitteeAdminToFirestore(committee, writePayload, activeFbUser);
+            if (!retried) {
+              throw new Error('[permission-denied] Failed to write new Admin record to Firestore after Google Sign-In.');
+            }
+          } else {
+            throw fsErr;
+          }
+        }
+      }
+
+      // 2) Persist in committee backend (skip duplicate Firestore write since setDoc already succeeded above)
       await apiRequest('/api/owner/accounts', {
         method: 'POST',
-        body: newAcct,
+        body: {
+          ...newAcct,
+          ...(clientAdminId ? { clientRecordId: clientAdminId, skipDirectAdminFirestoreWrite: true } : {}),
+        },
       });
-      onNotify(`Account "${newAcct.username}" created successfully.`, 'success');
+      onNotify(`Account "${newAcct.username}" created and saved to Firestore successfully.`, 'success');
       setShowCreateAcct(false);
       setNewAcct({
         username: '',
@@ -445,7 +543,8 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
       });
       await Promise.all([fetchOverview(), onRefresh()]);
     } catch (err: any) {
-      onNotify(err?.message || 'Could not create account.', 'error');
+      const exactMsg = formatReadableFirestoreError(err, `committees/${committee?.storageCommitteeId || committee?.committeeId || 'CMT-SGN-0001'}/admins`);
+      onNotify(exactMsg, 'error');
     } finally {
       setBusy(false);
     }
@@ -1119,15 +1218,10 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
     }
 
     setCreatingFirebaseAdmin(true);
+    const targetStorageCid = committee?.storageCommitteeId || committee?.committeeId || 'CMT-SGN-0001';
     try {
-      // 1) Ensure active Owner Firebase session (supports both Google-verified and Email/Password Owners)
-      let activeFbUser = firebaseUser;
-      if (!activeFbUser) {
-        activeFbUser = await onConnectFirebase();
-      }
-      if (!activeFbUser) {
-        throw new Error('Please connect your Owner Firebase account before creating a Firebase Admin.');
-      }
+      // 1) Guarantee an active Owner Firebase Auth session (request.auth != null) BEFORE any Firestore write
+      let activeFbUser = await ensureOwnerFirebaseSession(false);
 
       // 2) Create Firebase Auth user via isolated SecondaryAdminCreator app (or gracefully link if email-already-in-use)
       const provisioned = await provisionFirebaseAuthAdminUser({
@@ -1139,10 +1233,12 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         sendResetEmail: createAdminForm.sendResetEmail,
       });
 
-      // 3) Assign Firestore Admin role (/committees/{committeeId}/admins/{id}, and /users + /admins for Primary Owner)
+      // 3) AWAIT Firestore setDoc write (/committees/{committeeId}/admins/{id}, and /users + /admins for Primary Owner)
+      //    BEFORE updating any UI state or closing the modal!
       let assignedSlot: number | null = null;
+      let savedAdminDocId = provisioned.uid || '';
       if (!provisioned.firestoreAssignedByFunction) {
-        const fsRes = await assignFirestoreAdminRole({
+        const assignPayload = {
           uid: provisioned.uid,
           email: provisioned.email,
           fullName: cleanName,
@@ -1151,19 +1247,36 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
           assignedByName: user.fullName,
           committee,
           existingAuthUser: provisioned.existingAuthUser,
-        });
-        assignedSlot = fsRes.slot;
+        };
+        try {
+          const fsRes = await assignFirestoreAdminRole(assignPayload);
+          assignedSlot = fsRes.slot;
+          savedAdminDocId = fsRes.adminDocId;
+        } catch (fsErr: any) {
+          if (extractFirebaseErrorCode(fsErr) === 'permission-denied' && activeFbUser.isAnonymous) {
+            // Committee is locked to the Owner's verified Google account (e.g. izharahmad46@gmail.com) —
+            // prompt Google Sign-In once and retry the Firestore setDoc write!
+            activeFbUser = await ensureOwnerFirebaseSession(true);
+            const fsRes = await assignFirestoreAdminRole(assignPayload);
+            assignedSlot = fsRes.slot;
+            savedAdminDocId = fsRes.adminDocId;
+          } else {
+            throw fsErr;
+          }
+        }
       }
 
       // 4) Sync Admin account to Express/SQLite committee database (bcrypt hashed, never plaintext)
+      //    Pass skipDirectAdminFirestoreWrite: true so pre-flight/post-commit hooks don't write a duplicate doc.
       const fallbackLocalPass =
         cleanPass ||
         `Sgn#${Array.from(crypto.getRandomValues(new Uint8Array(12)))
           .map((b) => (b % 36).toString(36))
           .join('')}9!`;
       let localSynced = true;
+      let createdLocalAccount: OwnerManagedAccount | null = null;
       try {
-        await apiRequest('/api/owner/accounts', {
+        const apiRes = await apiRequest<{ account?: OwnerManagedAccount }>('/api/owner/accounts', {
           method: 'POST',
           body: {
             username: cleanEmail,
@@ -1174,8 +1287,13 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
             firebaseEmail: cleanEmail,
             accountStatus: 'active',
             permissions: createAdminForm.permissions,
+            clientRecordId: savedAdminDocId || undefined,
+            skipDirectAdminFirestoreWrite: true,
           },
         });
+        if (apiRes?.account) {
+          createdLocalAccount = apiRes.account;
+        }
       } catch (localErr: any) {
         const msg = String(localErr?.message || '');
         if (!msg.toLowerCase().includes('already exists')) {
@@ -1183,28 +1301,63 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         }
       }
 
+      // 5) Only AFTER Firestore setDoc succeeded, update UI state immediately and refresh overview
+      setOverview((prev) => {
+        if (!prev) return prev;
+        const alreadyPresent = prev.accounts.some(
+          (a) =>
+            a.id === (createdLocalAccount?.id || savedAdminDocId) ||
+            a.username.toLowerCase() === cleanEmail ||
+            (a.firebaseEmail || '').toLowerCase() === cleanEmail
+        );
+        if (alreadyPresent) return prev;
+        const nextAccount: OwnerManagedAccount = createdLocalAccount || {
+          id: savedAdminDocId || `adm_${Date.now()}`,
+          username: cleanEmail,
+          fullName: cleanName,
+          role: createAdminForm.role,
+          memberId: null,
+          phone: cleanPhone,
+          firebaseEmail: cleanEmail,
+          twoFactorEnabled: false,
+          isActive: true,
+          accountStatus: 'active',
+          permissions: createAdminForm.permissions,
+          credentialsClaimed: true,
+          hasOwnerPin: false,
+          activeSessions: 0,
+          lastLoginAt: null,
+          createdAt: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          accounts: [nextAccount, ...prev.accounts],
+        };
+      });
+
       const resetNote = provisioned.resetEmailSent
         ? ' A Firebase password setup/reset email has been sent.'
         : '';
       const slotNote = assignedSlot ? ` (Admin Slot #${assignedSlot})` : '';
-      const syncNote = localSynced ? '' : ' (Note: Refresh accounts to review local sync.)';
+      const syncNote = localSynced ? '' : ' (Saved to Firestore; refresh to review local sync.)';
       const actionVerb = provisioned.existingAuthUser
         ? `Existing Firebase account "${cleanEmail}" linked as "${cleanName}"`
         : `New Admin "${cleanName}" (${cleanEmail}) created in Firebase Auth`;
 
       onNotify(
-        `${actionVerb} and assigned "${roleLabel(createAdminForm.role)}" in Firestore${slotNote}.${resetNote}${syncNote}`,
+        `${actionVerb} and saved to Firestore${slotNote}.${resetNote}${syncNote}`,
         'success'
       );
 
       setShowCreateAdminModal(false);
       await Promise.all([fetchOverview(), onRefresh()]);
     } catch (err: any) {
-      const code = typeof err?.code === 'string' && err.code ? `[${err.code}] ` : '';
-      const rawMsg = err?.message || 'Failed to create Firebase Admin account.';
-      const msg = rawMsg.startsWith('[') ? rawMsg : `${code}${rawMsg}`;
-      setCreateAdminError(msg);
-      onNotify(msg, 'error');
+      const exactMsg = formatReadableFirestoreError(
+        err,
+        `committees/${targetStorageCid}/admins`
+      );
+      setCreateAdminError(exactMsg);
+      onNotify(exactMsg, 'error');
     } finally {
       setCreatingFirebaseAdmin(false);
     }

@@ -34,6 +34,7 @@ service cloud.firestore {
       return isSignedIn()
         && (
           request.auth.token.email_verified == true
+          || request.auth.token.firebase.sign_in_provider == 'google.com'
           || request.auth.token.firebase.sign_in_provider == 'password'
           || request.auth.token.firebase.sign_in_provider == 'anonymous'
         );
@@ -99,10 +100,17 @@ service cloud.firestore {
       return isTenantAuthenticated()
         && isValidCommitteeId(committeeId)
         && (
-          (committeeId == 'CMT-SGN-0001' && isLegacyPrimaryOwnerEmail())
+          isLegacyPrimaryOwnerEmail()
           || (
             exists(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary)
-            && get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid
+            && (
+              get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerUid == request.auth.uid
+              || (
+                isVerified()
+                && 'ownerEmail' in get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data
+                && get(/databases/$(database)/documents/committees/$(committeeId)/owner_lock/primary).data.ownerEmail == request.auth.token.email
+              )
+            )
           )
           || (
             exists(/databases/$(database)/documents/committees/$(committeeId))
@@ -1770,10 +1778,11 @@ service cloud.firestore {
     match /committees/{committeeId} {
       allow get: if isValidCommitteeId(committeeId)
         && isTenantAuthenticated()
-        && (existing().ownerUid == request.auth.uid || isCommitteeMemberOrManager(committeeId));
+        && (existing().ownerUid == request.auth.uid || isLegacyPrimaryOwnerEmail() || isCommitteeMemberOrManager(committeeId));
 
-      // Pillar 8 Secure List Query: Forces query where('ownerUid', '==', request.auth.uid)
-      allow list: if isTenantAuthenticated() && resource.data.ownerUid == request.auth.uid;
+      // Pillar 8 Secure List Query: Forces query where('ownerUid', '==', request.auth.uid) (or verified Primary Owner)
+      allow list: if isTenantAuthenticated()
+        && (resource.data.ownerUid == request.auth.uid || isLegacyPrimaryOwnerEmail());
 
       // Atomic creation requires matching immutable owner_lock/primary in the same batch
       allow create: if isValidCommitteeId(committeeId)
@@ -1790,7 +1799,6 @@ service cloud.firestore {
       allow update: if isValidCommitteeId(committeeId)
         && isCommitteeOwner(committeeId)
         && isValidCommitteeRecord(incoming(), committeeId)
-        && existing().ownerUid == request.auth.uid
         && incoming().ownerUid == existing().ownerUid
         && incoming().committeeId == existing().committeeId
         && incoming().createdAt == existing().createdAt
@@ -1869,9 +1877,9 @@ service cloud.firestore {
           && (resource.data.ownerUid == request.auth.uid || isCommitteeManager(committeeId));
         allow create: if isValidId(adminId)
           && isValidCommitteeId(committeeId)
-          && isCommitteeOwner(committeeId)
+          && (isCommitteeOwner(committeeId) || isCommitteeOwnerAfter(committeeId))
           && isValidCommitteeAdminRecord(incoming(), committeeId, adminId)
-          && isCommitteeDocOwnerUid(committeeId, incoming().ownerUid)
+          && (isCommitteeDocOwnerUid(committeeId, incoming().ownerUid) || isLegacyPrimaryOwnerEmail())
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isValidId(adminId)
