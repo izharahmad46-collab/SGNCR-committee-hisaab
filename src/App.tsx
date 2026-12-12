@@ -559,7 +559,7 @@ export default function App() {
   const recoverSessionFromFirebase = useCallback(async (fbUser: FirebaseUser) => {
     if (!isFirebaseTenantAuthenticated(fbUser)) return null;
     if (fbUser.emailVerified) {
-      await ensureFirebaseUserProfile(fbUser).catch(() => {});
+      await ensureFirebaseUserProfile(fbUser, undefined, { silent: true }).catch(() => {});
     }
     const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
     let selectedBootstrap = cachedMeta || undefined;
@@ -1039,7 +1039,8 @@ export default function App() {
     };
   }, [hydrateCommitteeFromFirestore, recoverSessionFromFirebase]);
 
-  // Observe Firebase Auth state cleanly
+  // Observe Firebase Auth state cleanly (never triggers blocking writes on every render)
+  const syncedProfileUidRef = useRef<string | null>(null);
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
       setFirebaseUser((prev) => {
@@ -1053,10 +1054,14 @@ export default function App() {
         return fbUser;
       });
       setFirebaseAuthReady(true);
-      if (fbUser && fbUser.emailVerified) {
-        void ensureFirebaseUserProfile(fbUser).catch(() => {
-          // Handled via ErrorBoundary or explicit user actions
+      if (fbUser && fbUser.emailVerified && syncedProfileUidRef.current !== fbUser.uid) {
+        syncedProfileUidRef.current = fbUser.uid;
+        void ensureFirebaseUserProfile(fbUser, undefined, { silent: true }).catch(() => {
+          // Graceful background sync — never blocks dashboard when read permissions succeed
         });
+      }
+      if (!fbUser) {
+        syncedProfileUidRef.current = null;
       }
     });
     return () => unsub();
@@ -1661,7 +1666,7 @@ export default function App() {
 
   const handleConnectFirebase = useCallback(async () => {
     const fbUser = await signInWithGoogle();
-    await ensureFirebaseUserProfile(fbUser, user?.username);
+    await ensureFirebaseUserProfile(fbUser, user?.username, { silent: true }).catch(() => {});
     setFirebaseUser(fbUser);
     // Immediately flush any locally queued IndexedDB mutations to Firebase Cloud!
     if (userRef.current && isAdminRole(userRef.current.role)) {

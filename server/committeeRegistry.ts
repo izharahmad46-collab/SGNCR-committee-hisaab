@@ -444,61 +444,39 @@ export function getCommitteeByOwnerUniqueId(ownerUniqueId: string): CommitteeReg
 }
 
 /**
- * Resolves a Committee ID flexibly for Owner manual login:
- *  1. Exact match on active committee_id or immutable storage_committee_id (case-insensitive)
- *  2. Active/historical reservation mapping to storage_committee_id
- *  3. Short alias match (e.g., "SGN" -> "CMT-SGN-0001" or active ID starting with "SGN"),
- *     preferring a committee whose owner email / unique ID matches rawOwnerId.
+ * Resolves a Committee ID strictly for Owner manual login (EXACT match only — never fuzzy!):
+ *  1. Exact match on active committee_id (case-insensitive)
+ *  2. Exact match on an ACTIVE committee_id_reservation mapping to storage_committee_id
+ *     (returns null immediately if the requested ID is explicitly 'retired' so the caller returns 403 COMMITTEE_ID_RETIRED)
+ *  3. Exact match on immutable storage_committee_id (case-insensitive, only if not retired)
+ * Never uses LIKE/prefix matching so one committee can never accidentally resolve to another committee.
  */
 export function resolveCommitteeForOwnerLogin(
   requestedCommitteeId: string,
-  rawOwnerId = ''
+  _rawOwnerId = ''
 ): CommitteeRegistryRecord | null {
   const cleanCid = normalizeCommitteeId(requestedCommitteeId);
   if (!cleanCid) return null;
 
-  const exact = getCommitteeById(cleanCid) || getCommitteeByStorageId(cleanCid);
-  if (exact) return exact;
+  // 1. Exact active committee_id match
+  const exactActive = getCommitteeById(cleanCid);
+  if (exactActive) return exactActive;
 
+  // 2. Check reservation table explicitly — if retired, NEVER fall back to storage_committee_id
   const reservation = getCommitteeIdReservation(cleanCid);
   if (reservation) {
-    const byRes = getCommitteeByStorageId(reservation.storageCommitteeId) || getCommitteeById(reservation.storageCommitteeId);
+    if (reservation.status === 'retired') return null;
+    const byRes =
+      getCommitteeByStorageId(reservation.storageCommitteeId) ||
+      getCommitteeById(reservation.storageCommitteeId);
     if (byRes) return byRes;
   }
 
-  const ownerKey = String(rawOwnerId || '').trim().toLowerCase();
-  const candidates = registryDb
-    .prepare(
-      `SELECT * FROM committees
-       WHERE UPPER(storage_committee_id) LIKE '%-' || ? || '-%'
-          OR UPPER(storage_committee_id) = 'CMT-' || ? || '-0001'
-          OR UPPER(committee_id) LIKE ? || '%'
-       ORDER BY is_legacy DESC, created_at DESC`
-    )
-    .all(cleanCid, cleanCid, cleanCid) as Array<any>;
+  // 3. Exact immutable storage_committee_id match (e.g., CMT-SGN-0001 when active ID is unchanged)
+  const exactStorage = getCommitteeByStorageId(cleanCid);
+  if (exactStorage) return exactStorage;
 
-  if (candidates.length === 0) return null;
-
-  if (ownerKey) {
-    const ownerMatched = candidates.find((row) => {
-      const rowEmail = String(row.owner_email || '').trim().toLowerCase();
-      const rowUnique = String(row.owner_unique_id || '').trim().toLowerCase();
-      const isPrimaryLegacy = Number(row.is_legacy) === 1 && ownerKey === PRIMARY_OWNER_EMAIL.toLowerCase();
-      return rowEmail === ownerKey || rowUnique === ownerKey || isPrimaryLegacy;
-    });
-    if (ownerMatched) return serializeCommitteeRow(ownerMatched);
-  }
-
-  // If the short alias matches a single committee unambiguously (e.g. "SGN" -> "CMT-SGN-0001"), resolve it
-  if (candidates.length === 1) {
-    return serializeCommitteeRow(candidates[0]);
-  }
-
-  const exactSegmentMatch = candidates.find((row) => {
-    const storageUpper = String(row.storage_committee_id || '').toUpperCase();
-    return storageUpper === `CMT-${cleanCid}-0001` || storageUpper.includes(`-${cleanCid}-`);
-  });
-  return exactSegmentMatch ? serializeCommitteeRow(exactSegmentMatch) : null;
+  return null;
 }
 
 export function listAllCommitteesForRecovery(): CommitteeRegistryRecord[] {

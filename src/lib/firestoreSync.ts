@@ -22,6 +22,7 @@ import {
   db,
   emitFirestoreWriteError,
   ensureFirebaseAuthSession,
+  ensureFreshFirebaseAuthForWrite,
   extractFirebaseErrorCode,
   handleFirestoreError,
   OperationType,
@@ -274,49 +275,86 @@ export async function isFirebaseAdminUser(fbUser: FirebaseUser | null): Promise<
   }
 }
 
+const verifiedUserProfileCache = new Map<
+  string,
+  { role: 'owner' | 'admin_main' | 'admin_secondary' | 'committee_admin' | 'member'; syncedAt: number }
+>();
+
 export async function ensureFirebaseUserProfile(
   fbUser: FirebaseUser,
-  memberCode?: string
+  memberCode?: string,
+  options?: { silent?: boolean }
 ): Promise<{ role: 'owner' | 'admin_main' | 'admin_secondary' | 'committee_admin' | 'member' }> {
-  const uid = sanitizeId(fbUser.uid);
-  const userPath = `users/${uid}`;
+  const silent = options?.silent !== false;
   const isPrimary = isPrimaryFirebaseAdmin(fbUser);
+  const fallbackRole: 'owner' | 'member' = isPrimary ? 'owner' : 'member';
 
-  let existingSnap;
-  try {
-    existingSnap = await getDoc(doc(db, 'users', uid));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userPath);
+  const activeUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: false,
+    allowAnonymousFallback: false,
+  });
+  if (!activeUser) {
+    return { role: fallbackRole };
   }
 
-  if (!existingSnap.exists()) {
-    const role: 'owner' | 'member' = isPrimary ? 'owner' : 'member';
+  const uid = sanitizeId(activeUser.uid);
+  const cached = verifiedUserProfileCache.get(uid);
+  if (cached && Date.now() - cached.syncedAt < 10 * 60 * 1000) {
+    return { role: isPrimary ? 'owner' : cached.role };
+  }
+
+  const userPath = `users/${uid}`;
+  const userRef = doc(db, 'users', uid);
+
+  try {
+    let existingSnap;
+    try {
+      existingSnap = await getDoc(userRef);
+    } catch (readErr) {
+      // Retry once with forced ID token refresh in case token was stale on dashboard load
+      await activeUser.getIdToken(true).catch(() => {});
+      existingSnap = await getDoc(userRef);
+    }
+
+    if (existingSnap.exists()) {
+      const data = existingSnap.data();
+      const storedRole = data?.role;
+      const resolvedRole: 'owner' | 'admin_main' | 'admin_secondary' | 'committee_admin' | 'member' = isPrimary
+        ? 'owner'
+        : storedRole === 'owner' ||
+          storedRole === 'admin_main' ||
+          storedRole === 'admin_secondary' ||
+          storedRole === 'committee_admin'
+        ? storedRole
+        : 'member';
+      verifiedUserProfileCache.set(uid, { role: resolvedRole, syncedAt: Date.now() });
+      return { role: resolvedRole };
+    }
+
+    // Only create users/{uid} when the document does not exist yet (never overwrite on load)
+    const exactEmail = activeUser.email ? clip(activeUser.email, 254) : `${uid}@committee.local`;
     const payload: Record<string, unknown> = {
       uid,
-      email: clip(fbUser.email || `${uid}@committee.local`, 254),
-      displayName: clip(fbUser.displayName || fbUser.email?.split('@')[0] || 'Committee User', 120),
-      role,
+      email: exactEmail,
+      displayName: clip(activeUser.displayName || activeUser.email?.split('@')[0] || 'Committee User', 120),
+      role: fallbackRole,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
     if (memberCode) {
       payload.memberCode = clip(memberCode, 32);
     }
-    try {
-      await setDoc(doc(db, 'users', uid), payload);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, userPath);
-    }
+    await activeUser.getIdToken(true).catch(() => {});
+    await setDoc(userRef, payload);
 
     if (isPrimary) {
-      const adminPath = `admins/${uid}`;
       try {
         const adminSnap = await getDoc(doc(db, 'admins', uid));
         if (!adminSnap.exists()) {
           await setDoc(doc(db, 'admins', uid), {
             uid,
-            email: clip(fbUser.email || PRIMARY_ADMIN_EMAIL, 254),
-            fullName: clip(fbUser.displayName || 'App Owner / Super Admin', 120),
+            email: clip(activeUser.email || PRIMARY_ADMIN_EMAIL, 254),
+            fullName: clip(activeUser.displayName || 'App Owner / Super Admin', 120),
             role: 'owner',
             slot: 1,
             assignedByUid: uid,
@@ -324,22 +362,24 @@ export async function ensureFirebaseUserProfile(
             updatedAt: serverTimestamp(),
           });
         }
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, adminPath);
+      } catch (adminErr) {
+        if (!silent) {
+          handleFirestoreError(adminErr, OperationType.WRITE, `admins/${uid}`);
+        }
+        console.warn('[ensureFirebaseUserProfile] Non-blocking admins sync skipped:', adminErr);
       }
     }
-    return { role };
-  }
 
-  const data = existingSnap.data();
-  const storedRole = data?.role;
-  if (isPrimary) {
-    return { role: 'owner' };
+    verifiedUserProfileCache.set(uid, { role: fallbackRole, syncedAt: Date.now() });
+    return { role: fallbackRole };
+  } catch (error) {
+    if (!silent) {
+      handleFirestoreError(error, OperationType.WRITE, userPath);
+    }
+    // Graceful non-blocking background fallback: never show a red banner when background profile sync is restricted
+    console.warn(`[ensureFirebaseUserProfile] Non-blocking background sync skipped for ${userPath}:`, error);
+    return { role: fallbackRole };
   }
-  if (storedRole === 'owner' || storedRole === 'admin_main' || storedRole === 'admin_secondary' || storedRole === 'committee_admin') {
-    return { role: storedRole };
-  }
-  return { role: 'member' };
 }
 
 /**
@@ -378,14 +418,10 @@ export async function writeDirectCommitteeAdminToFirestore(
   },
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  let activeFbUser = fbUser || auth.currentUser;
-  if (!activeFbUser) {
-    const ensured = await ensureFirebaseAuthSession({
-      mode: 'anonymous',
-      emitErrorOnFailure: false,
-    });
-    activeFbUser = ensured.user || auth.currentUser;
-  }
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
   if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     throw new Error('[unauthenticated] Firebase Authentication session is not connected (auth.currentUser is null).');
   }
@@ -523,7 +559,11 @@ export async function deleteDirectCommitteeAdminInFirestore(
   adminId: string,
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     throw new Error('[unauthenticated] Firebase Cloud session is not connected.');
   }
   const cleanId = sanitizeId(adminId);
@@ -542,7 +582,7 @@ export async function deleteDirectCommitteeAdminInFirestore(
       }
     }
   }
-  if (isLegacy && fbUser.emailVerified && isPrimaryFirebaseAdmin(fbUser)) {
+  if (isLegacy && activeFbUser.emailVerified && isPrimaryFirebaseAdmin(activeFbUser)) {
     try {
       await deleteDoc(doc(db, 'admins', cleanId));
       deletedAny = true;
@@ -1985,9 +2025,14 @@ export async function registerCommitteeInFirestore(
   committee: CommitteeProfile,
   fbUser: FirebaseUser
 ): Promise<{ synced: boolean; committeeId: string }> {
-  if (!isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     throw new Error('An authenticated Firebase account is required to register committee records in Cloud Firestore.');
   }
+  fbUser = activeFbUser;
 
   const storageCid = getCommitteeStorageId(committee);
   const activeCid = clip(committee.committeeId, 48).toUpperCase();
@@ -2111,9 +2156,14 @@ export async function updateCommitteeProfileInFirestore(
   committee: CommitteeProfile,
   fbUser: FirebaseUser
 ): Promise<boolean> {
-  if (!isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     return false;
   }
+  fbUser = activeFbUser;
 
   const storageCid = getCommitteeStorageId(committee);
   const activeCid = clip(committee.committeeId, 48).toUpperCase();
@@ -2200,11 +2250,10 @@ export async function saveOwnerManualPasswordCredentialToFirestore(
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
   if (!committee || !committee.committeeId) return false;
-  let activeFbUser = fbUser || auth.currentUser;
-  if (!activeFbUser) {
-    const ensured = await ensureFirebaseAuthSession({ mode: 'anonymous', emitErrorOnFailure: false });
-    activeFbUser = ensured.user || auth.currentUser;
-  }
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
   if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     return false;
   }
@@ -2420,13 +2469,21 @@ export function selectPrimaryCommitteeForOwner(
   return sorted[0] || null;
 }
 
-export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): Promise<CommitteeProfile[]> {
-  if (!isFirebaseTenantAuthenticated(fbUser)) return [];
+export async function fetchOwnedCommitteesFromFirestore(
+  fbUser: FirebaseUser,
+  options?: { silent?: boolean }
+): Promise<CommitteeProfile[]> {
+  const silent = options?.silent !== false;
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: false,
+    allowAnonymousFallback: false,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) return [];
   const path = 'committees';
 
   const runQuery = async () => {
     // Pillar 8 Secure List Query: strictly filters by ownerUid == current authenticated user's UID
-    const q = query(collection(db, path), where('ownerUid', '==', fbUser.uid));
+    const q = query(collection(db, path), where('ownerUid', '==', activeFbUser.uid));
     const snap = await getDocs(q);
     const list: CommitteeProfile[] = snap.docs.map((d) => {
       const data = d.data();
@@ -2443,8 +2500,8 @@ export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): P
         ownerUniqueId: String(data.ownerUniqueId || ''),
         ownerName: String(data.ownerName || ''),
         ownerMobile: String(data.ownerMobileMasked || ''),
-        ownerEmail: fbUser.email || null,
-        ownerUid: String(data.ownerUid || fbUser.uid),
+        ownerEmail: activeFbUser.email || null,
+        ownerUid: String(data.ownerUid || activeFbUser.uid),
         isLegacy: false,
         status: 'active',
         createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : '',
@@ -2460,16 +2517,18 @@ export async function fetchOwnedCommitteesFromFirestore(fbUser: FirebaseUser): P
   };
 
   try {
-    // Ensure Firebase ID token is valid before querying (handles 24h wake-up token expiry)
-    await fbUser.getIdToken(false).catch(() => {});
     return await runQuery();
   } catch (firstErr) {
     // Retry once after forcing a fresh ID token (fixes post-24h stale token errors)
     try {
-      await fbUser.getIdToken(true);
+      await activeFbUser.getIdToken(true);
       return await runQuery();
-    } catch {
-      handleFirestoreError(firstErr, OperationType.LIST, path);
+    } catch (retryErr) {
+      if (!silent) {
+        handleFirestoreError(retryErr || firstErr, OperationType.LIST, path);
+      }
+      console.warn('[fetchOwnedCommitteesFromFirestore] Non-blocking background list skipped:', retryErr || firstErr);
+      return [];
     }
   }
 }
@@ -3454,41 +3513,53 @@ export async function writeDirectFundToFirestore(
   fund: Partial<FundSummary> & { id: string },
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     handleFirestoreError(
       new Error('unauthenticated: Firebase Authentication session is required to save Fund records.'),
       OperationType.WRITE,
       `funds/${fund.id}`
     );
   }
+  fbUser = activeFbUser;
   const { cid, isLegacy } = resolveCommitteeScope(committee);
   const id = sanitizeId(fund.id);
 
   if (isLegacy) {
-    await ensureLegacyAdminOrThrow(fbUser);
+    const legacyPayload = {
+      id,
+      code: clip(fund.code || id, 32),
+      nameEn: clip(fund.nameEn || 'Fund', 120),
+      nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
+      nameUr: clip(fund.nameUr || fund.nameEn || 'Fund', 120),
+      scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(String(fund.scope)) ? fund.scope : 'general',
+      isRestricted: Boolean(fund.isRestricted),
+      restrictedRule: clip(fund.restrictedRule || '', 300),
+      description: clip(fund.description || '', 400),
+      isActive: fund.isActive !== false,
+      openingBalance: Number(fund.openingBalance || 0),
+      totalIncome: Math.max(0, Number(fund.totalIncome || 0)),
+      totalExpense: Math.max(0, Number(fund.totalExpense || 0)),
+      transfersIn: Math.max(0, Number(fund.transfersIn || 0)),
+      transfersOut: Math.max(0, Number(fund.transfersOut || 0)),
+      currentBalance: Number(fund.currentBalance ?? fund.openingBalance ?? 0),
+      updatedAt: serverTimestamp(),
+    };
     try {
-      await setDoc(doc(db, 'funds', id), {
-        id,
-        code: clip(fund.code || id, 32),
-        nameEn: clip(fund.nameEn || 'Fund', 120),
-        nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
-        nameUr: clip(fund.nameUr || fund.nameEn || 'Fund', 120),
-        scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(String(fund.scope)) ? fund.scope : 'general',
-        isRestricted: Boolean(fund.isRestricted),
-        restrictedRule: clip(fund.restrictedRule || '', 300),
-        description: clip(fund.description || '', 400),
-        isActive: fund.isActive !== false,
-        openingBalance: Number(fund.openingBalance || 0),
-        totalIncome: Math.max(0, Number(fund.totalIncome || 0)),
-        totalExpense: Math.max(0, Number(fund.totalExpense || 0)),
-        transfersIn: Math.max(0, Number(fund.transfersIn || 0)),
-        transfersOut: Math.max(0, Number(fund.transfersOut || 0)),
-        currentBalance: Number(fund.currentBalance ?? fund.openingBalance ?? 0),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, 'funds', id), legacyPayload);
       return true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `funds/${id}`);
+      // Retry once after forcing a fresh ID token before surfacing error
+      try {
+        await fbUser.getIdToken(true);
+        await setDoc(doc(db, 'funds', id), legacyPayload);
+        return true;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr || error, OperationType.WRITE, `funds/${id}`);
+      }
     }
   }
 
@@ -3510,31 +3581,38 @@ export async function writeDirectFundToFirestore(
   } catch {
     // Keep committee.ownerUid || fbUser.uid fallback
   }
+  const tenantPayload = {
+    id,
+    committeeId: cid,
+    ownerUid: resolvedOwnerUid,
+    code: clip(fund.code || id, 32),
+    nameEn: clip(fund.nameEn || 'Fund', 120),
+    nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
+    nameUr: clip(fund.nameUr || fund.nameEn || 'Fund', 120),
+    scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(String(fund.scope)) ? fund.scope : 'general',
+    isRestricted: Boolean(fund.isRestricted),
+    restrictedRule: clip(fund.restrictedRule || '', 300),
+    description: clip(fund.description || '', 400),
+    isActive: fund.isActive !== false,
+    openingBalance: Number(fund.openingBalance || 0),
+    totalIncome: Math.max(0, Number(fund.totalIncome || 0)),
+    totalExpense: Math.max(0, Number(fund.totalExpense || 0)),
+    transfersIn: Math.max(0, Number(fund.transfersIn || 0)),
+    transfersOut: Math.max(0, Number(fund.transfersOut || 0)),
+    currentBalance: Number(fund.currentBalance ?? fund.openingBalance ?? 0),
+    updatedAt: serverTimestamp(),
+  };
   try {
-    await setDoc(fundDocRef, {
-      id,
-      committeeId: cid,
-      ownerUid: resolvedOwnerUid,
-      code: clip(fund.code || id, 32),
-      nameEn: clip(fund.nameEn || 'Fund', 120),
-      nameHi: clip(fund.nameHi || fund.nameEn || 'Fund', 120),
-      nameUr: clip(fund.nameUr || fund.nameEn || 'Fund', 120),
-      scope: ['masjid', 'madrasa', 'restricted', 'general'].includes(String(fund.scope)) ? fund.scope : 'general',
-      isRestricted: Boolean(fund.isRestricted),
-      restrictedRule: clip(fund.restrictedRule || '', 300),
-      description: clip(fund.description || '', 400),
-      isActive: fund.isActive !== false,
-      openingBalance: Number(fund.openingBalance || 0),
-      totalIncome: Math.max(0, Number(fund.totalIncome || 0)),
-      totalExpense: Math.max(0, Number(fund.totalExpense || 0)),
-      transfersIn: Math.max(0, Number(fund.transfersIn || 0)),
-      transfersOut: Math.max(0, Number(fund.transfersOut || 0)),
-      currentBalance: Number(fund.currentBalance ?? fund.openingBalance ?? 0),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(fundDocRef, tenantPayload);
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, fundPath);
+    try {
+      await fbUser.getIdToken(true);
+      await setDoc(fundDocRef, tenantPayload);
+      return true;
+    } catch (retryErr) {
+      handleFirestoreError(retryErr || error, OperationType.WRITE, fundPath);
+    }
   }
 }
 
@@ -3547,24 +3625,34 @@ export async function deleteDirectFundInFirestore(
   fundId: string,
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     handleFirestoreError(
       new Error('unauthenticated: Firebase Authentication session is required to delete Fund records.'),
       OperationType.DELETE,
       `funds/${fundId}`
     );
   }
+  fbUser = activeFbUser;
   const { cid, isLegacy } = resolveCommitteeScope(committee);
   const id = sanitizeId(fundId);
   if (!id) return false;
 
   if (isLegacy) {
-    await ensureLegacyAdminOrThrow(fbUser);
     try {
       await deleteDoc(doc(db, 'funds', id));
       return true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `funds/${id}`);
+      try {
+        await fbUser.getIdToken(true);
+        await deleteDoc(doc(db, 'funds', id));
+        return true;
+      } catch (retryErr) {
+        handleFirestoreError(retryErr || error, OperationType.DELETE, `funds/${id}`);
+      }
     }
   }
   if (!isValidCommitteeIdFormat(cid)) {
@@ -3575,7 +3663,13 @@ export async function deleteDirectFundInFirestore(
     await deleteDoc(doc(db, 'committees', cid, 'funds', id));
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, fundPath);
+    try {
+      await fbUser.getIdToken(true);
+      await deleteDoc(doc(db, 'committees', cid, 'funds', id));
+      return true;
+    } catch (retryErr) {
+      handleFirestoreError(retryErr || error, OperationType.DELETE, fundPath);
+    }
   }
 }
 
@@ -3587,13 +3681,18 @@ export async function writeDirectMemberToFirestore(
   member: Partial<MemberSummary> & { id: string },
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     handleFirestoreError(
       new Error('unauthenticated: Firebase Authentication session is required to save Member records.'),
       OperationType.WRITE,
       `members/${member.id}`
     );
   }
+  fbUser = activeFbUser;
   const { cid, isLegacy } = resolveCommitteeScope(committee);
   const id = sanitizeId(member.id);
   const joiningDate =
@@ -3858,13 +3957,18 @@ export async function writeDirectTransactionToFirestore(
   txn: Partial<TransactionRecord> & { id: string },
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     handleFirestoreError(
       new Error('unauthenticated: Firebase Authentication session is required to save Transaction records.'),
       OperationType.WRITE,
       `transactions/${txn.id}`
     );
   }
+  fbUser = activeFbUser;
   const { cid, isLegacy } = resolveCommitteeScope(committee);
   const id = sanitizeId(txn.id);
   const tDate =
@@ -4014,13 +4118,18 @@ export async function deleteDirectTransactionInFirestore(
   txnId: string,
   fbUser: FirebaseUser | null = auth.currentUser
 ): Promise<boolean> {
-  if (!fbUser || !isFirebaseTenantAuthenticated(fbUser)) {
+  const activeFbUser = await ensureFreshFirebaseAuthForWrite(fbUser, {
+    forceRefreshToken: true,
+    allowAnonymousFallback: true,
+  });
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
     handleFirestoreError(
       new Error('unauthenticated: Firebase Authentication session is required to delete Transaction records.'),
       OperationType.DELETE,
       `transactions/${txnId}`
     );
   }
+  fbUser = activeFbUser;
   const { cid, isLegacy } = resolveCommitteeScope(committee);
   const id = sanitizeId(txnId);
 

@@ -1309,7 +1309,13 @@ service cloud.firestore {
         && (
           (
             isOwner(userId)
-            && incoming().email == request.auth.token.email
+            && (
+              ('email' in request.auth.token && incoming().email == request.auth.token.email)
+              || (
+                request.auth.token.firebase.sign_in_provider == 'anonymous'
+                && incoming().email == (userId + '@committee.local')
+              )
+            )
             && (incoming().role == 'member' || (isOwnerAccount() && incoming().role in ['owner', 'admin_main']))
           )
           || (

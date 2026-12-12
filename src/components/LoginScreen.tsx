@@ -220,6 +220,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         email: recoverEmailInput.includes('@') ? recoverEmailInput.trim() : undefined,
       });
       if (!fbAuth?.user) {
+        if (fbAuth?.errorCode === 'auth/network-request-failed') {
+          setRecoverError(
+            'Firebase Network Error: इंटरनेट कनेक्शन या Firebase नेटवर्क की समस्या है। कृपया इंटरनेट जांचें और पुनः प्रयास करें।'
+          );
+          return;
+        }
         setRecoverError(
           'Firebase Email/Password सत्यापन नहीं हो सका। कृपया सही Email/Password जांचें या ऊपर दिए गए "Recover via Google Account" बटन का उपयोग करें।'
         );
@@ -300,27 +306,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setInfoMsg('');
 
     const cleanCommitteeId = committeeIdInput.trim().toUpperCase();
-    if (!cleanCommitteeId && loginType !== 'owner') {
-      setError('Committee ID अनिवार्य है। कृपया अपनी Committee ID, User ID और Password तीनों दर्ज करें।');
+    // Committee ID is strictly mandatory for ALL login types (Owner, Admin, and Member)
+    if (!cleanCommitteeId) {
+      setError('Committee ID अनिवार्य है। कृपया अपनी सही Committee ID दर्ज करें। (Committee ID is required.)');
       return;
     }
-    if (!username.trim() || !password) {
+    if (!username.trim()) {
       setError(
         loginType === 'owner'
-          ? 'Owner ID / Email और Password अनिवार्य हैं।'
-          : 'Committee ID, User ID और Password तीनों अनिवार्य हैं।'
+          ? 'Owner ID / Email अनिवार्य है। कृपया अपनी पंजीकृत Owner ID या Email दर्ज करें।'
+          : 'User ID अनिवार्य है। कृपया अपनी सही User ID दर्ज करें।'
       );
+      return;
+    }
+    if (!password) {
+      setError('Password अनिवार्य है। कृपया अपना Password दर्ज करें।');
       return;
     }
 
     setLoading(true);
+    let firebaseAuthNetworkError = false;
     try {
       let optionalFbToken: string | undefined;
       let committeeBootstrap: Record<string, any> | undefined;
 
-      // For Owner login (especially after Render sleep or when Committee ID is left blank),
-      // verify against Firebase Auth & fetch their Firestore committee metadata automatically so
-      // local server memory resets NEVER reject valid Owner credentials.
+      // For Owner login, optionally verify against Firebase Auth & fetch Firestore metadata
+      // ONLY for the exact entered cleanCommitteeId (strict cross-committee isolation!).
       if (loginType === 'owner') {
         let fbUser = auth.currentUser;
         if (
@@ -333,9 +344,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               loginId: username.trim(),
               password,
               email: username.includes('@') ? username.trim() : undefined,
-            }).catch(() => null),
+            }).catch((authErr: any) => {
+              console.error('[Auth/Firebase] Owner sign-in helper error', {
+                code: String(authErr?.code || 'auth/unknown'),
+              });
+              return { user: null, idToken: null, errorCode: String(authErr?.code || 'auth/unknown') };
+            }),
             new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
           ]);
+          if (fbAuth?.errorCode === 'auth/network-request-failed') {
+            firebaseAuthNetworkError = true;
+          }
           if (fbAuth?.user) {
             fbUser = fbAuth.user;
             optionalFbToken = fbAuth.idToken || undefined;
@@ -347,39 +366,52 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           if (!optionalFbToken) {
             try {
               optionalFbToken = await fbUser.getIdToken(false);
-            } catch {
+            } catch (tokErr: any) {
+              console.warn('[Auth/Firebase] Failed to refresh ID token during Owner login', {
+                code: String(tokErr?.code || 'auth/token-failed'),
+              });
               optionalFbToken = undefined;
             }
           }
+          const matchesRequestedCommittee = (meta: { committeeId?: string; storageCommitteeId?: string } | null | undefined) => {
+            if (!meta) return false;
+            const active = String(meta.committeeId || '').trim().toUpperCase();
+            const storage = String(meta.storageCommitteeId || '').trim().toUpperCase();
+            return active === cleanCommitteeId || storage === cleanCommitteeId;
+          };
           const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
-          if (cachedMeta) {
+          if (cachedMeta && matchesRequestedCommittee(cachedMeta)) {
             committeeBootstrap = cachedMeta as Record<string, any>;
           }
           try {
             const ownedCommittees = await Promise.race([
-              fetchOwnedCommitteesFromFirestore(fbUser),
+              fetchOwnedCommitteesFromFirestore(fbUser, { silent: true }),
               new Promise<never[]>((resolve) => window.setTimeout(() => resolve([]), 4500)),
             ]);
-            const picked = selectPrimaryCommitteeForOwner(
-              ownedCommittees,
-              cleanCommitteeId || cachedMeta?.committeeId
-            );
-            if (picked) {
-              committeeBootstrap = picked as Record<string, any>;
+            const exactPicked = ownedCommittees.find((c) => matchesRequestedCommittee(c));
+            if (exactPicked) {
+              committeeBootstrap = exactPicked as Record<string, any>;
             }
-          } catch {
-            // Fall back cleanly to cachedMeta / server-side Firestore REST recovery
+          } catch (fsErr: any) {
+            console.error('[Auth/Firestore] Committee metadata lookup failed during Owner login', {
+              committeeId: cleanCommitteeId,
+              code: String(fsErr?.code || 'firestore/error'),
+            });
           }
         }
       } else {
         // For Admin & Member logins: if signing in with an email address (or existing Firebase session),
-        // also obtain a verified Firebase ID token and Firestore committee access metadata so Render
-        // cold-start/sleep NEVER rejects valid Admin/Member credentials.
+        // also obtain a verified Firebase ID token and Firestore committee access metadata strictly for cleanCommitteeId.
         let fbUser = auth.currentUser;
         const trimmedUser = username.trim();
         if (trimmedUser.includes('@') && (!fbUser || fbUser.email?.toLowerCase() !== trimmedUser.toLowerCase())) {
           const fbAuth = await Promise.race([
-            trySignInFirebaseEmailPassword(trimmedUser, password).catch(() => null),
+            trySignInFirebaseEmailPassword(trimmedUser, password).catch((authErr: any) => {
+              const code = String(authErr?.code || 'auth/unknown');
+              if (code === 'auth/network-request-failed') firebaseAuthNetworkError = true;
+              console.warn('[Auth/Firebase] Admin/Member Firebase sign-in attempt failed', { code });
+              return null;
+            }),
             new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
           ]);
           if (fbAuth?.user) {
@@ -395,18 +427,22 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               optionalFbToken = undefined;
             }
           }
-          if (cleanCommitteeId) {
-            try {
-              const accessLookup = await Promise.race([
-                lookupCommitteeAccessFromFirestore(cleanCommitteeId, fbUser).catch(() => null),
-                new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4000)),
-              ]);
-              if (accessLookup?.committeeBootstrap) {
-                committeeBootstrap = accessLookup.committeeBootstrap as Record<string, any>;
-              }
-            } catch {
-              // Server-side Firestore REST check will also recover if needed
+          try {
+            const accessLookup = await Promise.race([
+              lookupCommitteeAccessFromFirestore(cleanCommitteeId, fbUser).catch((fsErr: any) => {
+                console.warn('[Auth/Firestore] Committee access lookup failed', {
+                  committeeId: cleanCommitteeId,
+                  code: String(fsErr?.code || 'firestore/error'),
+                });
+                return null;
+              }),
+              new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4000)),
+            ]);
+            if (accessLookup?.committeeBootstrap) {
+              committeeBootstrap = accessLookup.committeeBootstrap as Record<string, any>;
             }
+          } catch {
+            // Server-side Firestore REST check will also recover if needed
           }
         }
       }
@@ -424,7 +460,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           username: username.trim(),
           password,
           loginType,
-          committeeId: cleanCommitteeId || undefined,
+          committeeId: cleanCommitteeId,
           firebaseIdToken: optionalFbToken,
           committeeBootstrap,
           otpCode: requiresTwoFactor ? otpCode : undefined,
@@ -471,7 +507,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         onLoginSuccess(res.user, res.committee);
       }
     } catch (err: any) {
-      setError(err?.message || 'Sign in failed.');
+      const status = typeof err?.status === 'number' ? err.status : 0;
+      const errMsg = String(err?.message || '').trim();
+      console.error('[Auth] Login failed', {
+        committeeId: cleanCommitteeId,
+        loginType,
+        status,
+        firebaseAuthNetworkError,
+      });
+      if (!errMsg || /failed to fetch|networkerror|load failed/i.test(errMsg)) {
+        setError(
+          'नेटवर्क एरर: सर्वर या Firebase से कनेक्शन नहीं हो पा रहा है। कृपया इंटरनेट जांचें और पुनः प्रयास करें। (Network error while signing in.)'
+        );
+      } else {
+        setError(errMsg);
+      }
     } finally {
       setLoading(false);
     }
@@ -496,14 +546,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const fbUser = await signInWithGoogle();
       const idToken = await fbUser.getIdToken(true);
-      await ensureFirebaseUserProfile(fbUser).catch(() => {});
+      await ensureFirebaseUserProfile(fbUser, undefined, { silent: true }).catch(() => {});
       const cachedMeta = getLastCommitteeMetaForUid(fbUser.uid);
       const manualCid = committeeIdInput.trim() ? committeeIdInput.trim().toUpperCase() : '';
       const preferredCid = manualCid || cachedMeta?.committeeId;
       let discoveryFailed = false;
       let selectedBootstrap: CommitteeProfile | undefined = cachedMeta || undefined;
       try {
-        const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser);
+        const ownedCommittees = await fetchOwnedCommitteesFromFirestore(fbUser, { silent: true });
         const picked = selectPrimaryCommitteeForOwner(ownedCommittees, preferredCid);
         if (picked) {
           selectedBootstrap = picked;
@@ -599,7 +649,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setGoogleLoading(true);
     try {
       const fbUser = await signInWithGoogle();
-      await ensureFirebaseUserProfile(fbUser);
+      await ensureFirebaseUserProfile(fbUser, undefined, { silent: true }).catch(() => {});
       const idToken = await fbUser.getIdToken(true);
       const res = await apiRequest<{
         ok: boolean;
@@ -1106,21 +1156,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   <div>
                     <div className="flex items-center justify-between gap-2 mb-1.5 flex-wrap">
                       <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300">
-                        {loginType === 'owner' ? (
-                          <>
-                            Committee ID{' '}
-                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                              (Optional — ऑटो-खोज / Auto-detect)
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            Committee ID *{' '}
-                            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                              (अनिवार्य / Required)
-                            </span>
-                          </>
-                        )}
+                        Committee ID *{' '}
+                        <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                          (अनिवार्य / Required)
+                        </span>
                       </label>
                       <button
                         type="button"
@@ -1140,14 +1179,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     </div>
                     <input
                       type="text"
-                      required={loginType !== 'owner'}
+                      required
                       value={committeeIdInput}
                       onChange={(e) => setCommitteeIdInput(e.target.value.replace(/\s+/g, '').toUpperCase())}
-                      placeholder={
-                        loginType === 'owner'
-                          ? 'Optional — e.g. SGN or CMT-SGN-0001 (or leave blank)'
-                          : 'e.g. SGNCR, RAGDIIH, or CMT-SGN-0001'
-                      }
+                      placeholder="e.g. SGNCR, AMANAT01, or CMT-SGN-0001"
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-data uppercase focus:outline-none focus:ring-2 focus:ring-[#0B4F32]"
                     />
                   </div>

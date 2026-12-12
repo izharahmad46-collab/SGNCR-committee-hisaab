@@ -35,52 +35,32 @@ import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from 'fire
 import { FIREBASE_APP_CONFIG as firebaseConfig } from './firebaseConfig';
 
 const app = initializeApp(firebaseConfig);
-const configuredFirestoreDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
-const isDefaultFirestoreDb = !configuredFirestoreDatabaseId || configuredFirestoreDatabaseId === '(default)';
+// Strictly connect to the '(default)' Firestore database (never pass a custom databaseId).
+const configuredFirestoreDatabaseId = '(default)';
 
 // Enable Firestore Offline Persistence (IndexedDB persistentLocalCache + multi-tab sync)
 // so data stays saved locally during temporary internet drops and syncs automatically to Cloud Firestore.
 function initPersistentFirestore(): { db: Firestore; offlinePersistenceEnabled: boolean } {
   try {
-    const instance = isDefaultFirestoreDb
-      ? initializeFirestore(app, {
-          localCache: persistentLocalCache({
-            tabManager: persistentMultipleTabManager(),
-          }),
-        })
-      : initializeFirestore(
-          app,
-          {
-            localCache: persistentLocalCache({
-              tabManager: persistentMultipleTabManager(),
-            }),
-          },
-          configuredFirestoreDatabaseId
-        );
+    const instance = initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+      }),
+    });
     return { db: instance, offlinePersistenceEnabled: true };
   } catch {
     try {
-      const singleTabInstance = isDefaultFirestoreDb
-        ? initializeFirestore(app, {
-            localCache: persistentLocalCache(),
-          })
-        : initializeFirestore(
-            app,
-            {
-              localCache: persistentLocalCache(),
-            },
-            configuredFirestoreDatabaseId
-          );
+      const singleTabInstance = initializeFirestore(app, {
+        localCache: persistentLocalCache(),
+      });
       return { db: singleTabInstance, offlinePersistenceEnabled: true };
     } catch {
       try {
-        const memInstance = isDefaultFirestoreDb
-          ? initializeFirestore(app, { localCache: memoryLocalCache() })
-          : initializeFirestore(app, { localCache: memoryLocalCache() }, configuredFirestoreDatabaseId);
+        const memInstance = initializeFirestore(app, { localCache: memoryLocalCache() });
         return { db: memInstance, offlinePersistenceEnabled: false };
       } catch {
         return {
-          db: isDefaultFirestoreDb ? getFirestore(app) : getFirestore(app, configuredFirestoreDatabaseId),
+          db: getFirestore(app),
           offlinePersistenceEnabled: false,
         };
       }
@@ -558,15 +538,22 @@ export async function tryRegisterOwnerFirebaseEmailPassword(params: {
   }
 }
 
+export interface TrySignInOwnerResult {
+  user: FirebaseUser | null;
+  idToken: string | null;
+  errorCode?: string;
+}
+
 /**
  * Optionally signs an existing Owner into Firebase Authentication using their
  * Owner ID / email + password so browserLocalPersistence keeps them signed in.
+ * Logs sanitized Firebase Auth error codes only (NEVER logs passwords or tokens).
  */
 export async function trySignInOwnerFirebaseEmailPassword(params: {
   loginId: string;
   password: string;
   email?: string;
-}): Promise<{ user: FirebaseUser; idToken: string } | null> {
+}): Promise<TrySignInOwnerResult> {
   const candidates: string[] = [];
   const primaryEmail = buildOwnerAuthEmail(params.loginId, params.email);
   if (primaryEmail) candidates.push(primaryEmail);
@@ -575,16 +562,24 @@ export async function trySignInOwnerFirebaseEmailPassword(params: {
     if (synthetic && !candidates.includes(synthetic)) candidates.push(synthetic);
   }
   await firebasePersistenceReady;
+  let lastErrorCode: string | undefined;
   for (const authEmail of candidates) {
     try {
       const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
       const idToken = await cred.user.getIdToken(true);
       return { user: cred.user, idToken };
-    } catch {
-      // Try next candidate email
+    } catch (err: any) {
+      const code = String(err?.code || extractFirebaseErrorCode(err) || 'auth/unknown');
+      lastErrorCode = code;
+      if (code === 'auth/network-request-failed' || code === 'auth/too-many-requests' || code === 'auth/internal-error') {
+        console.error('[Auth/Firebase] Owner Firebase Auth request failed', { code });
+        break;
+      }
+      // For expected credential/user-not-found mismatches when testing candidate login emails, log sanitized diagnostic only
+      console.warn('[Auth/Firebase] Owner Email/Password sign-in did not match candidate', { code });
     }
   }
-  return null;
+  return { user: null, idToken: null, errorCode: lastErrorCode };
 }
 
 export interface LinkOwnerFirebasePasswordResult {
@@ -876,6 +871,58 @@ export async function ensureFirebaseAuthSession(params: {
       errorCode,
       errorMessage,
     };
+  }
+}
+
+const lastTokenRefreshAtByUid = new Map<string, number>();
+const TOKEN_REFRESH_TTL_MS = 4 * 60 * 1000;
+
+/**
+ * Verifies an active, token-fresh Firebase Auth session BEFORE any Firestore write
+ * (`setDoc`, `updateDoc`, `deleteDoc`, `batch.commit`).
+ * - If `auth.currentUser` is null, falls back to `signInAnonymously(auth)` (unless disabled).
+ * - If the token is stale or `forceRefreshToken` is true, calls `getIdToken(true)` before writing.
+ */
+export async function ensureFreshFirebaseAuthForWrite(
+  preferredUser?: FirebaseUser | null,
+  options?: { forceRefreshToken?: boolean; allowAnonymousFallback?: boolean }
+): Promise<FirebaseUser | null> {
+  await firebasePersistenceReady;
+  let activeUser: FirebaseUser | null = auth.currentUser || preferredUser || null;
+
+  if (!activeUser && options?.allowAnonymousFallback !== false) {
+    try {
+      const anonCred = await signInAnonymously(auth);
+      activeUser = anonCred.user;
+    } catch {
+      return null;
+    }
+  }
+  if (!activeUser) return null;
+
+  const now = Date.now();
+  const lastRefreshed = lastTokenRefreshAtByUid.get(activeUser.uid) || 0;
+  const shouldForceRefresh = Boolean(options?.forceRefreshToken) || now - lastRefreshed > TOKEN_REFRESH_TTL_MS;
+
+  try {
+    await activeUser.getIdToken(shouldForceRefresh);
+    if (shouldForceRefresh) {
+      lastTokenRefreshAtByUid.set(activeUser.uid, now);
+    }
+    return activeUser;
+  } catch {
+    // Token refresh failed (e.g. expired/revoked anonymous session) -> recover via Anonymous Auth if allowed
+    if (options?.allowAnonymousFallback !== false) {
+      try {
+        const anonCred = await signInAnonymously(auth);
+        await anonCred.user.getIdToken(true);
+        lastTokenRefreshAtByUid.set(anonCred.user.uid, Date.now());
+        return anonCred.user;
+      } catch {
+        return activeUser;
+      }
+    }
+    return activeUser;
   }
 }
 

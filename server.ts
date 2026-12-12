@@ -395,7 +395,7 @@ async function verifyFirebaseIdToken(
 function getFirebaseServerConfig(): { apiKey: string; projectId: string; databaseId: string } | null {
   const apiKey = String(FIREBASE_APP_CONFIG.apiKey || '').trim();
   const projectId = String(FIREBASE_APP_CONFIG.projectId || '').trim();
-  const databaseId = String(FIREBASE_APP_CONFIG.firestoreDatabaseId || '(default)').trim() || '(default)';
+  const databaseId = '(default)';
   if (!apiKey || !projectId) return null;
   return { apiKey, projectId, databaseId };
 }
@@ -427,12 +427,28 @@ function decodeFirestoreRestFields(fields: Record<string, any> | undefined): Rec
   return out;
 }
 
-async function fetchFirestoreDocRest(
+type FirestoreRestErrorType = 'ok' | 'not_found' | 'permission_denied' | 'network' | 'other';
+
+interface FirestoreRestDocResult {
+  data: Record<string, any> | null;
+  status: number;
+  errorType: FirestoreRestErrorType;
+  errorMessage?: string;
+}
+
+async function fetchFirestoreDocRestDetailed(
   docPath: string,
   idToken?: string
-): Promise<Record<string, any> | null> {
+): Promise<FirestoreRestDocResult> {
   const cfg = getFirebaseServerConfig();
-  if (!cfg) return null;
+  if (!cfg) {
+    return {
+      data: null,
+      status: 0,
+      errorType: 'other',
+      errorMessage: 'Firebase server configuration is missing.',
+    };
+  }
   const cleanPath = docPath
     .split('/')
     .filter(Boolean)
@@ -446,33 +462,121 @@ async function fetchFirestoreDocRest(
     if (idToken) headers.Authorization = `Bearer ${idToken}`;
     const res = await fetch(url, { method: 'GET', headers, signal: controller.signal });
     clearTimeout(timer);
-    if (!res.ok) return null;
+
+    if (res.status === 404) {
+      return { data: null, status: 404, errorType: 'not_found' };
+    }
+    if (res.status === 401 || res.status === 403) {
+      let apiMsg = 'Firestore permission denied.';
+      try {
+        const errBody = (await res.json()) as any;
+        if (errBody?.error?.message) apiMsg = String(errBody.error.message).slice(0, 220);
+      } catch {
+        // Ignore parse error
+      }
+      console.error('[Auth/Firestore] Permission denied while reading document', {
+        path: docPath,
+        status: res.status,
+        hasAuthToken: Boolean(idToken),
+        message: apiMsg,
+      });
+      return { data: null, status: res.status, errorType: 'permission_denied', errorMessage: apiMsg };
+    }
+    if (!res.ok) {
+      const errorType: FirestoreRestErrorType = res.status >= 500 || res.status === 429 ? 'network' : 'other';
+      console.error('[Auth/Firestore] Firestore REST read failed', {
+        path: docPath,
+        status: res.status,
+        errorType,
+      });
+      return {
+        data: null,
+        status: res.status,
+        errorType,
+        errorMessage: `Firestore request failed with HTTP ${res.status}.`,
+      };
+    }
     const json = (await res.json()) as any;
-    if (!json || typeof json !== 'object' || !json.fields) return null;
-    return decodeFirestoreRestFields(json.fields);
-  } catch {
-    return null;
+    if (!json || typeof json !== 'object' || !json.fields) {
+      return { data: null, status: res.status, errorType: 'not_found' };
+    }
+    return { data: decodeFirestoreRestFields(json.fields), status: res.status, errorType: 'ok' };
+  } catch (err: any) {
+    const code = String(err?.name || err?.code || 'NETWORK_ERROR');
+    console.error('[Auth/Firestore] Network error while reaching Firestore', {
+      path: docPath,
+      code,
+    });
+    return {
+      data: null,
+      status: 0,
+      errorType: 'network',
+      errorMessage: 'Unable to reach Firebase Firestore over the network.',
+    };
   }
 }
 
-async function fetchCommitteeIdReservationFromFirestoreRest(committeeId: string): Promise<{
+async function fetchFirestoreDocRest(
+  docPath: string,
+  idToken?: string
+): Promise<Record<string, any> | null> {
+  const result = await fetchFirestoreDocRestDetailed(docPath, idToken);
+  return result.data;
+}
+
+async function fetchCommitteeIdReservationDetailedFromFirestoreRest(
+  committeeId: string,
+  idToken?: string
+): Promise<{
+  reservation: {
+    committeeId: string;
+    storageCommitteeId: string;
+    ownerUid: string;
+    status: 'active' | 'retired';
+  } | null;
+  errorType: FirestoreRestErrorType;
+  status: number;
+  errorMessage?: string;
+}> {
+  const clean = normalizeCommitteeId(committeeId);
+  if (!isValidCommitteeId(clean)) {
+    return { reservation: null, errorType: 'other', status: 400 };
+  }
+  const result = await fetchFirestoreDocRestDetailed(`committee_id_registry/${clean}`, idToken);
+  if (!result.data) {
+    return {
+      reservation: null,
+      errorType: result.errorType,
+      status: result.status,
+      errorMessage: result.errorMessage,
+    };
+  }
+  const doc = result.data;
+  const status = doc.status === 'retired' ? 'retired' : 'active';
+  const storageCommitteeId = normalizeCommitteeId(String(doc.storageCommitteeId || doc.committeeId || clean));
+  return {
+    reservation: {
+      committeeId: normalizeCommitteeId(String(doc.committeeId || clean)),
+      storageCommitteeId: isValidCommitteeId(storageCommitteeId) ? storageCommitteeId : clean,
+      ownerUid: String(doc.ownerUid || '').trim(),
+      status,
+    },
+    errorType: 'ok',
+    status: result.status,
+  };
+}
+
+async function fetchCommitteeIdReservationFromFirestoreRest(
+  committeeId: string,
+  idToken?: string
+): Promise<{
   committeeId: string;
   storageCommitteeId: string;
   ownerUid: string;
   status: 'active' | 'retired';
 } | null> {
-  const clean = normalizeCommitteeId(committeeId);
-  if (!isValidCommitteeId(clean)) return null;
-  const doc = await fetchFirestoreDocRest(`committee_id_registry/${clean}`);
-  if (!doc) return null;
-  const status = doc.status === 'retired' ? 'retired' : 'active';
-  const storageCommitteeId = normalizeCommitteeId(String(doc.storageCommitteeId || doc.committeeId || clean));
-  return {
-    committeeId: normalizeCommitteeId(String(doc.committeeId || clean)),
-    storageCommitteeId: isValidCommitteeId(storageCommitteeId) ? storageCommitteeId : clean,
-    ownerUid: String(doc.ownerUid || '').trim(),
-    status,
-  };
+  const detailed = await fetchCommitteeIdReservationDetailedFromFirestoreRest(committeeId, idToken);
+  return detailed.reservation;
 }
 
 async function fetchOwnedCommitteesFromFirestoreRest(
@@ -1608,7 +1712,7 @@ app.post('/api/committees/:committeeId/owners', requireAuth, (_req, res) => {
   });
 });
 
-// ---------- AUTHENTICATION (MULTI-COMMITTEE + RENDER COLD-START CLOUD RECOVERY + OPTIONAL OWNER COMMITTEE ID) ----------
+// ---------- AUTHENTICATION (MULTI-COMMITTEE + MANDATORY COMMITTEE ID + CLEAR ERROR SEPARATION) ----------
 app.post('/api/auth/login', async (req, res) => {
   const {
     username,
@@ -1621,35 +1725,44 @@ app.post('/api/auth/login', async (req, res) => {
     committeeBootstrap,
   } = req.body || {};
   const rawId = String(username || memberId || '').trim();
-  let requestedCommitteeId = normalizeCommitteeId(String(requestedCommitteeIdRaw || ''));
+  const requestedCommitteeId = normalizeCommitteeId(String(requestedCommitteeIdRaw || ''));
   const isOwnerLoginMode = loginType === 'owner';
+  const trimmedFbToken = typeof firebaseIdToken === 'string' ? firebaseIdToken.trim() : '';
 
-  if (!rawId || !password) {
+  // 1. Committee ID is strictly MANDATORY for ALL login types (Owner, Admin, and Member)
+  if (!requestedCommitteeId) {
     res.status(400).json({
-      error: isOwnerLoginMode
-        ? 'Owner ID / Email और Password अनिवार्य हैं।'
-        : 'Committee ID, User ID और Password तीनों अनिवार्य हैं।',
-    });
-    return;
-  }
-
-  // Committee ID is strictly required for Admin & Member logins, and OPTIONAL for Owner login (auto-detected)
-  if (!requestedCommitteeId && !isOwnerLoginMode) {
-    res.status(400).json({
-      error: 'Committee ID अनिवार्य है। कृपया Committee ID, User ID और Password तीनों दर्ज करें।',
+      error: 'Committee ID अनिवार्य है। कृपया अपनी सही Committee ID दर्ज करें। (Committee ID is required for all logins.)',
       code: 'COMMITTEE_ID_REQUIRED',
     });
     return;
   }
-  if (requestedCommitteeId && !isValidCommitteeId(requestedCommitteeId)) {
+  if (!isValidCommitteeId(requestedCommitteeId)) {
     res.status(400).json({
-      error: 'अमान्य Committee ID फॉर्मेट। कृपया सही Committee ID दर्ज करें (जैसे SGNCR, AMANAT01 या CMT-SGN-0001)।',
+      error:
+        'गलत Committee ID फॉर्मेट। कृपया अपनी सही Custom Committee ID दर्ज करें (जैसे SGNCR, AMANAT01 या CMT-SGN-0001)। (Invalid Committee ID format.)',
       code: 'INVALID_COMMITTEE_ID',
     });
     return;
   }
+  if (!rawId) {
+    res.status(400).json({
+      error: isOwnerLoginMode
+        ? 'Owner ID / Email अनिवार्य है। कृपया अपनी पंजीकृत Owner ID या Email दर्ज करें। (Owner ID / Email is required.)'
+        : 'User ID अनिवार्य है। कृपया अपनी सही User ID दर्ज करें। (User ID is required.)',
+      code: 'USER_ID_REQUIRED',
+    });
+    return;
+  }
+  if (!password) {
+    res.status(400).json({
+      error: 'Password अनिवार्य है। कृपया अपना Password दर्ज करें। (Password is required.)',
+      code: 'PASSWORD_REQUIRED',
+    });
+    return;
+  }
 
-  // Verify optional Firebase ID token once if supplied by client (used for Render cold-start recovery & Owner auto-detection)
+  // Verify optional Firebase ID token once if supplied by client (used for Render cold-start recovery & Auth sync)
   let verifiedFirebase: {
     localId: string;
     email: string;
@@ -1657,180 +1770,142 @@ app.post('/api/auth/login', async (req, res) => {
     displayName: string;
     isPasswordProvider: boolean;
   } | null = null;
-  if (typeof firebaseIdToken === 'string' && firebaseIdToken.trim().length > 0) {
+  if (trimmedFbToken.length > 0) {
     try {
-      verifiedFirebase = await verifyFirebaseIdToken(firebaseIdToken.trim(), {
+      verifiedFirebase = await verifyFirebaseIdToken(trimmedFbToken, {
         allowPasswordProvider: true,
         allowAnonymous: true,
       });
-    } catch {
+    } catch (verifyErr: any) {
+      console.warn('[Auth] Firebase ID token verification skipped/failed', {
+        committeeId: requestedCommitteeId,
+        loginType: String(loginType || 'unknown'),
+        reason: String(verifyErr?.message || 'token_verify_failed').slice(0, 120),
+      });
       verifiedFirebase = null;
     }
   }
 
-  let targetCommittee: CommitteeRegistryRecord | null = null;
+  // 2. Strict Committee ID Verification (EXACT match only — never fuzzy, never cross-committee!)
+  let targetCommittee: CommitteeRegistryRecord | null = isOwnerLoginMode
+    ? resolveCommitteeForOwnerLogin(requestedCommitteeId)
+    : getCommitteeById(requestedCommitteeId);
 
   let verifiedCloudMemberAccess: Awaited<ReturnType<typeof verifyFirestoreMemberOrAdminAccessRest>> = null;
+  let firestoreFailureType: 'network' | 'permission_denied' | null = null;
 
-  // CASE A: Owner left Committee ID blank -> auto-detect from local registry OR Firebase Cloud Firestore
-  if (!requestedCommitteeId && isOwnerLoginMode) {
-    targetCommittee =
-      getCommitteeByOwnerUniqueId(rawId) ||
-      getCommitteeByOwnerEmail(rawId) ||
-      (rawId.toLowerCase() === PRIMARY_OWNER_EMAIL
-        ? getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID)
-        : null) ||
-      (verifiedFirebase ? getCommitteeByOwnerUid(verifiedFirebase.localId) || getCommitteeByOwnerEmail(verifiedFirebase.email) : null);
+  // Render Cold-Start Cloud Recovery when local SQLite does not yet have this exact Committee ID
+  if (!targetCommittee) {
+    const localReservation = getCommitteeIdReservation(requestedCommitteeId);
+    if (localReservation && localReservation.status === 'retired') {
+      res.status(403).json({
+        error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें। (This Committee ID has been retired.)',
+        code: 'COMMITTEE_ID_RETIRED',
+      });
+      return;
+    }
 
-    if (!targetCommittee) {
-      const candidateIds = findLoginCommitteeIds(rawId);
-      for (const cid of candidateIds) {
-        const c = getCommitteeById(cid);
-        if (c) {
-          targetCommittee = c;
-          break;
+    // Check Firestore committee_id_registry/{committeeId} via REST (preserving real network/permission errors)
+    const cloudResDetail = await fetchCommitteeIdReservationDetailedFromFirestoreRest(
+      requestedCommitteeId,
+      trimmedFbToken || undefined
+    );
+    const cloudRes = cloudResDetail.reservation;
+    if (cloudResDetail.errorType === 'network') {
+      firestoreFailureType = 'network';
+    } else if (cloudResDetail.errorType === 'permission_denied' && Boolean(trimmedFbToken)) {
+      // Only treat Firestore 403 as a blocking permission error when an authenticated token was sent;
+      // unauthenticated cloud registry lookups may legitimately be blocked when Firestore rules require login.
+      firestoreFailureType = 'permission_denied';
+    }
+
+    if (cloudRes && cloudRes.status === 'retired') {
+      res.status(403).json({
+        error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें। (This Committee ID has been retired.)',
+        code: 'COMMITTEE_ID_RETIRED',
+      });
+      return;
+    }
+
+    // If this active custom ID (e.g. SGNCR) belongs to the legacy committee (CMT-SGN-0001), restore its exact alias!
+    if (cloudRes && cloudRes.status === 'active' && cloudRes.storageCommitteeId === LEGACY_COMMITTEE_ID) {
+      const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
+      if (legacyRec) {
+        if (legacyRec.committeeId !== requestedCommitteeId && CUSTOM_COMMITTEE_ID_REGEX.test(requestedCommitteeId)) {
+          try {
+            targetCommittee = renameCommitteeIdInRegistry({
+              currentCommitteeId: legacyRec.committeeId,
+              newCommitteeId: requestedCommitteeId,
+              ownerUid: cloudRes.ownerUid || legacyRec.ownerUid || undefined,
+            }).committee;
+          } catch {
+            targetCommittee = getCommitteeById(requestedCommitteeId) || legacyRec;
+          }
+        } else {
+          targetCommittee = legacyRec;
         }
       }
     }
 
-    // If still missing (e.g., Render free server woke up from sleep), recover directly from Firebase Cloud Firestore!
+    // If still missing and client passed a verified Firebase token, pull this exact committee directly from Firestore REST / bootstrap
     if (!targetCommittee && verifiedFirebase) {
-      if (verifiedFirebase.email === PRIMARY_OWNER_EMAIL && verifiedFirebase.emailVerified) {
-        const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
-        if (committeeBootstrap && normalizeCommitteeId(String(committeeBootstrap.storageCommitteeId || '')) === LEGACY_COMMITTEE_ID) {
-          targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
-            boot: committeeBootstrap,
-            verifiedUid: verifiedFirebase.localId,
-            verifiedEmail: verifiedFirebase.email,
-            verifiedEmailVerified: verifiedFirebase.emailVerified,
-            verifiedDisplayName: verifiedFirebase.displayName,
-            overridePasswordPlain: String(password),
-          });
-        }
-        targetCommittee = targetCommittee || legacyRec;
+      const storageLookupId = cloudRes?.storageCommitteeId || requestedCommitteeId;
+
+      if (!isOwnerLoginMode && trimmedFbToken) {
+        verifiedCloudMemberAccess = await verifyFirestoreMemberOrAdminAccessRest({
+          storageCommitteeId: storageLookupId,
+          idToken: trimmedFbToken,
+          uid: verifiedFirebase.localId,
+          email: verifiedFirebase.email,
+        });
       }
 
-      if (!targetCommittee && committeeBootstrap && typeof committeeBootstrap === 'object') {
+      if (
+        committeeBootstrap &&
+        (normalizeCommitteeId(String(committeeBootstrap.activeCommitteeId || committeeBootstrap.committeeId || '')) ===
+          requestedCommitteeId ||
+          normalizeCommitteeId(String(committeeBootstrap.storageCommitteeId || '')) === requestedCommitteeId)
+      ) {
         targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
           boot: committeeBootstrap,
           verifiedUid: verifiedFirebase.localId,
           verifiedEmail: verifiedFirebase.email,
           verifiedEmailVerified: verifiedFirebase.emailVerified,
           verifiedDisplayName: verifiedFirebase.displayName,
-          overridePasswordPlain: String(password),
+          overridePasswordPlain: isOwnerLoginMode && verifiedFirebase.isPasswordProvider ? String(password) : undefined,
+          allowNonOwnerMemberRestore: Boolean(verifiedCloudMemberAccess),
         });
       }
 
-      if (!targetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
-        const cloudCommittees = await fetchOwnedCommitteesFromFirestoreRest(firebaseIdToken.trim(), verifiedFirebase.localId);
-        if (cloudCommittees.length > 0) {
-          targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
-            boot: cloudCommittees[0],
-            verifiedUid: verifiedFirebase.localId,
-            verifiedEmail: verifiedFirebase.email,
-            verifiedEmailVerified: verifiedFirebase.emailVerified,
-            verifiedDisplayName: verifiedFirebase.displayName,
-            overridePasswordPlain: String(password),
-          });
+      if (!targetCommittee && trimmedFbToken) {
+        const directRes = await fetchFirestoreDocRestDetailed(`committees/${storageLookupId}`, trimmedFbToken);
+        if (directRes.errorType === 'network') {
+          firestoreFailureType = 'network';
+        } else if (directRes.errorType === 'permission_denied' && !firestoreFailureType) {
+          firestoreFailureType = 'permission_denied';
         }
-      }
-    }
+        const directDoc = directRes.data;
+        if (directDoc) {
+          const docOwnerUid = String(directDoc.ownerUid || '').trim();
+          const docOwnerEmail = String(directDoc.ownerEmail || '').trim().toLowerCase();
+          const fbOwnsDirectDoc =
+            !docOwnerUid ||
+            docOwnerUid === verifiedFirebase.localId ||
+            (Boolean(docOwnerEmail) && verifiedFirebase.email === docOwnerEmail);
 
-    if (!targetCommittee) {
-      res.status(401).json({
-        error:
-          'इस Owner ID / Email से जुड़ी कोई Committee नहीं मिली। कृपया "Sign in with Google" या "Forgot Committee ID?" का उपयोग करें।',
-        code: 'OWNER_COMMITTEE_NOT_FOUND',
-      });
-      return;
-    }
-    requestedCommitteeId = targetCommittee.committeeId;
-  } else {
-    // CASE B: Committee ID was explicitly supplied
-    // Owner login supports flexible resolution (active ID, storage ID like CMT-SGN-0001, or short alias like SGN);
-    // Admin/Member logins keep strict exact active Committee ID matching.
-    targetCommittee = isOwnerLoginMode
-      ? resolveCommitteeForOwnerLogin(requestedCommitteeId, rawId)
-      : getCommitteeById(requestedCommitteeId);
-
-    // Render Cold-Start Cloud Recovery when local SQLite forgot a custom or tenant Committee ID after server sleep
-    if (!targetCommittee) {
-      const localReservation = getCommitteeIdReservation(requestedCommitteeId);
-      if (localReservation && localReservation.status === 'retired') {
-        res.status(403).json({
-          error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें।',
-          code: 'COMMITTEE_ID_RETIRED',
-        });
-        return;
-      }
-
-      // Check zero-PII Firestore committee_id_registry/{committeeId} via REST
-      const cloudRes = await fetchCommitteeIdReservationFromFirestoreRest(requestedCommitteeId);
-      if (cloudRes && cloudRes.status === 'retired') {
-        res.status(403).json({
-          error: 'यह पुरानी Committee ID बदल दी गई है। कृपया अपनी नई Committee ID से Login करें।',
-          code: 'COMMITTEE_ID_RETIRED',
-        });
-        return;
-      }
-
-      // If this active custom ID (e.g. SGNCR) belongs to the legacy committee (CMT-SGN-0001), restore its alias immediately!
-      if (cloudRes && cloudRes.status === 'active' && cloudRes.storageCommitteeId === LEGACY_COMMITTEE_ID) {
-        const legacyRec = getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID);
-        if (legacyRec) {
-          if (legacyRec.committeeId !== requestedCommitteeId && CUSTOM_COMMITTEE_ID_REGEX.test(requestedCommitteeId)) {
-            try {
-              targetCommittee = renameCommitteeIdInRegistry({
-                currentCommitteeId: legacyRec.committeeId,
-                newCommitteeId: requestedCommitteeId,
-                ownerUid: cloudRes.ownerUid || legacyRec.ownerUid || undefined,
-              }).committee;
-            } catch {
-              targetCommittee = getCommitteeById(requestedCommitteeId) || legacyRec;
-            }
-          } else {
-            targetCommittee = legacyRec;
+          if (isOwnerLoginMode && docOwnerUid && !fbOwnsDirectDoc) {
+            console.warn('[Auth] Blocked cross-committee Owner login attempt', {
+              committeeId: requestedCommitteeId,
+            });
+            res.status(403).json({
+              error:
+                'आप इस कमिटी के Owner नहीं हैं। एक कमिटी का Owner दूसरी कमिटी में Login नहीं कर सकता। (Access denied: you are not the Owner of this committee.)',
+              code: 'OWNER_COMMITTEE_MISMATCH',
+            });
+            return;
           }
-        }
-      }
 
-      // If still missing and client passed a verified Firebase token, pull committee profile directly from Firestore REST / bootstrap
-      if (!targetCommittee && verifiedFirebase) {
-        const storageLookupId = cloudRes?.storageCommitteeId || requestedCommitteeId;
-
-        // First check if this Firebase user is an active Admin or Member of this committee in Cloud Firestore
-        if (!isOwnerLoginMode && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
-          verifiedCloudMemberAccess = await verifyFirestoreMemberOrAdminAccessRest({
-            storageCommitteeId: storageLookupId,
-            idToken: firebaseIdToken.trim(),
-            uid: verifiedFirebase.localId,
-            email: verifiedFirebase.email,
-          });
-        }
-
-        if (
-          committeeBootstrap &&
-          (normalizeCommitteeId(String(committeeBootstrap.activeCommitteeId || committeeBootstrap.committeeId || '')) ===
-            requestedCommitteeId ||
-            normalizeCommitteeId(String(committeeBootstrap.storageCommitteeId || '')) === requestedCommitteeId)
-        ) {
-          targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
-            boot: committeeBootstrap,
-            verifiedUid: verifiedFirebase.localId,
-            verifiedEmail: verifiedFirebase.email,
-            verifiedEmailVerified: verifiedFirebase.emailVerified,
-            verifiedDisplayName: verifiedFirebase.displayName,
-            overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
-            allowNonOwnerMemberRestore: Boolean(verifiedCloudMemberAccess),
-          });
-        }
-
-        if (!targetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
-          const directDoc = await fetchFirestoreDocRest(`committees/${storageLookupId}`, firebaseIdToken.trim());
-          if (
-            directDoc &&
-            (Boolean(verifiedCloudMemberAccess) || !directDoc.ownerUid || directDoc.ownerUid === verifiedFirebase.localId)
-          ) {
+          if (Boolean(verifiedCloudMemberAccess) || fbOwnsDirectDoc) {
             targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
               boot: {
                 ...directDoc,
@@ -1842,71 +1917,86 @@ app.post('/api/auth/login', async (req, res) => {
               verifiedEmail: verifiedFirebase.email,
               verifiedEmailVerified: verifiedFirebase.emailVerified,
               verifiedDisplayName: verifiedFirebase.displayName,
-              overridePasswordPlain: isOwnerLoginMode ? String(password) : undefined,
+              overridePasswordPlain: isOwnerLoginMode && verifiedFirebase.isPasswordProvider ? String(password) : undefined,
               allowNonOwnerMemberRestore: Boolean(verifiedCloudMemberAccess),
             });
-          } else if (isOwnerLoginMode) {
-            const ownedList = await fetchOwnedCommitteesFromFirestoreRest(firebaseIdToken.trim(), verifiedFirebase.localId);
-            const matchedCloud = ownedList.find(
-              (c) =>
-                normalizeCommitteeId(String(c.activeCommitteeId || c.committeeId || '')) === requestedCommitteeId ||
-                normalizeCommitteeId(String(c.storageCommitteeId || '')) === requestedCommitteeId
-            );
-            if (matchedCloud) {
-              targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
-                boot: matchedCloud,
-                verifiedUid: verifiedFirebase.localId,
-                verifiedEmail: verifiedFirebase.email,
-                verifiedEmailVerified: verifiedFirebase.emailVerified,
-                verifiedDisplayName: verifiedFirebase.displayName,
-                overridePasswordPlain: String(password),
-              });
-            }
+          }
+        } else if (isOwnerLoginMode) {
+          const ownedList = await fetchOwnedCommitteesFromFirestoreRest(trimmedFbToken, verifiedFirebase.localId);
+          const matchedCloud = ownedList.find(
+            (c) =>
+              normalizeCommitteeId(String(c.activeCommitteeId || c.committeeId || '')) === requestedCommitteeId ||
+              normalizeCommitteeId(String(c.storageCommitteeId || '')) === requestedCommitteeId
+          );
+          if (matchedCloud) {
+            targetCommittee = restoreCommitteeIntoLocalSqliteFromVerifiedMeta({
+              boot: matchedCloud,
+              verifiedUid: verifiedFirebase.localId,
+              verifiedEmail: verifiedFirebase.email,
+              verifiedEmailVerified: verifiedFirebase.emailVerified,
+              verifiedDisplayName: verifiedFirebase.displayName,
+              overridePasswordPlain: verifiedFirebase.isPasswordProvider ? String(password) : undefined,
+            });
           }
         }
       }
+    }
 
-      if (!targetCommittee) {
-        if (cloudRes && cloudRes.status === 'active') {
-          res.status(503).json({
-            error:
-              'सरवर अभी स्लीप मोड से चालू हुआ है और इस Committee का क्लाउड डेटा अभी सिंक नहीं हुआ है। कृपया Committee Owner से एक बार Google/Owner Login करने को कहें या कुछ सेकंड बाद पुनः प्रयास करें।',
-            code: 'COMMITTEE_NOT_SYNCED_YET',
-            retryable: true,
-          });
-          return;
-        }
-        res.status(401).json({
-          error: 'अमान्य Committee ID, User ID या Password। कृपया अपनी सही Committee ID जांचें।',
-          code: 'INVALID_CREDENTIALS',
+    if (!targetCommittee) {
+      if (cloudRes && cloudRes.status === 'active') {
+        res.status(503).json({
+          error:
+            'सरवर अभी स्लीप मोड से चालू हुआ है और इस Committee का क्लाउड डेटा अभी सिंक नहीं हुआ है। कृपया Committee Owner से एक बार Google Login करने को कहें या कुछ सेकंड बाद पुनः प्रयास करें।',
+          code: 'COMMITTEE_NOT_SYNCED_YET',
+          retryable: true,
         });
         return;
       }
+      // Never disguise a real Firebase Network or Permission Denied error as wrong credentials!
+      if (firestoreFailureType === 'network') {
+        res.status(503).json({
+          error:
+            'Firebase Network Error: सर्वर अभी Firebase से कमिटी डेटा सत्यापित नहीं कर पा रहा है। कृपया इंटरनेट कनेक्शन जांचें और पुनः प्रयास करें। (Firebase network error while verifying Committee ID.)',
+          code: 'FIREBASE_NETWORK_ERROR',
+          retryable: true,
+        });
+        return;
+      }
+      if (firestoreFailureType === 'permission_denied') {
+        res.status(403).json({
+          error:
+            'Firebase Permission Denied: कमिटी डेटा सत्यापित करने की अनुमति नहीं मिली। कृपया Firebase Security Rules जांचें। (Firestore permission denied while verifying Committee ID.)',
+          code: 'FIREBASE_PERMISSION_DENIED',
+        });
+        return;
+      }
+      console.warn('[Auth] Committee ID not found during login', {
+        committeeId: requestedCommitteeId,
+        loginType: String(loginType || 'unknown'),
+      });
+      res.status(404).json({
+        error: `गलत Committee ID ("${requestedCommitteeId}")। इस Committee ID से कोई कमिटी पंजीकृत नहीं है। कृपया अपनी सही Committee ID जांचें। (Committee ID not found.)`,
+        code: 'COMMITTEE_NOT_FOUND',
+      });
+      return;
     }
   }
 
   // If committee already exists in local SQLite (e.g. just restored), still verify Cloud Firestore Admin/Member access
   // for Firebase-verified non-Owner logins so a freshly restored SQLite never rejects a valid Cloud Admin/Member!
-  if (
-    targetCommittee &&
-    !isOwnerLoginMode &&
-    !verifiedCloudMemberAccess &&
-    verifiedFirebase &&
-    typeof firebaseIdToken === 'string' &&
-    firebaseIdToken.trim()
-  ) {
+  if (targetCommittee && !isOwnerLoginMode && !verifiedCloudMemberAccess && verifiedFirebase && trimmedFbToken) {
     verifiedCloudMemberAccess = await verifyFirestoreMemberOrAdminAccessRest({
       storageCommitteeId: targetCommittee.storageCommitteeId || targetCommittee.committeeId,
-      idToken: firebaseIdToken.trim(),
+      idToken: trimmedFbToken,
       uid: verifiedFirebase.localId,
       email: verifiedFirebase.email,
     });
   }
 
-  // Optional Owner UID/email cross-verification when client supplies an active non-anonymous Firebase session token.
-  // Never block manual Owner password login just because a stale or anonymous Firebase session was present in the browser.
+  // Verify whether an active Firebase session owns THIS exact targetCommittee (strictly isolated to targetCommittee)
   let firebaseOwnsTargetCommittee = false;
   let cloudOwnerPasswordHash = '';
+  let cloudPasswordLookupError: 'network' | 'permission_denied' | null = null;
   if (verifiedFirebase && isOwnerLoginMode) {
     const ownerEmailLower = String(targetCommittee.ownerEmail || '').trim().toLowerCase();
     const uidMatches = Boolean(targetCommittee.ownerUid && verifiedFirebase.localId === targetCommittee.ownerUid);
@@ -1919,9 +2009,15 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     // Fetch trusted ownerPasswordHash directly from Cloud Firestore if available (for Render cold-start recovery)
-    if (firebaseOwnsTargetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+    if (firebaseOwnsTargetCommittee && trimmedFbToken) {
       const storageLookupId = targetCommittee.storageCommitteeId || targetCommittee.committeeId;
-      const cloudCommitteeDoc = await fetchFirestoreDocRest(`committees/${storageLookupId}`, firebaseIdToken.trim());
+      const cloudDocRes = await fetchFirestoreDocRestDetailed(`committees/${storageLookupId}`, trimmedFbToken);
+      if (cloudDocRes.errorType === 'network') {
+        cloudPasswordLookupError = 'network';
+      } else if (cloudDocRes.errorType === 'permission_denied') {
+        cloudPasswordLookupError = 'permission_denied';
+      }
+      const cloudCommitteeDoc = cloudDocRes.data;
       if (
         cloudCommitteeDoc &&
         typeof cloudCommitteeDoc.ownerPasswordHash === 'string' &&
@@ -1947,7 +2043,7 @@ app.post('/api/auth/login', async (req, res) => {
 
   const targetCommitteeId = targetCommittee.committeeId;
 
-  // Execute authentication STRICTLY inside targetCommittee's isolated database
+  // 3. Execute authentication STRICTLY inside targetCommittee's isolated database
   runWithCommitteeDb(targetCommitteeId, () => {
     let user = db
       .prepare(
@@ -1960,13 +2056,13 @@ app.post('/api/auth/login', async (req, res) => {
       )
       .get(normalizedId, normalizedId, normalizedPhone, normalizedPhone, normalizedId) as any;
 
-    // In Owner Login mode, also match against the committee registry's ownerEmail / ownerUniqueId / legacy primary email
+    // In Owner Login mode, ALSO match strictly against THIS committee's registered ownerEmail / ownerUniqueId / legacy primary email
+    // (NEVER match blindly on firebaseOwnsTargetCommittee so a wrong User ID is always caught and reported!)
     if (!user && isOwnerLoginMode) {
       const rawLower = rawId.toLowerCase();
       const regEmail = String(targetCommittee!.ownerEmail || '').trim().toLowerCase();
       const regUnique = String(targetCommittee!.ownerUniqueId || '').trim().toLowerCase();
       const matchesRegistryOwner =
-        firebaseOwnsTargetCommittee ||
         (regEmail !== '' && rawLower === regEmail) ||
         (regUnique !== '' && rawLower === regUnique) ||
         (targetCommittee!.isLegacy && rawLower === PRIMARY_OWNER_EMAIL);
@@ -2035,89 +2131,147 @@ app.post('/api/auth/login', async (req, res) => {
       }
     }
 
-    if (user) {
-      const acctStatus = String(user.account_status || (user.is_active ? 'active' : 'inactive'));
-      if (acctStatus === 'suspended') {
-        res.status(403).json({ error: 'This account has been suspended by the Committee Owner.' });
-        return;
-      }
-      if (acctStatus === 'inactive' || !user.is_active) {
-        res.status(403).json({ error: 'This account is inactive or disabled. Please contact your Committee Owner.' });
-        return;
-      }
-      // If Owner OR verified Cloud Admin/Member verified via Firebase Email+Password after Render sleep
-      // reset local SQLite password hash, safely sync their verified password hash into SQLite!
-      const canRefreshFromFirebasePassword =
-        verifiedFirebase?.isPasswordProvider &&
-        String(password).length >= 6 &&
-        ((user.role === 'owner' && firebaseOwnsTargetCommittee) ||
-          (user.role !== 'owner' && Boolean(verifiedCloudMemberAccess)));
+    // Separate, clear error when User ID / Owner ID is NOT found in THIS committee
+    if (!user) {
+      db.prepare(
+        `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
+         VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`
+      ).run(crypto.randomUUID(), null, normalizedId, 'Unknown', String(loginType || 'member'), ip, ua, new Date().toISOString());
 
-      if (canRefreshFromFirebasePassword) {
-        const refreshedHash = bcrypt.hashSync(String(password), 10);
-        db.prepare(
-          `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
-        ).run(refreshedHash, user.id);
-        user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
-      }
-      // If Cloud Firestore holds a verified bcrypt ownerPasswordHash for this committee (e.g. after Render sleep
-      // reset local SQLite), verify against it and sync into local SQLite cleanly!
-      if (
-        user.role === 'owner' &&
-        cloudOwnerPasswordHash &&
-        (!user.password_hash || !user.credentials_claimed || !bcrypt.compareSync(String(password), user.password_hash)) &&
-        bcrypt.compareSync(String(password), cloudOwnerPasswordHash)
-      ) {
-        db.prepare(
-          `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
-        ).run(cloudOwnerPasswordHash, user.id);
-        user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
-      }
+      console.warn('[Auth] User ID not found in committee', {
+        committeeId: targetCommitteeId,
+        loginType: String(loginType || 'unknown'),
+      });
+      res.status(401).json({
+        error: isOwnerLoginMode
+          ? `गलत Owner ID / Email। यह ID कमिटी "${targetCommitteeId}" के Owner खाते से मेल नहीं खाती। कृपया अपनी सही Owner ID या Email जांचें। (Owner ID / Email not found in this committee.)`
+          : `गलत User ID। यह User ID कमिटी "${targetCommitteeId}" में पंजीकृत नहीं है। कृपया अपनी सही User ID जांचें। (User ID not found in this committee.)`,
+        code: 'USER_NOT_FOUND',
+      });
+      return;
+    }
 
-      if (user.role === 'owner' && (!user.password_hash || !user.credentials_claimed)) {
-        res.status(403).json({
-          error: 'Owner manual password has not been set up yet. Please sign in with Google once and set your manual password in Owner Security, or use "Forgot Owner Password".',
+    // Account status check
+    const acctStatus = String(user.account_status || (user.is_active ? 'active' : 'inactive'));
+    if (acctStatus === 'suspended') {
+      res.status(403).json({ error: 'This account has been suspended by the Committee Owner.', code: 'ACCOUNT_SUSPENDED' });
+      return;
+    }
+    if (acctStatus === 'inactive' || !user.is_active) {
+      res.status(403).json({ error: 'This account is inactive or disabled. Please contact your Committee Owner.', code: 'ACCOUNT_INACTIVE' });
+      return;
+    }
+
+    // Role tab mismatch check (give clear role guidance BEFORE password error!)
+    if (loginType === 'owner' && !isOwnerRole(user.role)) {
+      res.status(403).json({
+        error: 'यह ID किसी Committee Owner की नहीं है। कृपया Admin या Member Login टैब का उपयोग करें। (This ID is not a Committee Owner account.)',
+        code: 'ROLE_MISMATCH',
+      });
+      return;
+    }
+    if (loginType === 'admin' && !isAdminRole(user.role)) {
+      res.status(403).json({
+        error: 'यह Member ID केवल Read-Only Member की है। कृपया Member Login टैब का उपयोग करें। (This ID belongs to a Member.)',
+        code: 'ROLE_MISMATCH',
+      });
+      return;
+    }
+    if (loginType === 'member' && isAdminRole(user.role)) {
+      res.status(403).json({
+        error: 'यह ID किसी Owner/Administrator की है। कृपया Owner या Admin Login टैब का उपयोग करें। (This ID belongs to an Owner/Admin.)',
+        code: 'ROLE_MISMATCH',
+      });
+      return;
+    }
+
+    // If Owner OR verified Cloud Admin/Member verified via Firebase Email+Password after Render sleep
+    // reset local SQLite password hash, safely sync their verified password hash into SQLite!
+    const canRefreshFromFirebasePassword =
+      verifiedFirebase?.isPasswordProvider &&
+      String(password).length >= 6 &&
+      ((user.role === 'owner' && firebaseOwnsTargetCommittee) ||
+        (user.role !== 'owner' && Boolean(verifiedCloudMemberAccess)));
+
+    if (canRefreshFromFirebasePassword) {
+      const refreshedHash = bcrypt.hashSync(String(password), 10);
+      db.prepare(
+        `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
+      ).run(refreshedHash, user.id);
+      user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
+    }
+
+    // If Cloud Firestore holds a verified bcrypt ownerPasswordHash for this committee (e.g. after Render sleep
+    // reset local SQLite), verify against it and sync into local SQLite cleanly!
+    if (
+      user.role === 'owner' &&
+      cloudOwnerPasswordHash &&
+      (!user.password_hash || !user.credentials_claimed || !bcrypt.compareSync(String(password), user.password_hash)) &&
+      bcrypt.compareSync(String(password), cloudOwnerPasswordHash)
+    ) {
+      db.prepare(
+        `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
+      ).run(cloudOwnerPasswordHash, user.id);
+      user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
+    }
+
+    if (user.role === 'owner' && (!user.password_hash || !user.credentials_claimed)) {
+      if (cloudPasswordLookupError === 'network') {
+        res.status(503).json({
+          error:
+            'Firebase Network Error: Owner Password क्लाउड से सत्यापित नहीं हो सका। कृपया इंटरनेट जांचें और पुनः प्रयास करें। (Firebase network error while verifying Owner password.)',
+          code: 'FIREBASE_NETWORK_ERROR',
+          retryable: true,
         });
         return;
       }
+      if (cloudPasswordLookupError === 'permission_denied') {
+        res.status(403).json({
+          error:
+            'Firebase Permission Denied: क्लाउड से Owner Password सत्यापित करने की अनुमति नहीं मिली। (Firestore permission denied.)',
+          code: 'FIREBASE_PERMISSION_DENIED',
+        });
+        return;
+      }
+      res.status(403).json({
+        error:
+          'Owner का मैनुअल Password अभी सेट नहीं है। कृपया एक बार Google से Login करके Owner Security में Password सेट करें या "Forgot Owner Password" का उपयोग करें। (Owner manual password has not been set up yet.)',
+        code: 'OWNER_PASSWORD_NOT_SET',
+      });
+      return;
     }
 
-    const passwordMatches = Boolean(user && user.password_hash && bcrypt.compareSync(String(password), user.password_hash));
-    if (!user || !passwordMatches) {
+    // Separate, clear error when Password is WRONG
+    const passwordMatches = Boolean(user.password_hash && bcrypt.compareSync(String(password), user.password_hash));
+    if (!passwordMatches) {
       db.prepare(
         `INSERT INTO login_activity (id, user_id, username, full_name, role, status, ip, user_agent, timestamp)
          VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`
       ).run(
         crypto.randomUUID(),
-        user?.id || null,
+        user.id,
         normalizedId,
-        user?.full_name || 'Unknown',
-        user?.role || 'member',
+        user.full_name || 'Unknown',
+        user.role || 'member',
         ip,
         ua,
         new Date().toISOString()
       );
+      console.warn('[Auth] Incorrect password attempt', {
+        committeeId: targetCommitteeId,
+        role: user.role,
+      });
       res.status(401).json({
-        error: 'अमान्य Committee ID, User ID या Password। (Invalid Committee ID, User ID, or Password.)',
+        error: 'गलत Password। कृपया अपना सही Password दर्ज करें। (Incorrect password. Please check your password and try again.)',
+        code: 'WRONG_PASSWORD',
       });
       return;
     }
 
-    if (loginType === 'owner' && !isOwnerRole(user.role)) {
-      res.status(403).json({ error: 'This ID is not a Committee Owner account. Please use the Admin or Member Login tab.' });
-      return;
-    }
-    if (loginType === 'admin' && !isAdminRole(user.role)) {
-      res.status(403).json({ error: 'This Member ID belongs to a Read-Only Member. Please use the Member Login tab.' });
-      return;
-    }
-    if (loginType === 'member' && isAdminRole(user.role)) {
-      res.status(403).json({ error: 'This ID belongs to an Owner/Administrator. Please use the Owner or Admin Login tab.' });
-      return;
-    }
     if (!isAdminRole(user.role) && !getAppSettings().memberLoginEnabled) {
       res.status(403).json({
         error: 'Member portal login is temporarily paused by the Committee Administrator. Please contact Sadar/Secretary.',
+        code: 'MEMBER_LOGIN_PAUSED',
       });
       return;
     }
@@ -2131,7 +2285,7 @@ app.post('/api/auth/login', async (req, res) => {
         return;
       }
       if (String(otpCode).trim() !== String(user.two_factor_secret || '123456')) {
-        res.status(401).json({ error: 'Invalid 2FA verification code.' });
+        res.status(401).json({ error: 'Invalid 2FA verification code.', code: 'INVALID_2FA' });
         return;
       }
     }
