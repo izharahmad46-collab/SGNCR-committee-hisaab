@@ -114,7 +114,14 @@ service cloud.firestore {
           )
           || (
             exists(/databases/$(database)/documents/committees/$(committeeId))
-            && get(/databases/$(database)/documents/committees/$(committeeId)).data.ownerUid == request.auth.uid
+            && (
+              get(/databases/$(database)/documents/committees/$(committeeId)).data.ownerUid == request.auth.uid
+              || (
+                isVerified()
+                && 'ownerEmail' in get(/databases/$(database)/documents/committees/$(committeeId)).data
+                && get(/databases/$(database)/documents/committees/$(committeeId)).data.ownerEmail == request.auth.token.email
+              )
+            )
           )
         );
     }
@@ -235,7 +242,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'committeeId', 'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl', 'logoStoragePath',
-          'ownerUid', 'ownerUniqueId', 'ownerName', 'ownerMobileMasked', 'status', 'createdAt', 'updatedAt'
+          'ownerUid', 'ownerUniqueId', 'ownerName', 'ownerEmail', 'ownerMobileMasked',
+          'ownerPasswordHash', 'manualPasswordEnabled', 'ownerPasswordUpdatedAt',
+          'status', 'createdAt', 'updatedAt'
         ])
         && data.committeeId == committeeId
         && isValidCommitteeId(data.committeeId)
@@ -248,7 +257,18 @@ service cloud.firestore {
         && isNonEmptyString(data.ownerUid, 128)
         && data.ownerUniqueId is string && data.ownerUniqueId.size() >= 3 && data.ownerUniqueId.size() <= 48
         && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 120
+        && isOptionalString(data, 'ownerEmail', 254)
         && isOptionalString(data, 'ownerMobileMasked', 32)
+        && (
+          !('ownerPasswordHash' in data)
+          || (
+            data.ownerPasswordHash is string
+            && data.ownerPasswordHash.size() == 60
+            && data.ownerPasswordHash.matches('^\\$2[aby]\\$[0-9]{2}\\$.{53}$')
+          )
+        )
+        && (!('manualPasswordEnabled' in data) || data.manualPasswordEnabled is bool)
+        && (!('ownerPasswordUpdatedAt' in data) || data.ownerPasswordUpdatedAt is timestamp)
         && data.status == 'active'
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -1804,7 +1824,9 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl', 'logoStoragePath', 'ownerName', 'ownerUniqueId', 'ownerMobileMasked', 'updatedAt'
+          'activeCommitteeId', 'committeeName', 'village', 'address', 'logoUrl', 'logoStoragePath',
+          'ownerName', 'ownerUniqueId', 'ownerEmail', 'ownerMobileMasked',
+          'ownerPasswordHash', 'manualPasswordEnabled', 'ownerPasswordUpdatedAt', 'updatedAt'
         ]);
 
       allow delete: if false;

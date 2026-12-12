@@ -2,17 +2,21 @@ import { deleteApp, getApps, initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   getAuth,
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   inMemoryPersistence,
+  linkWithCredential,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   sendPasswordResetEmail,
   setPersistence,
   signInAnonymously,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updatePassword,
   updateProfile,
   type User as FirebaseUser,
 } from 'firebase/auth';
@@ -563,14 +567,185 @@ export async function trySignInOwnerFirebaseEmailPassword(params: {
   password: string;
   email?: string;
 }): Promise<{ user: FirebaseUser; idToken: string } | null> {
-  const authEmail = buildOwnerAuthEmail(params.loginId, params.email);
+  const candidates: string[] = [];
+  const primaryEmail = buildOwnerAuthEmail(params.loginId, params.email);
+  if (primaryEmail) candidates.push(primaryEmail);
+  if (params.loginId && !params.loginId.includes('@')) {
+    const synthetic = buildOwnerAuthEmail(params.loginId);
+    if (synthetic && !candidates.includes(synthetic)) candidates.push(synthetic);
+  }
+  await firebasePersistenceReady;
+  for (const authEmail of candidates) {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
+      const idToken = await cred.user.getIdToken(true);
+      return { user: cred.user, idToken };
+    } catch {
+      // Try next candidate email
+    }
+  }
+  return null;
+}
+
+export interface LinkOwnerFirebasePasswordResult {
+  synced: boolean;
+  method: 'linked' | 'updated' | 'created' | 'signed_in' | 'skipped';
+  email: string;
+  warning?: string;
+}
+
+/**
+ * Saves/links the Owner's manual login password inside Firebase Authentication so
+ * Committees created via Google Sign-In can subsequently log in manually via
+ * signInWithEmailAndPassword with the exact same Firebase UID & verified email:
+ *  1. If signed in via Google without a password provider -> linkWithCredential
+ *     (re-authenticating via Google popup automatically on auth/requires-recent-login).
+ *  2. If password provider is already linked -> updatePassword
+ *     (re-authenticating via Google popup automatically on auth/requires-recent-login).
+ *  3. If no non-anonymous user is active -> createUserWithEmailAndPassword / signInWithEmailAndPassword fallback.
+ * Never throws a fatal error if Email/Password provider is disabled in Firebase Console.
+ */
+export async function setOrLinkOwnerFirebasePassword(params: {
+  email?: string;
+  newPassword: string;
+  ownerUniqueId?: string;
+}): Promise<LinkOwnerFirebasePasswordResult> {
+  await firebasePersistenceReady;
+  const current = auth.currentUser;
+  const rawEmail = String(params.email || current?.email || '').trim().toLowerCase();
+  const targetEmail = buildOwnerAuthEmail(params.ownerUniqueId || rawEmail, rawEmail || undefined);
+  const newPass = String(params.newPassword || '');
+
+  if (!newPass || newPass.length < 8) {
+    return { synced: false, method: 'skipped', email: targetEmail, warning: 'Password must be at least 8 characters.' };
+  }
+
+  // Path 1 & 2: Active non-anonymous Firebase user (e.g., Google Sign-In Owner)
+  if (current && !current.isAnonymous) {
+    const activeEmail = String(current.email || targetEmail).trim().toLowerCase();
+    const hasPasswordProvider = current.providerData.some((p) => p.providerId === 'password');
+    const hasGoogleProvider = current.providerData.some((p) => p.providerId === 'google.com');
+
+    if (!hasPasswordProvider) {
+      const cred = EmailAuthProvider.credential(activeEmail, newPass);
+      try {
+        await linkWithCredential(current, cred);
+        await current.getIdToken(true).catch(() => {});
+        return { synced: true, method: 'linked', email: activeEmail };
+      } catch (err: any) {
+        const code = String(err?.code || '');
+        if (code === 'auth/requires-recent-login' && hasGoogleProvider) {
+          try {
+            await reauthenticateWithPopup(current, googleProvider);
+            await linkWithCredential(current, cred);
+            await current.getIdToken(true).catch(() => {});
+            return { synced: true, method: 'linked', email: activeEmail };
+          } catch (reauthErr: any) {
+            return {
+              synced: false,
+              method: 'skipped',
+              email: activeEmail,
+              warning: reauthErr?.message || 'Google re-authentication needed to link Firebase Email/Password.',
+            };
+          }
+        }
+        if (code === 'auth/provider-already-linked' || code === 'auth/email-already-in-use') {
+          try {
+            await updatePassword(current, newPass);
+            await current.getIdToken(true).catch(() => {});
+            return { synced: true, method: 'updated', email: activeEmail };
+          } catch (updErr: any) {
+            if (String(updErr?.code || '') === 'auth/requires-recent-login' && hasGoogleProvider) {
+              try {
+                await reauthenticateWithPopup(current, googleProvider);
+                await updatePassword(current, newPass);
+                await current.getIdToken(true).catch(() => {});
+                return { synced: true, method: 'updated', email: activeEmail };
+              } catch {
+                // Fall through to graceful warning
+              }
+            }
+            return {
+              synced: false,
+              method: 'skipped',
+              email: activeEmail,
+              warning: updErr?.message || 'Could not update existing Firebase Auth password.',
+            };
+          }
+        }
+        return {
+          synced: false,
+          method: 'skipped',
+          email: activeEmail,
+          warning:
+            code === 'auth/operation-not-allowed'
+              ? 'Email/Password sign-in is disabled in Firebase Console; manual login will use server password + Anonymous Firebase fallback.'
+              : err?.message || 'Could not link Email/Password credential in Firebase Auth.',
+        };
+      }
+    }
+
+    // Already has password provider -> updatePassword directly
+    try {
+      await updatePassword(current, newPass);
+      await current.getIdToken(true).catch(() => {});
+      return { synced: true, method: 'updated', email: activeEmail };
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/requires-recent-login' && hasGoogleProvider) {
+        try {
+          await reauthenticateWithPopup(current, googleProvider);
+          await updatePassword(current, newPass);
+          await current.getIdToken(true).catch(() => {});
+          return { synced: true, method: 'updated', email: activeEmail };
+        } catch (reauthErr: any) {
+          return {
+            synced: false,
+            method: 'skipped',
+            email: activeEmail,
+            warning: reauthErr?.message || 'Re-authentication required to update Firebase Auth password.',
+          };
+        }
+      }
+      return {
+        synced: false,
+        method: 'skipped',
+        email: activeEmail,
+        warning: err?.message || 'Could not update Firebase Auth password.',
+      };
+    }
+  }
+
+  // Path 3: No non-anonymous session -> fallback createUserWithEmailAndPassword / signInWithEmailAndPassword
   try {
-    await firebasePersistenceReady;
-    const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
-    const idToken = await cred.user.getIdToken(true);
-    return { user: cred.user, idToken };
-  } catch {
-    return null;
+    const created = await createUserWithEmailAndPassword(auth, targetEmail, newPass);
+    await created.user.getIdToken(true).catch(() => {});
+    return { synced: true, method: 'created', email: targetEmail };
+  } catch (err: any) {
+    const code = String(err?.code || '');
+    if (code === 'auth/email-already-in-use') {
+      try {
+        const signedIn = await signInWithEmailAndPassword(auth, targetEmail, newPass);
+        await signedIn.user.getIdToken(true).catch(() => {});
+        return { synced: true, method: 'signed_in', email: targetEmail };
+      } catch {
+        return {
+          synced: false,
+          method: 'skipped',
+          email: targetEmail,
+          warning: 'Firebase Auth email already exists under Google Sign-In. Sign in with Google once to link password.',
+        };
+      }
+    }
+    return {
+      synced: false,
+      method: 'skipped',
+      email: targetEmail,
+      warning:
+        code === 'auth/operation-not-allowed'
+          ? 'Email/Password sign-in is disabled in Firebase Console; manual login will use Anonymous Firebase fallback.'
+          : err?.message || 'Could not create Firebase Auth Email/Password credential.',
+    };
   }
 }
 
@@ -655,13 +830,20 @@ export async function ensureFirebaseAuthSession(params: {
       }
     }
   } else if (params.mode === 'login' && params.password && (params.loginId || hasExplicitEmail)) {
-    const authEmail = buildOwnerAuthEmail(params.loginId || cleanEmail, hasExplicitEmail ? cleanEmail : undefined);
-    try {
-      const cred = await signInWithEmailAndPassword(auth, authEmail, params.password);
-      const idToken = await cred.user.getIdToken(true);
-      return { user: cred.user, idToken, method: 'email_password' };
-    } catch (err) {
-      emailPasswordError = err;
+    const loginCandidates: string[] = [];
+    if (hasExplicitEmail) loginCandidates.push(cleanEmail);
+    if (params.loginId) {
+      const fromLoginId = buildOwnerAuthEmail(params.loginId);
+      if (fromLoginId && !loginCandidates.includes(fromLoginId)) loginCandidates.push(fromLoginId);
+    }
+    for (const candidateEmail of loginCandidates) {
+      try {
+        const cred = await signInWithEmailAndPassword(auth, candidateEmail, params.password);
+        const idToken = await cred.user.getIdToken(true);
+        return { user: cred.user, idToken, method: 'email_password' };
+      } catch (err) {
+        emailPasswordError = err;
+      }
     }
   }
 

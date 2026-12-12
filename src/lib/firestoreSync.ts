@@ -20,6 +20,7 @@ import {
 import {
   auth,
   db,
+  emitFirestoreWriteError,
   ensureFirebaseAuthSession,
   extractFirebaseErrorCode,
   handleFirestoreError,
@@ -2180,6 +2181,110 @@ export async function updateCommitteeProfileInFirestore(
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `committees/${storageCid}`);
+  }
+}
+
+/**
+ * Persists the Owner's server-generated bcrypt password hash (NEVER plaintext) and
+ * manual login metadata cleanly onto `/committees/{committeeId}` in Cloud Firestore
+ * so Google-created committees support manual Owner login even across server restarts.
+ */
+export async function saveOwnerManualPasswordCredentialToFirestore(
+  committee: CommitteeProfile | null | undefined,
+  params: {
+    ownerPasswordHash?: string;
+    ownerUniqueId?: string;
+    ownerEmail?: string;
+    ownerName?: string;
+  },
+  fbUser: FirebaseUser | null = auth.currentUser
+): Promise<boolean> {
+  if (!committee || !committee.committeeId) return false;
+  let activeFbUser = fbUser || auth.currentUser;
+  if (!activeFbUser) {
+    const ensured = await ensureFirebaseAuthSession({ mode: 'anonymous', emitErrorOnFailure: false });
+    activeFbUser = ensured.user || auth.currentUser;
+  }
+  if (!activeFbUser || !isFirebaseTenantAuthenticated(activeFbUser)) {
+    return false;
+  }
+
+  const storageCid = getCommitteeStorageId(committee);
+  const activeCid = clip(committee.committeeId, 48).toUpperCase();
+  if (!isValidCommitteeIdFormat(storageCid) || !isValidCommitteeIdFormat(activeCid)) return false;
+
+  const cleanHash = String(params.ownerPasswordHash || '').trim();
+  const hasValidBcryptHash = /^\$2[aby]\$\d{2}\$.{53}$/.test(cleanHash);
+  const cleanEmail = clip(params.ownerEmail || committee.ownerEmail || activeFbUser.email || '', 254).toLowerCase();
+  const cleanUniqueId = clip(params.ownerUniqueId || committee.ownerUniqueId || 'OWNER-01', 48);
+  const cleanOwnerName = clip(params.ownerName || committee.ownerName || activeFbUser.displayName || 'Committee Owner', 120).padEnd(2, '_');
+
+  const committeeRef = doc(db, 'committees', storageCid);
+  const ownerLockRef = doc(db, 'committees', storageCid, 'owner_lock', 'primary');
+
+  try {
+    const existingSnap = await getDoc(committeeRef);
+    if (existingSnap.exists()) {
+      const updatePayload: Record<string, unknown> = {
+        ownerUniqueId: cleanUniqueId,
+        ownerName: cleanOwnerName,
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanEmail) updatePayload.ownerEmail = cleanEmail;
+      if (hasValidBcryptHash) {
+        updatePayload.ownerPasswordHash = cleanHash;
+        updatePayload.manualPasswordEnabled = true;
+        updatePayload.ownerPasswordUpdatedAt = serverTimestamp();
+      }
+      await updateDoc(committeeRef, updatePayload);
+      return true;
+    }
+
+    // If /committees/{storageCid} was never initialized in Firestore yet (e.g. legacy CMT-SGN-0001),
+    // create both the committee profile and immutable owner_lock/primary atomically.
+    const batch = writeBatch(db);
+    const createPayload: Record<string, unknown> = {
+      committeeId: storageCid,
+      activeCommitteeId: activeCid,
+      committeeName: clip(committee.committeeName || 'Committee', 200).padEnd(2, '_'),
+      village: clip(committee.village || 'Village', 160).padEnd(2, '_'),
+      address: clip(committee.address || 'Committee Address', 300).padEnd(3, '_'),
+      ownerUid: activeFbUser.uid,
+      ownerUniqueId: cleanUniqueId,
+      ownerName: cleanOwnerName,
+      ownerMobileMasked: maskPhone(committee.ownerMobile || ''),
+      status: 'active',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (committee.logoUrl && committee.logoUrl.length <= 1000 && !committee.logoUrl.startsWith('data:')) {
+      createPayload.logoUrl = clip(committee.logoUrl, 1000);
+    }
+    if (committee.logoStoragePath) {
+      createPayload.logoStoragePath = clip(committee.logoStoragePath, 300);
+    }
+    if (cleanEmail) createPayload.ownerEmail = cleanEmail;
+    if (hasValidBcryptHash) {
+      createPayload.ownerPasswordHash = cleanHash;
+      createPayload.manualPasswordEnabled = true;
+      createPayload.ownerPasswordUpdatedAt = serverTimestamp();
+    }
+
+    const lockPayload: Record<string, unknown> = {
+      committeeId: storageCid,
+      ownerUid: activeFbUser.uid,
+      ownerUniqueId: cleanUniqueId.length >= 4 ? cleanUniqueId : cleanUniqueId.padEnd(4, '0'),
+      createdAt: serverTimestamp(),
+    };
+    if (cleanEmail) lockPayload.ownerEmail = cleanEmail;
+
+    batch.set(committeeRef, createPayload);
+    batch.set(ownerLockRef, lockPayload);
+    await batch.commit();
+    return true;
+  } catch (error) {
+    emitFirestoreWriteError(error, 'UPDATE', `committees/${storageCid}`);
+    return false;
   }
 }
 

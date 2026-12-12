@@ -30,6 +30,7 @@ import {
   auth,
   emitFirestoreWriteError,
   ensureFirebaseAuthSession,
+  setOrLinkOwnerFirebasePassword,
   signInWithGoogle,
   triggerFirebasePasswordResetEmail,
   trySignInFirebaseEmailPassword,
@@ -43,6 +44,7 @@ import {
   recoverCommitteesFromFirestore,
   registerCommitteeInFirestore,
   saveLastCommitteeMetaForUid,
+  saveOwnerManualPasswordCredentialToFirestore,
   selectPrimaryCommitteeForOwner,
 } from '../lib/firestoreSync';
 import {
@@ -321,7 +323,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       // local server memory resets NEVER reject valid Owner credentials.
       if (loginType === 'owner') {
         let fbUser = auth.currentUser;
-        if (!fbUser || (username.includes('@') && fbUser.email?.toLowerCase() !== username.trim().toLowerCase())) {
+        if (
+          !fbUser ||
+          fbUser.isAnonymous ||
+          (username.includes('@') && fbUser.email?.toLowerCase() !== username.trim().toLowerCase())
+        ) {
           const fbAuth = await Promise.race([
             trySignInOwnerFirebaseEmailPassword({
               loginId: username.trim(),
@@ -335,7 +341,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             optionalFbToken = fbAuth.idToken || undefined;
           }
         }
-        if (fbUser) {
+        // Only attach non-anonymous Firebase user tokens for Owner cloud bootstrap so a stale anonymous
+        // session never interferes with manual Owner password verification.
+        if (fbUser && !fbUser.isAnonymous) {
           if (!optionalFbToken) {
             try {
               optionalFbToken = await fbUser.getIdToken(false);
@@ -437,8 +445,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         const ensuredFb = await Promise.race([
           ensureFirebaseAuthSession({
             mode: 'login',
-            loginId: username.trim(),
-            email: res.user.firebaseEmail || (username.includes('@') ? username.trim() : undefined),
+            loginId: res.user.username || username.trim(),
+            email:
+              res.user.firebaseEmail ||
+              res.committee?.ownerEmail ||
+              (username.includes('@') ? username.trim() : undefined),
             password,
             fullName: res.user.fullName,
             emitErrorOnFailure: true,
@@ -590,12 +601,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const fbUser = await signInWithGoogle();
       await ensureFirebaseUserProfile(fbUser);
       const idToken = await fbUser.getIdToken(true);
-      const res = await apiRequest<{ ok: boolean; token: string; user: AuthUser }>('/api/owner/claim-or-reset-password', {
+      const res = await apiRequest<{
+        ok: boolean;
+        token: string;
+        user: AuthUser;
+        committee?: CommitteeProfile;
+        ownerPasswordHash?: string;
+      }>('/api/owner/claim-or-reset-password', {
         method: 'POST',
         skipAuth: true,
         body: {
           idToken,
-          username: setupUsername.trim(),
+          committeeId: committeeIdInput.trim().toUpperCase() || undefined,
+          username: setupUsername.trim() || undefined,
           fullName: setupFullName.trim() || undefined,
           newPassword: setupPassword,
           verificationPin: setupPin.trim() || undefined,
@@ -603,7 +621,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       });
       if (res.token && res.user) {
         setAuthToken(res.token);
-        onLoginSuccess(res.user);
+        const ownerEmail = fbUser.email || res.user.firebaseEmail || res.committee?.ownerEmail || '';
+        // Link/update Email/Password credential in Firebase Auth so manual Owner login signs into the exact Owner UID
+        await setOrLinkOwnerFirebasePassword({
+          email: ownerEmail,
+          newPassword: setupPassword,
+          ownerUniqueId: res.user.username,
+        });
+        // Persist bcrypt password credential hash cleanly in /committees/{committeeId}
+        if (res.committee) {
+          saveLastCommitteeMetaForUid(fbUser.uid, res.committee);
+          await saveOwnerManualPasswordCredentialToFirestore(
+            res.committee,
+            {
+              ownerPasswordHash: res.ownerPasswordHash,
+              ownerUniqueId: res.user.username,
+              ownerEmail,
+              ownerName: res.user.fullName,
+            },
+            auth.currentUser || fbUser
+          );
+        }
+        onLoginSuccess(res.user, res.committee);
       }
     } catch (err: any) {
       const msg = err?.message || 'Owner verification failed.';
@@ -970,19 +1009,30 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   </button>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-300">
-                  Requires live verification with your Primary Owner Google account via Firebase Authentication.
+                  Requires live verification with your Owner Google account via Firebase Authentication. Saves your manual login password to Firebase Auth &amp; your committee record.
                 </p>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Committee ID (Optional — leave blank to auto-detect)
+                  </label>
+                  <input
+                    type="text"
+                    value={committeeIdInput}
+                    onChange={(e) => setCommitteeIdInput(e.target.value.replace(/\s+/g, '').toUpperCase())}
+                    placeholder="e.g. SGN or CMT-SGN-0001 (Optional)"
+                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data uppercase"
+                  />
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Custom Owner Login ID *
+                      Custom Owner Login ID (Optional)
                     </label>
                     <input
                       type="text"
-                      required
                       value={setupUsername}
                       onChange={(e) => setSetupUsername(e.target.value)}
-                      placeholder="e.g. OWNER-01"
+                      placeholder="Leave blank to keep existing ID"
                       className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-data"
                     />
                   </div>
@@ -1095,7 +1145,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       onChange={(e) => setCommitteeIdInput(e.target.value.replace(/\s+/g, '').toUpperCase())}
                       placeholder={
                         loginType === 'owner'
-                          ? 'Optional — leave blank to auto-detect your committee'
+                          ? 'Optional — e.g. SGN or CMT-SGN-0001 (or leave blank)'
                           : 'e.g. SGNCR, RAGDIIH, or CMT-SGN-0001'
                       }
                       className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-sm font-data uppercase focus:outline-none focus:ring-2 focus:ring-[#0B4F32]"

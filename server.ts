@@ -59,6 +59,7 @@ import {
   getCommitteeByOwnerUid,
   getCommitteeByOwnerEmail,
   getCommitteeByOwnerUniqueId,
+  resolveCommitteeForOwnerLogin,
   listAllCommitteesForRecovery,
   isOwnerUniqueIdAvailable,
   generateSuggestedOwnerId,
@@ -735,12 +736,14 @@ function restoreCommitteeIntoLocalSqliteFromVerifiedMeta(params: {
       ? rawOwnerUniqueId
       : generateSuggestedOwnerId(effectiveOwnerName);
 
-  const passwordHash = bcrypt.hashSync(
+  const cloudBcryptHash =
+    typeof boot.ownerPasswordHash === 'string' && /^\$2[aby]\$\d{2}\$.{53}$/.test(boot.ownerPasswordHash.trim())
+      ? boot.ownerPasswordHash.trim()
+      : '';
+  const passwordHash =
     !allowNonOwnerMemberRestore && overridePasswordPlain && overridePasswordPlain.length >= 6
-      ? overridePasswordPlain
-      : crypto.randomBytes(24).toString('hex'),
-    10
-  );
+      ? bcrypt.hashSync(overridePasswordPlain, 10)
+      : cloudBcryptHash || bcrypt.hashSync(crypto.randomBytes(24).toString('hex'), 10);
 
   const restored = registerNewCommitteeOwner({
     requestedCommitteeId: bootCid,
@@ -1674,6 +1677,9 @@ app.post('/api/auth/login', async (req, res) => {
     targetCommittee =
       getCommitteeByOwnerUniqueId(rawId) ||
       getCommitteeByOwnerEmail(rawId) ||
+      (rawId.toLowerCase() === PRIMARY_OWNER_EMAIL
+        ? getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID)
+        : null) ||
       (verifiedFirebase ? getCommitteeByOwnerUid(verifiedFirebase.localId) || getCommitteeByOwnerEmail(verifiedFirebase.email) : null);
 
     if (!targetCommittee) {
@@ -1740,8 +1746,12 @@ app.post('/api/auth/login', async (req, res) => {
     }
     requestedCommitteeId = targetCommittee.committeeId;
   } else {
-    // CASE B: Committee ID was explicitly supplied -> strictly resolve that exact Committee ID
-    targetCommittee = getCommitteeById(requestedCommitteeId);
+    // CASE B: Committee ID was explicitly supplied
+    // Owner login supports flexible resolution (active ID, storage ID like CMT-SGN-0001, or short alias like SGN);
+    // Admin/Member logins keep strict exact active Committee ID matching.
+    targetCommittee = isOwnerLoginMode
+      ? resolveCommitteeForOwnerLogin(requestedCommitteeId, rawId)
+      : getCommitteeById(requestedCommitteeId);
 
     // Render Cold-Start Cloud Recovery when local SQLite forgot a custom or tenant Committee ID after server sleep
     if (!targetCommittee) {
@@ -1893,24 +1903,32 @@ app.post('/api/auth/login', async (req, res) => {
     });
   }
 
-  // Optional Owner UID cross-verification when client supplies an active Firebase session token
+  // Optional Owner UID/email cross-verification when client supplies an active non-anonymous Firebase session token.
+  // Never block manual Owner password login just because a stale or anonymous Firebase session was present in the browser.
   let firebaseOwnsTargetCommittee = false;
+  let cloudOwnerPasswordHash = '';
   if (verifiedFirebase && isOwnerLoginMode) {
     const ownerEmailLower = String(targetCommittee.ownerEmail || '').trim().toLowerCase();
     const uidMatches = Boolean(targetCommittee.ownerUid && verifiedFirebase.localId === targetCommittee.ownerUid);
-    const emailMatches = Boolean(ownerEmailLower && verifiedFirebase.email === ownerEmailLower);
+    const emailMatches = Boolean(ownerEmailLower && verifiedFirebase.email && verifiedFirebase.email === ownerEmailLower);
     const primaryOwnerLegacyMatch =
       targetCommittee.isLegacy && verifiedFirebase.email === PRIMARY_OWNER_EMAIL && verifiedFirebase.emailVerified;
 
-    if (targetCommittee.ownerUid && !uidMatches && !emailMatches && !primaryOwnerLegacyMatch) {
-      res.status(403).json({
-        error: 'Forbidden: This Firebase account does not own the requested Committee ID.',
-        code: 'OWNER_UID_MISMATCH',
-      });
-      return;
-    }
     if (uidMatches || emailMatches || primaryOwnerLegacyMatch) {
       firebaseOwnsTargetCommittee = true;
+    }
+
+    // Fetch trusted ownerPasswordHash directly from Cloud Firestore if available (for Render cold-start recovery)
+    if (firebaseOwnsTargetCommittee && typeof firebaseIdToken === 'string' && firebaseIdToken.trim()) {
+      const storageLookupId = targetCommittee.storageCommitteeId || targetCommittee.committeeId;
+      const cloudCommitteeDoc = await fetchFirestoreDocRest(`committees/${storageLookupId}`, firebaseIdToken.trim());
+      if (
+        cloudCommitteeDoc &&
+        typeof cloudCommitteeDoc.ownerPasswordHash === 'string' &&
+        /^\$2[aby]\$\d{2}\$.{53}$/.test(cloudCommitteeDoc.ownerPasswordHash.trim())
+      ) {
+        cloudOwnerPasswordHash = cloudCommitteeDoc.ownerPasswordHash.trim();
+      }
     }
   }
 
@@ -1942,9 +1960,21 @@ app.post('/api/auth/login', async (req, res) => {
       )
       .get(normalizedId, normalizedId, normalizedPhone, normalizedPhone, normalizedId) as any;
 
-    // If Render cold-start restored this committee and Owner verified via Firebase Auth, fall back to the committee's sole Owner row
-    if (!user && isOwnerLoginMode && firebaseOwnsTargetCommittee) {
-      user = db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get() as any;
+    // In Owner Login mode, also match against the committee registry's ownerEmail / ownerUniqueId / legacy primary email
+    if (!user && isOwnerLoginMode) {
+      const rawLower = rawId.toLowerCase();
+      const regEmail = String(targetCommittee!.ownerEmail || '').trim().toLowerCase();
+      const regUnique = String(targetCommittee!.ownerUniqueId || '').trim().toLowerCase();
+      const matchesRegistryOwner =
+        firebaseOwnsTargetCommittee ||
+        (regEmail !== '' && rawLower === regEmail) ||
+        (regUnique !== '' && rawLower === regUnique) ||
+        (targetCommittee!.isLegacy && rawLower === PRIMARY_OWNER_EMAIL);
+      if (matchesRegistryOwner) {
+        user =
+          (db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get() as any) ||
+          (targetCommittee!.isLegacy ? ensurePrimaryOwnerRow(targetCommittee!.ownerName) : null);
+      }
     }
 
     // If Render cold-start cleared local SQLite Admin/Member rows, restore the Firebase-verified Admin/Member cleanly!
@@ -2030,9 +2060,23 @@ app.post('/api/auth/login', async (req, res) => {
         ).run(refreshedHash, user.id);
         user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
       }
+      // If Cloud Firestore holds a verified bcrypt ownerPasswordHash for this committee (e.g. after Render sleep
+      // reset local SQLite), verify against it and sync into local SQLite cleanly!
+      if (
+        user.role === 'owner' &&
+        cloudOwnerPasswordHash &&
+        (!user.password_hash || !user.credentials_claimed || !bcrypt.compareSync(String(password), user.password_hash)) &&
+        bcrypt.compareSync(String(password), cloudOwnerPasswordHash)
+      ) {
+        db.prepare(
+          `UPDATE users SET password_hash = ?, credentials_claimed = 1, is_active = 1, account_status = 'active' WHERE id = ?`
+        ).run(cloudOwnerPasswordHash, user.id);
+        user = db.prepare(`SELECT * FROM users WHERE id = ?`).get(user.id) as any;
+      }
+
       if (user.role === 'owner' && (!user.password_hash || !user.credentials_claimed)) {
         res.status(403).json({
-          error: 'Owner custom Login ID & Password has not been set up yet. Please sign in with your verified Owner Google account or click "Setup Owner ID & Password".',
+          error: 'Owner manual password has not been set up yet. Please sign in with Google once and set your manual password in Owner Security, or use "Forgot Owner Password".',
         });
         return;
       }
@@ -2822,7 +2866,7 @@ app.post('/api/auth/firebase-login', async (req, res) => {
 
 // ---------- OWNER FIRST-TIME CLAIM OR FIREBASE-VERIFIED PASSWORD RESET ----------
 app.post('/api/owner/claim-or-reset-password', async (req, res) => {
-  const { idToken, username, fullName, newPassword, verificationPin } = req.body || {};
+  const { idToken, committeeId: rawCommitteeId, username, fullName, newPassword, verificationPin } = req.body || {};
   if (!idToken || typeof idToken !== 'string') {
     res.status(400).json({ error: 'Fresh Firebase Google verification token is required.' });
     return;
@@ -2840,108 +2884,149 @@ app.post('/api/owner/claim-or-reset-password', async (req, res) => {
     return;
   }
 
-  if (verifiedAccount.email !== PRIMARY_OWNER_EMAIL) {
-    res.status(403).json({
-      error: 'Forbidden: Only the verified Primary Owner Google account can claim or reset Owner credentials.',
+  // Resolve target committee for this verified Google Owner (works for legacy CMT-SGN-0001 AND any Google-created committee)
+  const cleanCid = normalizeCommitteeId(String(rawCommitteeId || ''));
+  let targetCommittee: CommitteeRegistryRecord | null = null;
+  if (cleanCid) {
+    targetCommittee = resolveCommitteeForOwnerLogin(cleanCid, verifiedAccount.email);
+  } else {
+    targetCommittee =
+      getCommitteeByOwnerUid(verifiedAccount.localId) ||
+      getCommitteeByOwnerEmail(verifiedAccount.email) ||
+      (verifiedAccount.email === PRIMARY_OWNER_EMAIL
+        ? getCommitteeByStorageId(LEGACY_COMMITTEE_ID) || getCommitteeById(LEGACY_COMMITTEE_ID)
+        : null);
+  }
+
+  if (!targetCommittee) {
+    res.status(404).json({
+      error: 'No committee owned by this Google account was found. Please sign in with Google first or check your Committee ID.',
     });
     return;
   }
 
-  const ownerRow = ensurePrimaryOwnerRow(verifiedAccount.displayName);
-  const wasClaimed = Boolean(ownerRow.credentials_claimed && ownerRow.password_hash);
+  const targetOwnerEmail = String(targetCommittee.ownerEmail || '').trim().toLowerCase();
+  const isAuthorizedOwner =
+    (targetCommittee.ownerUid && targetCommittee.ownerUid === verifiedAccount.localId) ||
+    (targetOwnerEmail !== '' && targetOwnerEmail === verifiedAccount.email) ||
+    (targetCommittee.isLegacy && verifiedAccount.email === PRIMARY_OWNER_EMAIL);
 
-  const nextUsername = username !== undefined && String(username).trim()
-    ? String(username).trim().slice(0, 40)
-    : ownerRow.username;
-  if (!/^[a-zA-Z0-9._@-]{3,40}$/.test(nextUsername)) {
-    res.status(400).json({ error: 'Owner Login ID must be 3–40 characters (letters, numbers, ., _, -, @).' });
-    return;
-  }
-  const dup = db
-    .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?`)
-    .get(nextUsername, ownerRow.id);
-  if (dup) {
-    res.status(409).json({ error: 'This Login ID is already used by another account. Choose a different ID.' });
+  if (!isAuthorizedOwner) {
+    res.status(403).json({
+      error: 'Forbidden: Only this committee\'s verified Owner Google account can set or reset the Owner password.',
+    });
     return;
   }
 
-  const nextFullName =
-    fullName !== undefined && String(fullName).trim()
-      ? String(fullName).trim().slice(0, 100)
-      : ownerRow.full_name || verifiedAccount.displayName;
-
-  let nextPinHash = String(ownerRow.owner_pin_hash || '');
-  if (verificationPin !== undefined && String(verificationPin).trim()) {
-    const cleanPin = String(verificationPin).trim();
-    if (!/^\d{4,8}$/.test(cleanPin)) {
-      res.status(400).json({ error: 'Owner Verification PIN must be 4 to 8 digits.' });
-      return;
-    }
-    nextPinHash = bcrypt.hashSync(cleanPin, 10);
-  }
-
-  const passHash = bcrypt.hashSync(String(newPassword), 10);
-  db.prepare(
-    `UPDATE users
-     SET username = ?, full_name = ?, password_hash = ?, owner_pin_hash = ?,
-         credentials_claimed = 1, is_active = 1, account_status = 'active', firebase_email = ?
-     WHERE id = ?`
-  ).run(nextUsername, nextFullName, passHash, nextPinHash, PRIMARY_OWNER_EMAIL, ownerRow.id);
-
-  // Invalidate previous sessions on password reset
-  db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(ownerRow.id);
-  revokeCommitteeUserSessions(LEGACY_COMMITTEE_ID, ownerRow.id);
-
+  const targetCommitteeId = targetCommittee.committeeId;
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1');
   const ua = String(req.headers['user-agent'] || 'Unknown Device').slice(0, 180);
-  const now = new Date();
-  const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-  const token = crypto.randomBytes(32).toString('hex');
 
-  db.prepare(
-    `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(token, ownerRow.id, now.toISOString(), expires.toISOString(), ip, ua);
+  runWithCommitteeDb(targetCommitteeId, () => {
+    const ownerRow =
+      (db.prepare(`SELECT * FROM users WHERE role = 'owner' LIMIT 1`).get() as any) ||
+      (targetCommittee!.isLegacy ? ensurePrimaryOwnerRow(verifiedAccount.displayName) : null);
 
-  createGlobalSession({
-    token,
-    committeeId: LEGACY_COMMITTEE_ID,
-    userId: ownerRow.id,
-    role: 'owner',
-    expiresAt: expires.toISOString(),
-    createdAt: now.toISOString(),
-  });
+    if (!ownerRow) {
+      res.status(404).json({ error: 'Owner account record not found in this committee.' });
+      return;
+    }
 
-  const updatedOwner = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ownerRow.id) as any;
-  syncUserLoginDirectory(LEGACY_COMMITTEE_ID, updatedOwner.id, updatedOwner.username, PRIMARY_OWNER_EMAIL, 'owner');
-  updateCommitteeProfileInRegistry(LEGACY_COMMITTEE_ID, {
-    ownerUniqueId: updatedOwner.username,
-    ownerName: updatedOwner.full_name,
-    ownerEmail: PRIMARY_OWNER_EMAIL,
-  });
+    const wasClaimed = Boolean(ownerRow.credentials_claimed && ownerRow.password_hash);
+    const nextUsername =
+      username !== undefined && String(username).trim()
+        ? String(username).trim().slice(0, 40)
+        : ownerRow.username;
+    if (!/^[a-zA-Z0-9._@-]{3,40}$/.test(nextUsername)) {
+      res.status(400).json({ error: 'Owner Login ID must be 3–40 characters (letters, numbers, ., _, -, @).' });
+      return;
+    }
+    const dup = db
+      .prepare(`SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?`)
+      .get(nextUsername, ownerRow.id);
+    if (dup) {
+      res.status(409).json({ error: 'This Login ID is already used by another account. Choose a different ID.' });
+      return;
+    }
 
-  addAuditLog({
-    adminId: updatedOwner.id,
-    adminName: updatedOwner.full_name,
-    action: wasClaimed ? 'OWNER_PASSWORD_RESET_VIA_FIREBASE' : 'OWNER_CREDENTIALS_CLAIMED',
-    entityType: 'owner_security',
-    entityId: updatedOwner.id,
-    afterData: {
-      username: updatedOwner.username,
-      fullName: updatedOwner.full_name,
-      hasOwnerPin: Boolean(updatedOwner.owner_pin_hash),
-    },
-    reason: wasClaimed
-      ? 'Owner password reset securely after Firebase Google re-verification'
-      : 'Owner claimed custom Login ID & Password after Firebase Google verification',
-  });
+    const nextFullName =
+      fullName !== undefined && String(fullName).trim()
+        ? String(fullName).trim().slice(0, 100)
+        : ownerRow.full_name || verifiedAccount.displayName;
 
-  broadcastUpdate('all', LEGACY_COMMITTEE_ID);
-  const legacyCommittee = getCommitteeById(LEGACY_COMMITTEE_ID);
-  res.json({
-    ok: true,
-    token,
-    user: serializeUserRow(updatedOwner, LEGACY_COMMITTEE_ID),
-    committee: legacyCommittee ? serializeCommitteePublic(legacyCommittee) : undefined,
+    let nextPinHash = String(ownerRow.owner_pin_hash || '');
+    if (verificationPin !== undefined && String(verificationPin).trim()) {
+      const cleanPin = String(verificationPin).trim();
+      if (!/^\d{4,8}$/.test(cleanPin)) {
+        res.status(400).json({ error: 'Owner Verification PIN must be 4 to 8 digits.' });
+        return;
+      }
+      nextPinHash = bcrypt.hashSync(cleanPin, 10);
+    }
+
+    const passHash = bcrypt.hashSync(String(newPassword), 10);
+    db.prepare(
+      `UPDATE users
+       SET username = ?, full_name = ?, password_hash = ?, owner_pin_hash = ?,
+           credentials_claimed = 1, is_active = 1, account_status = 'active', firebase_email = ?
+       WHERE id = ?`
+    ).run(nextUsername, nextFullName, passHash, nextPinHash, verifiedAccount.email, ownerRow.id);
+
+    // Invalidate previous sessions on password reset
+    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(ownerRow.id);
+    revokeCommitteeUserSessions(targetCommitteeId, ownerRow.id);
+
+    const now = new Date();
+    const expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const token = crypto.randomBytes(32).toString('hex');
+
+    db.prepare(
+      `INSERT INTO sessions (token, user_id, created_at, expires_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(token, ownerRow.id, now.toISOString(), expires.toISOString(), ip, ua);
+
+    createGlobalSession({
+      token,
+      committeeId: targetCommitteeId,
+      userId: ownerRow.id,
+      role: 'owner',
+      expiresAt: expires.toISOString(),
+      createdAt: now.toISOString(),
+    });
+
+    const updatedOwner = db.prepare(`SELECT * FROM users WHERE id = ?`).get(ownerRow.id) as any;
+    syncUserLoginDirectory(targetCommitteeId, updatedOwner.id, updatedOwner.username, verifiedAccount.email, 'owner');
+    updateCommitteeProfileInRegistry(targetCommitteeId, {
+      ownerUniqueId: updatedOwner.username,
+      ownerName: updatedOwner.full_name,
+      ownerEmail: verifiedAccount.email,
+      ownerUid: targetCommittee!.ownerUid || verifiedAccount.localId,
+    });
+
+    addAuditLog({
+      adminId: updatedOwner.id,
+      adminName: updatedOwner.full_name,
+      action: wasClaimed ? 'OWNER_PASSWORD_RESET_VIA_FIREBASE' : 'OWNER_CREDENTIALS_CLAIMED',
+      entityType: 'owner_security',
+      entityId: updatedOwner.id,
+      afterData: {
+        username: updatedOwner.username,
+        fullName: updatedOwner.full_name,
+        hasOwnerPin: Boolean(updatedOwner.owner_pin_hash),
+      },
+      reason: wasClaimed
+        ? 'Owner password reset securely after Firebase Google re-verification'
+        : 'Owner claimed custom Login ID & Password after Firebase Google verification',
+    });
+
+    broadcastUpdate('all', targetCommitteeId);
+    const updatedCommittee = getCommitteeById(targetCommitteeId);
+    res.json({
+      ok: true,
+      token,
+      user: serializeUserRow(updatedOwner, targetCommitteeId),
+      committee: updatedCommittee ? serializeCommitteePublic(updatedCommittee) : undefined,
+      ownerPasswordHash: passHash,
+    });
   });
 });
 
@@ -8397,22 +8482,30 @@ app.put('/api/owner/credentials', requireAuth, requireOwner, async (req, res) =>
       res.status(400).json({ error: 'New Owner password must be at least 8 characters long.' });
       return;
     }
-    // If owner already has a password, require currentPassword OR fresh Firebase verification
+    // If owner already has a password, require currentPassword OR verified committee Owner Firebase token
     if (ownerRow.credentials_claimed && ownerRow.password_hash) {
       let verified = false;
       if (currentPassword && bcrypt.compareSync(String(currentPassword), ownerRow.password_hash)) {
         verified = true;
       } else if (firebaseIdToken && typeof firebaseIdToken === 'string') {
         try {
-          const fb = await verifyFirebaseIdToken(firebaseIdToken);
-          if (fb.email === PRIMARY_OWNER_EMAIL) verified = true;
+          const fb = await verifyFirebaseIdToken(firebaseIdToken, { allowPasswordProvider: true });
+          const committeeOwnerEmail = String(req.committee?.ownerEmail || ownerRow.firebase_email || '').trim().toLowerCase();
+          const committeeOwnerUid = String(req.committee?.ownerUid || '').trim();
+          if (
+            (committeeOwnerUid && fb.localId === committeeOwnerUid) ||
+            (committeeOwnerEmail && fb.email === committeeOwnerEmail) ||
+            (req.committee?.isLegacy && fb.email === PRIMARY_OWNER_EMAIL)
+          ) {
+            verified = true;
+          }
         } catch {
           verified = false;
         }
       }
       if (!verified) {
         res.status(401).json({
-          error: 'Verify your current password or re-authenticate with Firebase Google before changing the Owner password.',
+          error: 'Verify your current password or re-authenticate with your Owner Google account before changing the Owner password.',
         });
         return;
       }
@@ -8471,7 +8564,13 @@ app.put('/api/owner/credentials', requireAuth, requireOwner, async (req, res) =>
   });
 
   broadcastUpdate('all');
-  res.json({ ok: true, user: serializeUserRow(updated) });
+  const updatedCommittee = getCommitteeById(req.user!.committeeId);
+  res.json({
+    ok: true,
+    user: serializeUserRow(updated, req.user!.committeeId),
+    committee: updatedCommittee ? serializeCommitteePublic(updatedCommittee) : undefined,
+    ownerPasswordHash: passwordChanged ? nextPasswordHash : undefined,
+  });
 });
 
 app.post('/api/owner/accounts', requireAuth, requireOwner, (req, res) => {

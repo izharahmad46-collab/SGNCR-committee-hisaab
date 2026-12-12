@@ -50,6 +50,7 @@ import {
   extractFirebaseErrorCode,
   formatReadableFirestoreError,
   signInWithGoogle,
+  setOrLinkOwnerFirebasePassword,
   invokePasswordResetCloudFunction,
   provisionFirebaseAuthAdminUser,
   uploadPermanentImageToFirebaseStorage,
@@ -60,6 +61,7 @@ import {
   appendAuditLogToFirestore,
   assignFirestoreAdminRole,
   registerCommitteeInFirestore,
+  saveOwnerManualPasswordCredentialToFirestore,
   writeDirectCommitteeAdminToFirestore,
 } from '../lib/firestoreSync';
 import {
@@ -826,14 +828,34 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
       onNotify('New password and confirm password do not match.', 'error');
       return;
     }
+    if (ownerCredForm.newPassword && ownerCredForm.newPassword.length < 8) {
+      onNotify('New Owner password must be at least 8 characters long.', 'error');
+      return;
+    }
     setBusy(true);
     try {
       let firebaseIdToken: string | undefined;
+      let activeFbUser = firebaseUser || auth.currentUser;
       if (useFirebaseReset) {
         const fbUser = await signInWithGoogle();
+        activeFbUser = fbUser;
         firebaseIdToken = await fbUser.getIdToken(true);
+      } else if (ownerCredForm.newPassword && !ownerCredForm.currentPassword && activeFbUser && !activeFbUser.isAnonymous) {
+        // If this committee was created/signed in via Google Sign-In, automatically use the active verified
+        // Firebase ID token so the Owner can set or update their manual password without a prior password.
+        try {
+          firebaseIdToken = await activeFbUser.getIdToken(true);
+        } catch {
+          firebaseIdToken = undefined;
+        }
       }
-      const res = await apiRequest<{ ok: boolean; user: AuthUser }>('/api/owner/credentials', {
+
+      const res = await apiRequest<{
+        ok: boolean;
+        user: AuthUser;
+        committee?: CommitteeProfile;
+        ownerPasswordHash?: string;
+      }>('/api/owner/credentials', {
         method: 'PUT',
         body: {
           username: ownerCredForm.username,
@@ -847,6 +869,42 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         },
       });
       onUserUpdated(res.user);
+      if (res.committee) {
+        onCommitteeUpdated(res.committee);
+      }
+
+      let syncSuffix = '';
+      if (ownerCredForm.newPassword) {
+        const ownerEmail =
+          res.user.firebaseEmail ||
+          res.committee?.ownerEmail ||
+          committee?.ownerEmail ||
+          activeFbUser?.email ||
+          '';
+        const fbLinkResult = await setOrLinkOwnerFirebasePassword({
+          email: ownerEmail,
+          newPassword: ownerCredForm.newPassword,
+          ownerUniqueId: res.user.username,
+        });
+        const fsSaved = await saveOwnerManualPasswordCredentialToFirestore(
+          res.committee || committee,
+          {
+            ownerPasswordHash: res.ownerPasswordHash,
+            ownerUniqueId: res.user.username,
+            ownerEmail,
+            ownerName: res.user.fullName,
+          },
+          auth.currentUser || activeFbUser
+        );
+        if (fbLinkResult.synced && fsSaved) {
+          syncSuffix = ' Synced to Firebase Auth & Cloud Firestore (/committees).';
+        } else if (fsSaved) {
+          syncSuffix = ' Saved to Cloud Firestore (/committees) for manual login.';
+        } else if (fbLinkResult.synced) {
+          syncSuffix = ' Synced to Firebase Auth.';
+        }
+      }
+
       setOwnerCredForm((p) => ({
         ...p,
         currentPassword: '',
@@ -854,7 +912,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
         confirmNewPassword: '',
         verificationPin: '',
       }));
-      onNotify('Owner security credentials updated and logged.', 'success');
+      onNotify(`Owner security credentials updated.${syncSuffix}`, 'success');
       await fetchOverview();
     } catch (err: any) {
       onNotify(err?.message || 'Could not update Owner credentials.', 'error');
@@ -3619,7 +3677,7 @@ export const OwnerControlPanelView: React.FC<OwnerControlPanelViewProps> = ({
                 type={showOwnerPass ? 'text' : 'password'}
                 value={ownerCredForm.currentPassword}
                 onChange={(e) => setOwnerCredForm({ ...ownerCredForm, currentPassword: e.target.value })}
-                placeholder="Current Owner Password (or use Firebase Google Reset button below)"
+                placeholder="Current Owner Password (optional if signed in with Google, or use Google button below)"
                 className="w-full min-h-[42px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
               />
             )}

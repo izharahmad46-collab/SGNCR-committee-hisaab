@@ -443,6 +443,64 @@ export function getCommitteeByOwnerUniqueId(ownerUniqueId: string): CommitteeReg
   return row ? serializeCommitteeRow(row) : null;
 }
 
+/**
+ * Resolves a Committee ID flexibly for Owner manual login:
+ *  1. Exact match on active committee_id or immutable storage_committee_id (case-insensitive)
+ *  2. Active/historical reservation mapping to storage_committee_id
+ *  3. Short alias match (e.g., "SGN" -> "CMT-SGN-0001" or active ID starting with "SGN"),
+ *     preferring a committee whose owner email / unique ID matches rawOwnerId.
+ */
+export function resolveCommitteeForOwnerLogin(
+  requestedCommitteeId: string,
+  rawOwnerId = ''
+): CommitteeRegistryRecord | null {
+  const cleanCid = normalizeCommitteeId(requestedCommitteeId);
+  if (!cleanCid) return null;
+
+  const exact = getCommitteeById(cleanCid) || getCommitteeByStorageId(cleanCid);
+  if (exact) return exact;
+
+  const reservation = getCommitteeIdReservation(cleanCid);
+  if (reservation) {
+    const byRes = getCommitteeByStorageId(reservation.storageCommitteeId) || getCommitteeById(reservation.storageCommitteeId);
+    if (byRes) return byRes;
+  }
+
+  const ownerKey = String(rawOwnerId || '').trim().toLowerCase();
+  const candidates = registryDb
+    .prepare(
+      `SELECT * FROM committees
+       WHERE UPPER(storage_committee_id) LIKE '%-' || ? || '-%'
+          OR UPPER(storage_committee_id) = 'CMT-' || ? || '-0001'
+          OR UPPER(committee_id) LIKE ? || '%'
+       ORDER BY is_legacy DESC, created_at DESC`
+    )
+    .all(cleanCid, cleanCid, cleanCid) as Array<any>;
+
+  if (candidates.length === 0) return null;
+
+  if (ownerKey) {
+    const ownerMatched = candidates.find((row) => {
+      const rowEmail = String(row.owner_email || '').trim().toLowerCase();
+      const rowUnique = String(row.owner_unique_id || '').trim().toLowerCase();
+      const isPrimaryLegacy = Number(row.is_legacy) === 1 && ownerKey === PRIMARY_OWNER_EMAIL.toLowerCase();
+      return rowEmail === ownerKey || rowUnique === ownerKey || isPrimaryLegacy;
+    });
+    if (ownerMatched) return serializeCommitteeRow(ownerMatched);
+  }
+
+  // If the short alias matches a single committee unambiguously (e.g. "SGN" -> "CMT-SGN-0001"), resolve it
+  if (candidates.length === 1) {
+    return serializeCommitteeRow(candidates[0]);
+  }
+
+  const exactSegmentMatch = candidates.find((row) => {
+    const storageUpper = String(row.storage_committee_id || '').toUpperCase();
+    return storageUpper === `CMT-${cleanCid}-0001` || storageUpper.includes(`-${cleanCid}-`);
+  });
+  return exactSegmentMatch ? serializeCommitteeRow(exactSegmentMatch) : null;
+}
+
 export function listAllCommitteesForRecovery(): CommitteeRegistryRecord[] {
   const rows = registryDb
     .prepare(`SELECT * FROM committees ORDER BY is_legacy DESC, created_at DESC`)
